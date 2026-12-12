@@ -1,0 +1,1 @@
+{"def":"InitializeResponse","valid":true,"message":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"mcpCapabilities":{}},"authMethods":[{"type":"terminal","id":"sub2agent-login","name":"Sign in to sub2agent","args":["--login"],"env":{}}],"agentInfo":{"name":"sub2agent","version":"dev"}}}

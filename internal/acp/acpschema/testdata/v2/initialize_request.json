@@ -1,0 +1,1 @@
+{"def":"InitializeRequest","valid":true,"message":{"protocolVersion":2,"info":{"name":"sub","version":"dev"},"capabilities":{"_meta":{"com.subagent/session":{"version":1}}}}}

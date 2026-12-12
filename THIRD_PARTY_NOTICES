@@ -30,7 +30,11 @@ from the following open-source projects:
 4. Agent Client Protocol (https://agentclientprotocol.com)
    License: Apache License 2.0
    The ACP message shapes in internal/acp follow its published schema; no
-   code is copied.
+   code is copied. Vendored for tests only (not linked into the binaries):
+   schema/v1 and schema/v2 schema.json and meta.json of
+   https://github.com/agentclientprotocol/agent-client-protocol at commit
+   6cfd016aa671d049c7ae35a0354f09b68168050c, unmodified, under
+   internal/acp/acpschema/schema/ together with its LICENSE.
 
 5. Lobe Icons (https://github.com/lobehub/lobe-icons, npm @lobehub/icons-static-svg 1.107.0)
    License: MIT License
