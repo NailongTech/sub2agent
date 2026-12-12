@@ -1,0 +1,1 @@
+{"def":"InitializeResponse","valid":false,"message":{"protocolVersion":1,"authMethods":[{"type":"terminal","id":"sub2agent-login","args":"--login"}]}}

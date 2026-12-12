@@ -1,0 +1,1 @@
+{"def":"NewSessionRequest","valid":true,"message":{"cwd":"/home/u/project","mcpServers":[{"name":"remote","command":"/usr/bin/sub2agentd","args":["_mcp-shim"],"env":[]}],"_meta":{"com.subagent/agentId":"local:claude"}}}

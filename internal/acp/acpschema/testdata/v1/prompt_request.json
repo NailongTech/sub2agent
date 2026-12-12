@@ -1,0 +1,1 @@
+{"def":"PromptRequest","valid":true,"message":{"sessionId":"s1","prompt":[{"type":"text","text":"hello"}]}}

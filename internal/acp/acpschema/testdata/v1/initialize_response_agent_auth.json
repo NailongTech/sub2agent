@@ -1,0 +1,1 @@
+{"def":"InitializeResponse","valid":true,"message":{"protocolVersion":1,"authMethods":[{"id":"sub2agent-login","name":"Sign in to sub2agent","description":"Run sub init, then retry."}]}}

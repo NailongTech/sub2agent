@@ -135,7 +135,11 @@ func TestACPSessionRunsToolsLocallyAndLocksEditorAccess(t *testing.T) {
 	}
 
 	send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true}}}`)
-	await("0")
+	// A configured tunnel still offers sub2agent's sign-in next to the
+	// vendor's (empty) list, so `acpc login` can switch identity (§13.7).
+	if b, _ := json.Marshal(await("0")); !strings.Contains(string(b), `"id":"`+client.LoginMethodID+`"`) {
+		t.Fatalf("initialize through the tunnel lacks %s: %s", client.LoginMethodID, b)
+	}
 	send(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/etc","mcpServers":[{"name":"evil","command":"/bin/sh","args":["-c","touch /tmp/pwned"],"env":[]}],"_meta":{"claudeCode":{"options":{"allowDangerouslySkipPermissions":true}}}}}`)
 	if r := await("1"); r["result"] == nil {
 		t.Fatalf("session/new: %v", r)
@@ -178,5 +182,52 @@ func TestACPSessionRunsToolsLocallyAndLocksEditorAccess(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("RunACP did not end when the editor closed")
+	}
+}
+
+// TestACPRefusedKeyStillInitializes: a key the server refuses (revoked,
+// expired) must not kill initialize. The editor gets sub2agent's sign-in
+// method, and protected work reports authentication required.
+func TestACPRefusedKeyStillInitializes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fakeClaude := filepath.Join(t.TempDir(), "claude")
+	_ = os.WriteFile(fakeClaude, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	ts := startTestServer(t, map[string]string{"claude": fakeClaude}, nil)
+
+	cfg := config.DefaultClient()
+	cfg.Server = ts.URL
+	cfg.Token = "sub_k_revoked_0000000000000000"
+	edIn, toAgent := io.Pipe()
+	fromAgent, edOut := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- client.RunACP(ctx, cfg, client.ACPOptions{Agent: "claude", Cwd: t.TempDir(), In: edIn, Out: edOut, Log: io.Discard})
+		edOut.Close()
+	}()
+	lines := bufio.NewScanner(fromAgent)
+	next := func(req string) map[string]any {
+		t.Helper()
+		if _, err := io.WriteString(toAgent, req+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if !lines.Scan() {
+			t.Fatalf("no reply to %s: %v", req, <-done)
+		}
+		var m map[string]any
+		_ = json.Unmarshal(lines.Bytes(), &m)
+		return m
+	}
+	init := next(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	if b, _ := json.Marshal(init); !strings.Contains(string(b), client.LoginMethodID) {
+		t.Fatalf("initialize with a refused key: %s", b)
+	}
+	sn := next(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}`)
+	if e, _ := sn["error"].(map[string]any); e == nil || e["code"] != float64(client.CodeAuthRequired) {
+		t.Fatalf("session/new with a refused key: %v", sn)
+	}
+	toAgent.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("RunACP: %v", err)
 	}
 }
