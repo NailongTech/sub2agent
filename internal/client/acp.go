@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -30,16 +31,28 @@ type ACPOptions struct {
 	Log   io.Writer // diagnostics; never Out, which belongs to the protocol
 	// ConfigPath names the config file in setup and connection hints.
 	ConfigPath string
+	// Reload reads the config again after a sign-in in another process
+	// (the terminal login an ACP client runs). Nil re-reads ConfigPath.
+	Reload func() (config.ClientConfig, error)
+	// Version is reported as agentInfo.version before a cloud connection.
+	Version string
 }
 
-// RunACP tunnels the editor's ACP messages to a remote agent, applies the
-// client's own allowlist to the agent's messages, and runs the agent's tool
-// calls locally behind the local policy gate. Approvals are the harness's:
-// it asks the editor itself (dev-docs/spec.md §8.1).
+// replayInitID is the id of the editor's initialize, sent again to the
+// remote agent when the tunnel opens after a local initialize.
+const replayInitID = `"sub2agent-init"`
+
+func configured(cfg config.ClientConfig) bool { return strings.TrimSpace(cfg.Token) != "" }
+
+// RunACP serves an editor's ACP connection (dev-docs/spec.md §8.3, §13.7).
+// It answers initialize and sub2agent's sign-in itself and connects to the
+// server only once a key is configured, so a fresh machine can discover how
+// to sign in and protected work reports authentication required. Once
+// connected it tunnels the editor's messages to the remote agent, applies
+// the client's own allowlist to the agent's messages, and runs the agent's
+// tool calls locally behind the local policy gate. Approvals are the
+// harness's: it asks the editor itself (§8.1).
 func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error {
-	if err := checkConfigured(cfg, opts.ConfigPath); err != nil {
-		return err
-	}
 	if opts.Agent == "" {
 		opts.Agent = cfg.DefaultAgent
 	}
@@ -66,18 +79,130 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 			return err
 		}
 	}
+	if opts.Reload == nil {
+		opts.Reload = func() (config.ClientConfig, error) {
+			if opts.ConfigPath == "" {
+				return cfg, nil
+			}
+			return config.LoadClient(opts.ConfigPath)
+		}
+	}
+	reload := func() {
+		if c, err := opts.Reload(); err == nil {
+			cfg = c
+		} else {
+			fmt.Fprintf(opts.Log, "sub2agent: reading config: %v\n", err)
+		}
+	}
 
-	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, cfg.Policy)
-	defer rt.KillBackgroundJobs()
-	syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project)
+	ed := &editor{out: opts.Out}
+	r := bufio.NewReaderSize(opts.In, 64<<10)
+	var initParams json.RawMessage
+	haveInit := false
+	for {
+		line, rerr := acp.ReadLine(r, acp.MaxMessageBytes)
+		if m, perr := acp.Parse(line); len(strings.TrimSpace(string(line))) > 0 && perr == nil && m.IsRequest() {
+			switch m.Method {
+			case "initialize":
+				initParams, haveInit = m.Params, true
+				ed.terminal = wantsTerminalAuth(m.Params)
+				if configured(cfg) {
+					tn, _, err := dialTunnel(ctx, cfg, opts)
+					if err == nil {
+						ed.mergeInit = acp.IDKey(m.ID)
+						return tn.run(r, ed, [][]byte{acp.LockInitialize(line)})
+					}
+					fmt.Fprintf(opts.Log, "sub2agent: %v\n", err)
+				}
+				ed.write(localInitialize(m.ID, ed.terminal, opts.Version))
+			case "authenticate":
+				reload()
+				ed.write(authenticateReply(m, cfg, opts.ConfigPath))
+			default:
+				if !haveInit {
+					ed.write(acp.Encode(acp.ErrorResponse(m.ID, acp.CodeInvalidRequest, "initialize first")))
+					break
+				}
+				reload()
+				if !configured(cfg) {
+					ed.write(acp.Encode(acp.ErrorResponse(m.ID, CodeAuthRequired, setupHint(opts.ConfigPath, nil))))
+					break
+				}
+				tn, status, err := dialTunnel(ctx, cfg, opts)
+				if err != nil {
+					code := acp.CodeInternal
+					if status == http.StatusUnauthorized {
+						code = CodeAuthRequired
+					}
+					ed.write(acp.Encode(acp.ErrorResponse(m.ID, code, err.Error())))
+					break
+				}
+				ed.dropID = acp.IDKey(json.RawMessage(replayInitID))
+				replay := acp.LockInitialize(acp.Encode(acp.Request(json.RawMessage(replayInitID), "initialize", initParams)))
+				return tn.run(r, ed, [][]byte{replay, line})
+			}
+		}
+		if rerr != nil {
+			return nil // the editor closed before any cloud work
+		}
+	}
+}
 
+// authenticateReply answers authenticate before the tunnel opens: only
+// sub2agent's own method exists, and it succeeds once a key is configured.
+func authenticateReply(m *acp.Msg, cfg config.ClientConfig, path string) []byte {
+	var p struct {
+		MethodID string `json:"methodId"`
+	}
+	_ = json.Unmarshal(m.Params, &p)
+	if p.MethodID != LoginMethodID {
+		return acp.Encode(acp.ErrorResponse(m.ID, acp.CodeInvalidParams, "unknown auth method "+strconv.Quote(p.MethodID)))
+	}
+	if !configured(cfg) {
+		return acp.Encode(acp.ErrorResponse(m.ID, CodeAuthRequired, setupHint(path, nil)))
+	}
+	return acp.Encode(acp.Response(m.ID, map[string]any{}))
+}
+
+// tunnel is an open session with the server in ACP mode.
+type tunnel struct {
+	ctx    context.Context
+	cfg    config.ClientConfig
+	opts   ACPOptions
+	conn   *websocket.Conn
+	wsMu   sync.Mutex
+	rt     *tools.Runtime
+	mirror *tools.TranscriptMirror
+}
+
+func (tn *tunnel) sendEnv(typ proto.FrameType, id string, payload any) error {
+	env, err := proto.NewEnvelope(typ, 0, 0, id, payload)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	tn.wsMu.Lock()
+	defer tn.wsMu.Unlock()
+	return tn.conn.WriteMessage(websocket.TextMessage, raw)
+}
+
+func (tn *tunnel) sendACP(raw []byte) {
+	_ = tn.sendEnv(proto.FrameACPMsg, "", proto.ACPMsgPayload{JSONRPCRaw: raw})
+}
+
+// dialTunnel connects, says hello and reads the welcome. The status is
+// the HTTP status of a refused upgrade (401: the key was refused).
+func dialTunnel(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) (*tunnel, int, error) {
 	hdr := http.Header{}
 	if cfg.Token != "" {
 		hdr.Set("Authorization", "Bearer "+cfg.Token)
 	}
 	sessionURL, err := SessionURL(cfg.Server)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, sessionURL, hdr)
 	if err != nil {
@@ -85,31 +210,20 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 		if resp != nil {
 			status = resp.StatusCode
 		}
-		return explainDial(err, sessionURL, status, opts.ConfigPath)
+		return nil, status, explainDial(err, sessionURL, status, opts.ConfigPath)
 	}
-	defer conn.Close()
-
-	var wsMu sync.Mutex
-	sendEnv := func(typ proto.FrameType, id string, payload any) error {
-		env, err := proto.NewEnvelope(typ, 0, 0, id, payload)
-		if err != nil {
-			return err
-		}
-		raw, err := json.Marshal(env)
-		if err != nil {
-			return err
-		}
-		wsMu.Lock()
-		defer wsMu.Unlock()
-		return conn.WriteMessage(websocket.TextMessage, raw)
+	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, cfg.Policy)
+	tn := &tunnel{ctx: ctx, cfg: cfg, opts: opts, conn: conn, rt: rt}
+	fail := func(err error) (*tunnel, int, error) {
+		rt.KillBackgroundJobs()
+		_ = conn.Close()
+		return nil, 0, err
 	}
-	sendACP := func(raw []byte) { _ = sendEnv(proto.FrameACPMsg, "", proto.ACPMsgPayload{JSONRPCRaw: raw}) }
-
 	shell := "bash"
 	if runtime.GOOS == "windows" {
 		shell = "powershell"
 	}
-	if err := sendEnv(proto.FrameHello, "", proto.HelloPayload{
+	if err := tn.sendEnv(proto.FrameHello, "", proto.HelloPayload{
 		Agent:       opts.Agent,
 		Model:       opts.Model,
 		Mode:        proto.ModeACP,
@@ -119,15 +233,15 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 		Shell:       shell,
 		Transcripts: transcriptHello(cfg, opts.Agent, opts.Cwd),
 	}); err != nil {
-		return err
+		return fail(err)
 	}
 	_, wraw, err := conn.ReadMessage()
 	if err != nil {
-		return fmt.Errorf("read welcome: %w", err)
+		return fail(fmt.Errorf("read welcome: %w", err))
 	}
 	var wenv proto.Envelope
 	if err := json.Unmarshal(wraw, &wenv); err != nil {
-		return err
+		return fail(err)
 	}
 	if wenv.Type == proto.FrameError {
 		var pe struct {
@@ -135,37 +249,48 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(wenv.Payload, &pe)
-		return fmt.Errorf("server rejected session (%s): %s", pe.Code, pe.Message)
+		return fail(fmt.Errorf("server rejected session (%s): %s", pe.Code, pe.Message))
 	}
 	var welcome proto.WelcomePayload
 	_ = json.Unmarshal(wenv.Payload, &welcome)
-	if syncBundle != nil {
-		_ = sendEnv(proto.FrameSyncBundle, "", syncBundle)
+	if syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project); syncBundle != nil {
+		_ = tn.sendEnv(proto.FrameSyncBundle, "", syncBundle)
 	}
-	_ = sendEnv(proto.FrameMCPToolsSync, "", map[string]any{"tools": rt.ToolDefs()})
+	_ = tn.sendEnv(proto.FrameMCPToolsSync, "", map[string]any{"tools": rt.ToolDefs()})
 
-	mirror := &tools.TranscriptMirror{LocalCwd: opts.Cwd, Agent: opts.Agent}
-	answerTranscriptNeeds(welcome.Transcripts, mirror, func(p proto.TranscriptUploadPayload) error {
-		return sendEnv(proto.FrameTranscriptUpload, "", p)
+	tn.mirror = &tools.TranscriptMirror{LocalCwd: opts.Cwd, Agent: opts.Agent}
+	answerTranscriptNeeds(welcome.Transcripts, tn.mirror, func(p proto.TranscriptUploadPayload) error {
+		return tn.sendEnv(proto.FrameTranscriptUpload, "", p)
 	}, func(format string, args ...any) { fmt.Fprintf(opts.Log, "sub2agent: "+format+"\n", args...) })
+	return tn, 0, nil
+}
 
-	ed := &editor{out: opts.Out}
-	runCtx, cancel := context.WithCancel(ctx)
+// run sends pending editor messages, then relays both ways until the
+// editor or the server ends the session.
+func (tn *tunnel) run(r *bufio.Reader, ed *editor, pending [][]byte) error {
+	defer tn.rt.KillBackgroundJobs()
+	defer tn.conn.Close()
+	opts, cfg, conn := tn.opts, tn.cfg, tn.conn
+	runCtx, cancel := context.WithCancel(tn.ctx)
 	defer cancel()
+	for _, p := range pending {
+		tn.sendACP(p)
+	}
 
 	// Editor -> server.
 	go func() {
 		defer cancel()
-		r := bufio.NewReaderSize(opts.In, 64<<10)
 		for {
 			line, err := acp.ReadLine(r, acp.MaxMessageBytes)
 			if len(strings.TrimSpace(string(line))) > 0 {
-				if fwd := ed.fromEditor(line); fwd != nil {
-					sendACP(fwd)
+				if local := ed.localReply(line, cfg, opts.ConfigPath); local != nil {
+					ed.write(local)
+				} else if fwd := ed.fromEditor(line); fwd != nil {
+					tn.sendACP(fwd)
 				}
 			}
 			if err != nil {
-				_ = sendEnv(proto.FrameClose, "", map[string]string{"reason": "editor closed"})
+				_ = tn.sendEnv(proto.FrameClose, "", map[string]string{"reason": "editor closed"})
 				return
 			}
 		}
@@ -196,7 +321,7 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 			}
 			fwd, reply := ed.fromAgent(p.JSONRPCRaw)
 			if reply != nil {
-				sendACP(reply)
+				tn.sendACP(reply)
 			}
 			if fwd != nil {
 				ed.write(fwd)
@@ -205,15 +330,15 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 			var call proto.MCPCallPayload
 			if json.Unmarshal(env.Payload, &call) == nil {
 				go func(call proto.MCPCallPayload) {
-					res := rt.Execute(runCtx, call)
-					_ = sendEnv(proto.FrameMCPResult, call.CallID, res)
+					res := tn.rt.Execute(runCtx, call)
+					_ = tn.sendEnv(proto.FrameMCPResult, call.CallID, res)
 				}(call)
 			}
 		case proto.FrameTranscriptSync:
 			if cfg.Transcript.MirrorLocal {
 				var ts proto.TranscriptSyncPayload
 				if json.Unmarshal(env.Payload, &ts) == nil {
-					if _, err := mirror.Append(ts); err != nil {
+					if _, err := tn.mirror.Append(ts); err != nil {
 						if mirrorRefused++; mirrorRefused == 1 {
 							fmt.Fprintf(opts.Log, "sub2agent: transcript mirror refused a server frame: %v\n", err)
 						}
@@ -245,6 +370,12 @@ func RunACP(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) error
 type editor struct {
 	outMu sync.Mutex
 	out   io.Writer
+	// terminal: the editor can run a terminal sign-in.
+	terminal bool
+	// mergeInit is the id of the forwarded initialize, whose result gets
+	// sub2agent's sign-in method; dropID is a replayed initialize, whose
+	// result the editor already had from sub itself.
+	mergeInit, dropID string
 }
 
 func (e *editor) write(raw []byte) {
@@ -261,8 +392,37 @@ func (e *editor) fromEditor(raw []byte) []byte {
 
 // fromAgent applies the client's allowlist to the agent's messages.
 func (e *editor) fromAgent(raw []byte) (fwd, reply []byte) {
-	if _, err := acp.Parse(raw); err != nil {
+	m, err := acp.Parse(raw)
+	if err != nil {
 		return nil, nil
 	}
+	if m.IsResponse() {
+		switch acp.IDKey(m.ID) {
+		case e.dropID:
+			return nil, nil
+		case e.mergeInit:
+			fwd, reply = acp.FilterAgent(raw)
+			if fwd != nil {
+				fwd = withLoginMethod(fwd, e.terminal)
+			}
+			return fwd, reply
+		}
+	}
 	return acp.FilterAgent(raw)
+}
+
+// localReply answers sub2agent's own sign-in inside a tunnel; the vendor
+// agent never sees it. Nil: forward the message.
+func (e *editor) localReply(raw []byte, cfg config.ClientConfig, path string) []byte {
+	m, err := acp.Parse(raw)
+	if err != nil || !m.IsRequest() || m.Method != "authenticate" {
+		return nil
+	}
+	var p struct {
+		MethodID string `json:"methodId"`
+	}
+	if json.Unmarshal(m.Params, &p) != nil || p.MethodID != LoginMethodID {
+		return nil
+	}
+	return authenticateReply(m, cfg, path)
 }

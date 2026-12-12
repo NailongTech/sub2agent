@@ -175,25 +175,69 @@ func runACP(prog string, args []string) {
 	token := fs.String("token", "", "override API token (or set SUB2AGENT_TOKEN)")
 	model := fs.String("model", "", "model override")
 	cwd := fs.String("cwd", "", "local workspace directory (default: current dir)")
+	login := fs.Bool(strings.TrimPrefix(client.LoginFlag, "--"), false, "sign in to sub2agent interactively (run by an ACP client's terminal sign-in)")
 	_ = fs.Parse(args)
 	if agentArg == "" && fs.NArg() > 0 {
 		agentArg = fs.Arg(0)
 	}
-	cfg, err := config.LoadClient(*cfgPath)
+	if *login {
+		if err := client.ACPLogin(context.Background(), client.LoginOptions{
+			ConfigPath: *cfgPath,
+			Out:        os.Stderr,
+			Read:       promptLine,
+			ReadSecret: promptSecret,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "%s acp: %v\n", prog, err)
+			os.Exit(1)
+		}
+		return
+	}
+	load := func() (config.ClientConfig, error) {
+		cfg, err := config.LoadClient(*cfgPath)
+		if err != nil {
+			return cfg, err
+		}
+		if *serverURL != "" {
+			cfg.Server = *serverURL
+		}
+		if *token != "" {
+			cfg.Token = *token
+		}
+		return cfg, nil
+	}
+	cfg, err := load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s acp: %v\n", prog, err)
 		os.Exit(1)
 	}
-	if *serverURL != "" {
-		cfg.Server = *serverURL
-	}
-	if *token != "" {
-		cfg.Token = *token
-	}
-	if err := client.RunACP(context.Background(), cfg, client.ACPOptions{Agent: agentArg, Model: *model, Cwd: *cwd, ConfigPath: *cfgPath}); err != nil {
+	if err := client.RunACP(context.Background(), cfg, client.ACPOptions{Agent: agentArg, Model: *model, Cwd: *cwd, ConfigPath: *cfgPath, Reload: load, Version: version}); err != nil {
 		fmt.Fprintf(os.Stderr, "%s acp: %v\n", prog, err)
 		os.Exit(1)
 	}
+}
+
+// stdinLines is shared so answers typed ahead are not lost between prompts.
+var stdinLines = bufio.NewReader(os.Stdin)
+
+// promptLine asks on stderr and reads one line from stdin.
+func promptLine(prompt string) (string, error) {
+	fmt.Fprint(os.Stderr, prompt)
+	line, err := stdinLines.ReadString('\n')
+	if err == io.EOF && line != "" {
+		err = nil
+	}
+	return strings.TrimRight(line, "\r\n"), err
+}
+
+// promptSecret is promptLine without echo on a terminal.
+func promptSecret(prompt string) (string, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return promptLine(prompt)
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	return string(b), err
 }
 
 // runACPC opens the optional acpc terminal UI on `sub acp <agent>`.
@@ -293,7 +337,7 @@ Usage:
   %s ui [--model <m>] [--cwd <dir>]   (the launcher, always)
   %s init [--server https://host] [--token sub_k_...] [--agent claude]
   %s [claude|codex|gemini|pi|opencode|agy] [--model <m>] [--resume <id>]
-  %s acp [claude|codex] [--model <m>] [--cwd <dir>]   (ACP on stdio, for Zed and other editors)
+  %s acp [claude|codex] [--model <m>] [--cwd <dir>] [--login]   (ACP on stdio, for Zed and other editors)
   %s acpc [claude|codex] [--model <m>] [--cwd <dir>] [-- <acpc args>]   (optional acpc terminal UI)
   %s login   (portal password -> transcript key: sync sessions with the server, encrypted)
   %s sync [--yes] [--cwd <dir>] [<session id>...]   (upload this project's local sessions)
