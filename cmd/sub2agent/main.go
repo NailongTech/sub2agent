@@ -36,6 +36,9 @@ func main() {
 		case "acp":
 			runACP(prog, os.Args[2:])
 			return
+		case "host":
+			runHost(prog, os.Args[2:])
+			return
 		case "acpc":
 			runACPC(prog, os.Args[2:])
 			return
@@ -192,6 +195,11 @@ func runACP(prog string, args []string) {
 		}
 		return
 	}
+	if strings.HasPrefix(agentArg, "local:") {
+		// Local agents run under the Local Host (spec §13.3).
+		runLocalACP(prog, *cfgPath, agentArg)
+		return
+	}
 	load := func() (config.ClientConfig, error) {
 		cfg, err := config.LoadClient(*cfgPath)
 		if err != nil {
@@ -338,6 +346,8 @@ Usage:
   %s init [--server https://host] [--token sub_k_...] [--agent claude]
   %s [claude|codex|gemini|pi|opencode|agy] [--model <m>] [--resume <id>]
   %s acp [claude|codex] [--model <m>] [--cwd <dir>] [--login]   (ACP on stdio, for Zed and other editors)
+  %s acp local:<agent>   (ACP on stdio through the Local Host: local claude, codex or a [local] agent)
+  %s host [--auto] [status|stop]   (run or manage the Local Host)
   %s acpc [claude|codex] [--model <m>] [--cwd <dir>] [-- <acpc args>]   (optional acpc terminal UI)
   %s login   (portal password -> transcript key: sync sessions with the server, encrypted)
   %s sync [--yes] [--cwd <dir>] [<session id>...]   (upload this project's local sessions)
@@ -345,7 +355,7 @@ Usage:
 
 Config:
   ~/.config/sub2agent/config.toml (override with --config or SUB2AGENT_CONFIG)
-`, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog)
+`, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog)
 }
 
 // runLogin saves the transcript key the portal password derives, so the

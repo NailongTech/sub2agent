@@ -18,6 +18,9 @@ type ClientConfig struct {
 	Project      ProjectConfig    `toml:"project"`
 	Transcript   TranscriptConfig `toml:"transcript"`
 	Terminal     TerminalConfig   `toml:"terminal"`
+	// Local configures the agents Local Host runs on this machine
+	// (dev-docs/spec.md §13.2).
+	Local LocalConfig `toml:"local,omitempty"`
 	// Keepalive is how often sub pings the server; a connection silent for
 	// three intervals is taken as dead and reconnected. Default "20s".
 	Keepalive string `toml:"keepalive"`
@@ -79,6 +82,28 @@ type TerminalConfig struct {
 	// "always" draws them from the first confirmed one, "never" passes
 	// the remote PTY through untouched.
 	Predict string `toml:"predict"`
+}
+
+// LocalConfig lists local agents. An entry whose id names a built-in agent
+// (claude, codex) replaces it; other ids add an agent.
+type LocalConfig struct {
+	Agents []LocalAgent `toml:"agents,omitempty"`
+}
+
+// LocalAgent is one ACP agent Local Host starts as the user, with the
+// user's own login and configuration.
+type LocalAgent struct {
+	ID   string `toml:"id"`
+	Name string `toml:"name,omitempty"`
+	// Command is the program and its arguments; it speaks ACP on stdio,
+	// or codex's app-server protocol when Translate is "codex".
+	Command   []string          `toml:"command,omitempty"`
+	Env       map[string]string `toml:"env,omitempty"`
+	Translate string            `toml:"translate,omitempty"`
+	// Prompt names the prompt content the agent accepts beyond text:
+	// "image", "audio", "embedded_context".
+	Prompt   []string `toml:"prompt,omitempty"`
+	Disabled bool     `toml:"disabled,omitempty"`
 }
 
 // Predict modes for TerminalConfig.Predict.

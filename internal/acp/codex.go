@@ -3,6 +3,7 @@ package acp
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,8 +16,13 @@ type CodexBridge struct {
 	ShadowDir string
 	Model     string
 	Version   string
-	ToAgent   func([]byte) // one app-server message
-	ToClient  func([]byte) // one ACP message
+	// Local runs the user's own codex on their machine (Local Host,
+	// dev-docs/spec.md §13.2): threads use the session's cwd and the
+	// user's codex sandbox settings, and earlier threads can be loaded.
+	// Unset (the server): every thread is pinned to ShadowDir, read-only.
+	Local    bool
+	ToAgent  func([]byte) // one app-server message
+	ToClient func([]byte) // one ACP message
 
 	mu      sync.Mutex
 	nextID  int64
@@ -77,6 +83,7 @@ func (b *CodexBridge) FromClient(raw []byte) {
 	}
 	var p struct {
 		SessionID string            `json:"sessionId"`
+		Cwd       string            `json:"cwd"`
 		Prompt    []json.RawMessage `json:"prompt"`
 	}
 	_ = json.Unmarshal(m.Params, &p)
@@ -95,7 +102,7 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			b.reply(Response(m.ID, map[string]any{
 				"protocolVersion": 1,
 				"agentCapabilities": map[string]any{
-					"loadSession":        false, // each connection has a fresh home: no earlier threads
+					"loadSession":        b.Local, // on the server each connection has a fresh home: no earlier threads
 					"promptCapabilities": map[string]bool{"image": true, "audio": false, "embeddedContext": true},
 				},
 				"agentInfo":   map[string]string{"name": "codex (sub2agent)", "version": b.Version},
@@ -103,7 +110,11 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			}))
 		})
 	case "session/new":
-		params := map[string]any{"cwd": b.ShadowDir, "sandbox": "read-only"}
+		params, bad := b.threadParams(p.Cwd)
+		if bad != nil {
+			fail(bad)
+			return
+		}
 		if b.Model != "" {
 			params["model"] = b.Model
 		}
@@ -128,7 +139,12 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			fail(&RPCError{Code: CodeInvalidParams, Message: "sessionId is required"})
 			return
 		}
-		params := map[string]any{"threadId": p.SessionID, "cwd": b.ShadowDir, "sandbox": "read-only"}
+		params, bad := b.threadParams(p.Cwd)
+		if bad != nil {
+			fail(bad)
+			return
+		}
+		params["threadId"] = p.SessionID
 		if b.Model != "" {
 			params["model"] = b.Model
 		}
@@ -199,6 +215,19 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			fail(&RPCError{Code: CodeMethodNotFound, Message: "codex over ACP: " + m.Method + " is not supported"})
 		}
 	}
+}
+
+// threadParams are the thread/start and thread/resume fields that place a
+// thread: on the server the shadow dir, read-only, whatever the editor
+// sent; locally the session's own absolute cwd and the user's sandbox.
+func (b *CodexBridge) threadParams(cwd string) (map[string]any, *RPCError) {
+	if !b.Local {
+		return map[string]any{"cwd": b.ShadowDir, "sandbox": "read-only"}, nil
+	}
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		return nil, &RPCError{Code: CodeInvalidParams, Message: "cwd must be an absolute path"}
+	}
+	return map[string]any{"cwd": cwd}, nil
 }
 
 // codexInput turns ACP content blocks into app-server user input.
@@ -283,6 +312,9 @@ func (b *CodexBridge) FromAgent(raw []byte) {
 		if m.Method == "mcpServer/elicitation/request" && b.askRemoteApproval(m) {
 			return
 		}
+		if b.Local && b.askHarnessApproval(m) {
+			return
+		}
 		b.ToAgent(Encode(codexRefusal(m)))
 	default:
 		b.notification(m)
@@ -364,6 +396,91 @@ func (b *CodexBridge) askRemoteApproval(m *Msg) bool {
 		"options": []map[string]string{
 			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
 			{"optionId": "allow_always", "name": "Always allow " + p.Meta.ToolName + " in this session", "kind": "allow_always"},
+			{"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+		},
+	}))
+	return true
+}
+
+// askHarnessApproval forwards codex's own command and file-change approvals
+// to the editor when the bridge runs the user's codex (Local): the harness
+// decides when to ask, sub only carries the question and the answer. It
+// reports false for any other request, which is then refused.
+func (b *CodexBridge) askHarnessApproval(m *Msg) bool {
+	var p struct {
+		ThreadID string `json:"threadId"`
+		ItemID   string `json:"itemId"`
+		Command  string `json:"command"`
+		Cwd      string `json:"cwd"`
+		Reason   string `json:"reason"`
+		Root     string `json:"grantRoot"`
+	}
+	if json.Unmarshal(m.Params, &p) != nil || p.ThreadID == "" || p.ItemID == "" {
+		return false
+	}
+	var title, kind string
+	input := map[string]any{}
+	switch m.Method {
+	case "item/commandExecution/requestApproval":
+		title, kind = "Run a command", "execute"
+		if p.Command != "" {
+			title = "Run " + p.Command
+			input["command"] = p.Command
+		}
+		if p.Cwd != "" {
+			input["cwd"] = p.Cwd
+		}
+	case "item/fileChange/requestApproval":
+		title, kind = "Apply file changes", "edit"
+		if p.Root != "" {
+			input["grantRoot"] = p.Root
+		}
+	default:
+		return false
+	}
+	if p.Reason != "" {
+		input["reason"] = p.Reason
+	}
+	answer := func(decision string) {
+		b.ToAgent(Encode(Response(m.ID, map[string]any{"decision": decision})))
+	}
+	b.mu.Lock()
+	b.init()
+	b.nextID++
+	id := codexApprovalID + strconv.FormatInt(b.nextID, 10)
+	b.asks["s:"+id] = func(r *Msg) {
+		var res struct {
+			Outcome struct {
+				Outcome  string `json:"outcome"`
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		}
+		if r.Error != nil || json.Unmarshal(r.Result, &res) != nil || res.Outcome.Outcome != "selected" {
+			answer("decline")
+			return
+		}
+		switch res.Outcome.OptionID {
+		case "allow_always":
+			answer("acceptForSession")
+		case "allow_once":
+			answer("accept")
+		default:
+			answer("decline")
+		}
+	}
+	b.mu.Unlock()
+	b.reply(Request(json.RawMessage(strconv.Quote(id)), "session/request_permission", map[string]any{
+		"sessionId": p.ThreadID,
+		"toolCall": map[string]any{
+			"toolCallId": p.ItemID,
+			"title":      title,
+			"kind":       kind,
+			"status":     "pending",
+			"rawInput":   input,
+		},
+		"options": []map[string]string{
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "allow_always", "name": "Allow for this session", "kind": "allow_always"},
 			{"optionId": "reject", "name": "Reject", "kind": "reject_once"},
 		},
 	}))

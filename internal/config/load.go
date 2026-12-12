@@ -102,7 +102,44 @@ func ValidateClient(cfg ClientConfig) error {
 	default:
 		return fmt.Errorf("terminal.predict = %q, want \"adaptive\", \"always\" or \"never\"", cfg.Terminal.Predict)
 	}
+	seen := map[string]bool{}
+	for i, a := range cfg.Local.Agents {
+		if !validAgentID(a.ID) {
+			return fmt.Errorf("[[local.agents]] #%d: id %q: want letters, digits, '-' or '_'", i+1, a.ID)
+		}
+		if seen[a.ID] {
+			return fmt.Errorf("[[local.agents]] id %q appears twice", a.ID)
+		}
+		seen[a.ID] = true
+		if !a.Disabled && len(a.Command) == 0 {
+			return fmt.Errorf("[[local.agents]] %s: command is empty", a.ID)
+		}
+		switch a.Translate {
+		case "", "codex":
+		default:
+			return fmt.Errorf("[[local.agents]] %s: translate = %q: want \"\" or \"codex\"", a.ID, a.Translate)
+		}
+		for _, p := range a.Prompt {
+			switch p {
+			case "image", "audio", "embedded_context":
+			default:
+				return fmt.Errorf("[[local.agents]] %s: prompt %q: want image, audio or embedded_context", a.ID, p)
+			}
+		}
+	}
 	return nil
+}
+
+func validAgentID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidKeepalive checks a keepalive setting before it is written: empty

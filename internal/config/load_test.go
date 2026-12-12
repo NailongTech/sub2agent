@@ -174,3 +174,45 @@ func TestUpdateClientRefusesInvalidAndKeepsFile(t *testing.T) {
 		}
 	}
 }
+
+// [[local.agents]] loads, and an entry the Local Host could not run
+// safely fails load instead of being skipped.
+func TestLocalAgentsLoadAndRejectBadEntries(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) string {
+		path := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cfg, err := LoadClient(write(`
+[[local.agents]]
+id = "gemini"
+name = "Gemini"
+command = ["gemini", "--experimental-acp"]
+prompt = ["image", "embedded_context"]
+env = { GEMINI_X = "1" }
+
+[[local.agents]]
+id = "codex"
+disabled = true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := cfg.Local.Agents; len(a) != 2 || a[0].Command[1] != "--experimental-acp" || a[0].Env["GEMINI_X"] != "1" || !a[1].Disabled {
+		t.Fatalf("local agents: %+v", a)
+	}
+	for name, body := range map[string]string{
+		"bad id":         "[[local.agents]]\nid = \"a b\"\ncommand = [\"x\"]\n",
+		"duplicate id":   "[[local.agents]]\nid = \"x\"\ncommand = [\"x\"]\n[[local.agents]]\nid = \"x\"\ncommand = [\"x\"]\n",
+		"no command":     "[[local.agents]]\nid = \"x\"\n",
+		"translate":      "[[local.agents]]\nid = \"x\"\ncommand = [\"x\"]\ntranslate = \"gemini\"\n",
+		"prompt content": "[[local.agents]]\nid = \"x\"\ncommand = [\"x\"]\nprompt = [\"video\"]\n",
+	} {
+		if _, err := LoadClient(write(body)); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+	}
+}

@@ -225,3 +225,76 @@ func TestCodexOtherElicitationsAreDeclined(t *testing.T) {
 		}
 	}
 }
+
+func newLocalCodexRig() *codexRig {
+	r := newCodexRig()
+	r.b.ShadowDir, r.b.Local = "", true
+	return r
+}
+
+// The user's own codex places threads in the session's cwd and keeps their
+// sandbox settings; the server's shadow dir and read-only pin do not apply.
+func TestLocalCodexThreadUsesSessionCwd(t *testing.T) {
+	r := newLocalCodexRig()
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/u/proj","mcpServers":[]}}`))
+	start := r.lastAgent(t)
+	var sp map[string]any
+	_ = json.Unmarshal(start.Params, &sp)
+	if start.Method != "thread/start" || sp["cwd"] != "/home/u/proj" || sp["sandbox"] != nil {
+		t.Fatalf("thread/start = %s", start.Params)
+	}
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"th1","cwd":"/home/u/proj","mcpServers":[]}}`))
+	resume := r.lastAgent(t)
+	_ = json.Unmarshal(resume.Params, &sp)
+	if resume.Method != "thread/resume" || sp["threadId"] != "th1" || sp["cwd"] != "/home/u/proj" || sp["sandbox"] != nil {
+		t.Fatalf("thread/resume = %s", resume.Params)
+	}
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"rel","mcpServers":[]}}`))
+	if m := r.lastClient(t); m.Error == nil || m.Error.Code != CodeInvalidParams {
+		t.Fatalf("relative cwd accepted: %+v", m)
+	}
+}
+
+// Server sessions never take the editor's cwd.
+func TestServerCodexThreadIgnoresEditorCwd(t *testing.T) {
+	r := newCodexRig()
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/etc","mcpServers":[]}}`))
+	var sp map[string]any
+	_ = json.Unmarshal(r.lastAgent(t).Params, &sp)
+	if sp["cwd"] != "/shadow" || sp["sandbox"] != "read-only" {
+		t.Fatalf("thread/start = %v", sp)
+	}
+}
+
+// Locally, codex's own command and file approvals reach the editor and its
+// choice goes back as codex's decision.
+func TestLocalCodexHarnessApprovalAsksTheEditor(t *testing.T) {
+	cases := []struct{ method, option, want string }{
+		{"item/commandExecution/requestApproval", "allow_once", "accept"},
+		{"item/commandExecution/requestApproval", "allow_always", "acceptForSession"},
+		{"item/fileChange/requestApproval", "reject", "decline"},
+	}
+	for _, c := range cases {
+		r := newLocalCodexRig()
+		r.b.FromAgent([]byte(`{"jsonrpc":"2.0","id":60,"method":"` + c.method + `","params":{"threadId":"th1","turnId":"tu1","itemId":"it9","startedAtMs":1,"command":"make test","cwd":"/p"}}`))
+		ask := r.lastClient(t)
+		if ask.Method != "session/request_permission" || !strings.Contains(string(ask.Params), `"toolCallId":"it9"`) || !strings.Contains(string(ask.Params), `"sessionId":"th1"`) {
+			t.Fatalf("editor got %s %s", ask.Method, ask.Params)
+		}
+		if len(r.toAgent) != 0 {
+			t.Fatal("answered codex before the editor did")
+		}
+		r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":` + string(ask.ID) + `,"result":{"outcome":{"outcome":"selected","optionId":"` + c.option + `"}}}`))
+		if ans := r.lastAgent(t); string(ans.ID) != "60" || !strings.Contains(string(ans.Result), `"`+c.want+`"`) {
+			t.Fatalf("%s %s: codex got %s", c.method, c.option, ans.Result)
+		}
+	}
+	// A cancelled prompt declines.
+	r := newLocalCodexRig()
+	r.b.FromAgent([]byte(`{"jsonrpc":"2.0","id":61,"method":"item/fileChange/requestApproval","params":{"threadId":"th1","turnId":"tu1","itemId":"it1","startedAtMs":1}}`))
+	ask := r.lastClient(t)
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":` + string(ask.ID) + `,"result":{"outcome":{"outcome":"cancelled"}}}`))
+	if ans := r.lastAgent(t); !strings.Contains(string(ans.Result), `"decline"`) {
+		t.Fatalf("cancelled: codex got %s", ans.Result)
+	}
+}
