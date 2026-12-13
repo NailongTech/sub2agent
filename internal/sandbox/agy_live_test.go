@@ -115,13 +115,13 @@ func runAgyAgainstMock(t *testing.T, first func(home string) []any) *agyRun {
 			t.Fatal(err)
 		}
 	}
-	if err := SeedAccountHome(home, shadow, src, "agy", nil, nil); err != nil {
+	if err := SeedAccountHome(home, shadow, src, "agy", nil, nil, nil); err != nil {
 		t.Fatalf("seed home: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "canary.txt"), []byte(agyCanary), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PrepareShadow(shadow, "/home/tenant/project", "agy", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
+	if _, err := PrepareShadow(shadow, shadow, "/home/tenant/project", "agy", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
 		t.Fatalf("prepare shadow: %v", err)
 	}
 	spec, err := (&drivers.AgyDriver{Binary: agyBin}).Prepare(drivers.PrepareInput{

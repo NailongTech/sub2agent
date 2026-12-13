@@ -287,13 +287,13 @@ args = [%q]
 	if err := os.WriteFile(filepath.Join(src, "config.toml"), []byte(accountConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedAccountHome(home, shadow, src, "codex", nil, nil); err != nil {
+	if err := SeedAccountHome(home, shadow, src, "codex", nil, nil, nil); err != nil {
 		t.Fatalf("seed home: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "canary.txt"), []byte(codexCanary), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PrepareShadow(shadow, "/home/tenant/project", "codex", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
+	if _, err := PrepareShadow(shadow, shadow, "/home/tenant/project", "codex", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
 		t.Fatalf("prepare shadow: %v", err)
 	}
 	spec, err := (&drivers.CodexDriver{Binary: codexBin}).Prepare(drivers.PrepareInput{

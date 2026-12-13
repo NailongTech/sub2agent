@@ -99,10 +99,10 @@ func TestClaudeRemoteShellToolWaitsForApproval(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, ".credentials.json"), []byte("unused"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedAccountHome(home, shadow, src, "claude", nil, nil); err != nil {
+	if err := SeedAccountHome(home, shadow, src, "claude", nil, nil, nil); err != nil {
 		t.Fatalf("seed home: %v", err)
 	}
-	if _, err := PrepareShadow(shadow, "/home/tenant/project", "claude", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
+	if _, err := PrepareShadow(shadow, shadow, "/home/tenant/project", "claude", "/bin/true", filepath.Join(root, "clip"), nil); err != nil {
 		t.Fatalf("prepare shadow: %v", err)
 	}
 	spec, err := (&drivers.ClaudeDriver{Binary: claudeBin}).Prepare(drivers.PrepareInput{

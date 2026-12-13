@@ -31,7 +31,7 @@ func (s *Session) startACP(cmd *exec.Cmd, spec *drivers.LaunchSpec, mcpArgs []st
 		return fmt.Errorf("driver %s has no ACP launch", s.agent)
 	}
 	s.acpPolicy = &acp.ServerPolicy{
-		ShadowDir:   s.shadowDir,
+		ShadowDir:   s.view.Path(s.shadowDir),
 		Remote:      acp.McpServerStdio{Name: "remote", Command: s.gw.selfExe, Args: mcpArgs, Env: []acp.EnvVar{}},
 		SessionMeta: spec.ACP.SessionMeta,
 	}
@@ -39,7 +39,7 @@ func (s *Session) startACP(cmd *exec.Cmd, spec *drivers.LaunchSpec, mcpArgs []st
 	case "":
 	case "codex":
 		s.codex = &acp.CodexBridge{
-			ShadowDir: s.shadowDir,
+			ShadowDir: s.view.Path(s.shadowDir),
 			Model:     s.model,
 			Version:   "1",
 			ToAgent:   s.writeAgent,

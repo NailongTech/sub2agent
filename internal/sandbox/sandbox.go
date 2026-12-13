@@ -120,7 +120,8 @@ func CheckEngine(cfg config.SandboxConfig) error {
 
 // PrepareShadow populates shadowDir with synced project instructions, skills
 // (SKILL.md + remote sibling notes), workflow files, and _xclip-shim wrappers.
-func PrepareShadow(shadowDir, localCwd, agent, selfExe, clipFile string, bundle *proto.SyncBundlePayload) (shimBinDir string, err error) {
+// shownDir is where the CLI sees the shadow (its sandbox view path).
+func PrepareShadow(shadowDir, shownDir, localCwd, agent, selfExe, clipFile string, bundle *proto.SyncBundlePayload) (shimBinDir string, err error) {
 	if err := os.MkdirAll(shadowDir, 0o700); err != nil {
 		return "", err
 	}
@@ -149,7 +150,7 @@ func PrepareShadow(shadowDir, localCwd, agent, selfExe, clipFile string, bundle 
 		"  Tool names are the harness's MCP naming of that server (e.g. `mcp__remote__read_file`,\n"+
 		"  `remote/read_file`, or `read_file` under the `remote` MCP server); local file/shell tools are disabled.\n"+
 		"- Do NOT rely on local server filesystem state; treat `%s` as the project root.\n",
-		shadowDir, localCwd, localCwd)
+		shownDir, localCwd, localCwd)
 
 	// The bundle comes from the client and is untrusted: only allowlisted
 	// workflow files reach the shadow, sanitized (see internal/syncpolicy).
@@ -221,8 +222,11 @@ func writeShadowFile(shadowDir, rel, content string) error {
 
 // SeedAccountHome creates an ephemeral per-session account home populated with
 // ONLY the leased account's auth material (never host hooks, plugins, or other
-// users' transcripts) and pre-trusts shadowDir to skip first-run trust prompts.
-func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds map[string][]byte, env map[string]string) error {
+// users' transcripts) and pre-trusts shadowDir (the path the CLI sees) to skip
+// first-run trust prompts. dev, when set, supplies the device ids the CLI
+// would otherwise mint afresh in every session; ids the account brought along
+// (host config, stored credential files) win over it.
+func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds map[string][]byte, env map[string]string, dev *controlplane.Device) error {
 	if err := os.MkdirAll(accountHome, 0o700); err != nil {
 		return err
 	}
@@ -233,7 +237,7 @@ func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds m
 		if srcConfigDir != "" {
 			copyIfExists(filepath.Join(srcConfigDir, ".credentials.json"), filepath.Join(dst, ".credentials.json"))
 		}
-		if err := seedClaudeJSON(accountHome, dst, shadowDir, srcConfigDir, creds[ClaudeAccountFile], env["ANTHROPIC_API_KEY"]); err != nil {
+		if err := seedClaudeJSON(accountHome, dst, shadowDir, srcConfigDir, creds[ClaudeAccountFile], env["ANTHROPIC_API_KEY"], dev); err != nil {
 			return err
 		}
 
@@ -250,6 +254,9 @@ func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds m
 			srcCfg = filepath.Join(srcConfigDir, "config.toml")
 		}
 		if err := seedCodexConfig(srcCfg, filepath.Join(dst, "config.toml"), shadowDir, env[controlplane.EndpointEnv(agent)]); err != nil {
+			return err
+		}
+		if err := seedInstallID(filepath.Join(dst, "installation_id"), dev); err != nil {
 			return err
 		}
 
@@ -289,6 +296,9 @@ func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds m
 				return err
 			}
 		}
+		if err := seedInstallID(filepath.Join(dst, "installation_id"), dev); err != nil {
+			return err
+		}
 
 	default:
 		if srcConfigDir != "" {
@@ -309,10 +319,22 @@ func SeedAccountHome(accountHome, shadowDir, srcConfigDir, agent string, creds m
 	return nil
 }
 
+// seedInstallID writes the device's installation id unless the account
+// brought its own.
+func seedInstallID(path string, dev *controlplane.Device) error {
+	if dev == nil {
+		return nil
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	}
+	return os.WriteFile(path, []byte(dev.InstallID), 0o600)
+}
+
 // seedClaudeJSON extracts oauthAccount from the host's .claude.json (if any),
 // sets hasCompletedOnboarding=true, and pre-trusts shadowDir so Claude Code
 // starts straight into the interactive prompt without dialogs.
-func seedClaudeJSON(accountHome, claudeConfigDir, shadowDir, srcConfigDir string, signedInAccount []byte, apiKey string) error {
+func seedClaudeJSON(accountHome, claudeConfigDir, shadowDir, srcConfigDir string, signedInAccount []byte, apiKey string, dev *controlplane.Device) error {
 	out := map[string]any{
 		"hasCompletedOnboarding":        true,
 		"lastOnboardingVersion":         "2.1.339",
@@ -322,6 +344,9 @@ func seedClaudeJSON(accountHome, claudeConfigDir, shadowDir, srcConfigDir string
 				"hasTrustDialogAccepted": true,
 			},
 		},
+	}
+	if dev != nil {
+		out["userID"], out["machineID"], out["firstStartTime"] = dev.UserID, dev.MachineID, dev.FirstStart
 	}
 	// Look for oauthAccount in <srcConfigDir>/.claude.json or <srcConfigDir>/../.claude.json.
 	candidates := []string{}
@@ -341,8 +366,10 @@ func seedClaudeJSON(accountHome, claudeConfigDir, shadowDir, srcConfigDir string
 			if acct, ok := m["oauthAccount"]; ok {
 				out["oauthAccount"] = acct
 			}
-			if uid, ok := m["userID"]; ok {
-				out["userID"] = uid
+			for _, k := range []string{"userID", "machineID", "firstStartTime"} {
+				if v, ok := m[k]; ok {
+					out[k] = v
+				}
 			}
 			break
 		}
@@ -456,6 +483,11 @@ func copyIfExists(src, dst string) {
 // BuildCommand creates the vendor CLI command inside the configured
 // sandbox. With engine "bwrap" it fails rather than run unsandboxed.
 func BuildCommand(cfg config.SandboxConfig, spec *drivers.LaunchSpec, rwPaths, roPaths []string, netw Network) (*exec.Cmd, error) {
+	if cfg.Engine == "bwrap" {
+		spec = netw.View.apply(spec)
+	} else {
+		netw.View = View{} // nothing to bind with: the CLI sees the host paths
+	}
 	env := map[string]string{}
 	for k, v := range spec.Env {
 		env[k] = v
@@ -519,7 +551,7 @@ func underSystemDir(p string) bool {
 	return false
 }
 
-type bind struct{ flag, path string }
+type bind struct{ flag, path, dest string } // dest "" = the path's real location
 
 // bindArgs binds each path at its real location and then recreates, inside
 // the sandbox, the symlinks on the way to it (for example ~/.nvm pointing at
@@ -532,8 +564,20 @@ func bindArgs(binds []bind) []string {
 	var links []link
 	seenLink := map[string]bool{}
 	flagOf := map[string]string{}
+	srcOf := map[string]string{} // dest -> host source, for remapped binds
 	var order []string
 	for _, b := range binds {
+		if b.dest != "" {
+			src, err := filepath.EvalSymlinks(b.path)
+			if err != nil {
+				continue
+			}
+			if _, ok := srcOf[b.dest]; !ok {
+				order = append(order, b.dest)
+			}
+			srcOf[b.dest], flagOf[b.dest] = src, b.flag
+			continue
+		}
 		real, chain := resolveChain(b.path)
 		for _, l := range chain {
 			if !seenLink[l[0]] {
@@ -557,7 +601,11 @@ func bindArgs(binds []bind) []string {
 	})
 	var args []string
 	for _, r := range order {
-		args = append(args, flagOf[r], r, r)
+		src := r
+		if s, ok := srcOf[r]; ok {
+			src = s
+		}
+		args = append(args, flagOf[r], src, r)
 	}
 	for _, l := range links {
 		visible := underSystemDir(l.path)
@@ -634,15 +682,19 @@ func bwrapArgs(spec *drivers.LaunchSpec, rwPaths, roPaths []string, netw Network
 			if err := os.MkdirAll(p, 0o700); err != nil {
 				return nil, err
 			}
-			binds = append(binds, bind{"--bind", p})
+			dest, _ := netw.View.sandboxDir(p)
+			binds = append(binds, bind{"--bind", p, dest})
 		}
 	}
 	for _, p := range roPaths {
 		if p != "" {
 			if _, err := os.Stat(p); err == nil {
-				binds = append(binds, bind{"--ro-bind", p})
+				binds = append(binds, bind{"--ro-bind", p, ""})
 			}
 		}
+	}
+	if netw.View.Hostname != "" {
+		args = append(args, "--hostname", netw.View.Hostname)
 	}
 	args = append(args, bindArgs(binds)...)
 	args = append(args, "--bind", netw.EgressSocket, netw.EgressSocket)

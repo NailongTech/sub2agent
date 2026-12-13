@@ -30,6 +30,9 @@ type Network struct {
 	// HostProxyURL is the egress proxy's TCP URL for engine "none", where
 	// the CLI shares the host network.
 	HostProxyURL string
+	// View is where the session's own dirs appear inside the sandbox and
+	// its hostname; the zero View keeps host paths (engine "none" always).
+	View View
 }
 
 // RunNetFwd implements NetFwdCommand: <egress-socket> <listen-addr> -- <cli> [args...].

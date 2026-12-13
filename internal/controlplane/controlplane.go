@@ -36,7 +36,10 @@ type AccountLease struct {
 	Credentials map[string][]byte // optional ephemeral credential files to inject into sandbox
 	Env         map[string]string // e.g. CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY
 	ProxyURL    string            // http://, https://, or socks5://
-	ExpiresAt   time.Time
+	// Device is the machine the account appears to be on; nil from a
+	// provider that keeps none (the session then makes a throwaway one).
+	Device    *Device
+	ExpiresAt time.Time
 }
 
 // UsageReport carries exact per-turn token usage captured passively on the server.

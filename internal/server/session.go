@@ -263,12 +263,14 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ts := g.openTranscripts(r.Context(), principal.UserID, &hello, shadowDir, accountHome)
+	dev := leaseDevice(lease)
+	view := g.sandboxView(dev, accountHome, shadowDir, stageDir, hello.Cwd)
+	ts := g.openTranscripts(r.Context(), principal.UserID, &hello, view.Path(shadowDir), view.Path(accountHome))
 	wp := proto.WelcomePayload{
 		SessionID:    sessID,
 		Agent:        hello.Agent,
 		Mode:         hello.Mode,
-		ShadowCwd:    shadowDir,
+		ShadowCwd:    view.Path(shadowDir),
 		Capabilities: welcomeCapabilities(hello.Mode),
 	}
 	if hello.Transcripts != nil {
@@ -354,7 +356,7 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := g.startSession(sessID, principal.UserID, hello, lease, sessRoot, shadowDir, accountHome, stageDir, syncBundle, initialTools, ts)
+	sess, err := g.startSession(sessID, principal.UserID, hello, lease, view, sessRoot, shadowDir, accountHome, stageDir, syncBundle, initialTools, ts)
 	if err != nil {
 		_ = g.cp.ReleaseLease(context.Background(), lease.LeaseID, controlplane.ReleaseError)
 		os.RemoveAll(sessRoot)
@@ -390,8 +392,11 @@ type Session struct {
 	accountHome string
 	stageDir    string
 	sessRoot    string
-	lease       *controlplane.AccountLease
-	gw          *Gateway
+	// view is where the dirs above appear to the CLI, and so to the model
+	// and the client: every path sent out goes through view.Path.
+	view  sandbox.View
+	lease *controlplane.AccountLease
+	gw    *Gateway
 
 	mode         proto.Mode
 	cmd          *exec.Cmd
@@ -433,6 +438,7 @@ func (g *Gateway) startSession(
 	id, userID string,
 	hello proto.HelloPayload,
 	lease *controlplane.AccountLease,
+	view sandbox.View,
 	sessRoot, shadowDir, accountHome, stageDir string,
 	syncBundle *proto.SyncBundlePayload,
 	initialTools []proto.MCPToolDef,
@@ -449,6 +455,7 @@ func (g *Gateway) startSession(
 		accountHome: accountHome,
 		stageDir:    stageDir,
 		sessRoot:    sessRoot,
+		view:        view,
 		lease:       lease,
 		gw:          g,
 		spool:       NewSpool(g.cfg.SpoolBytes),
@@ -460,7 +467,7 @@ func (g *Gateway) startSession(
 		startedAt:   time.Now(),
 	}
 
-	if err := sandbox.SeedAccountHome(accountHome, shadowDir, lease.ConfigDir, hello.Agent, lease.Credentials, lease.Env); err != nil {
+	if err := sandbox.SeedAccountHome(accountHome, view.Path(shadowDir), lease.ConfigDir, hello.Agent, lease.Credentials, lease.Env, leaseDevice(lease)); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -469,7 +476,7 @@ func (g *Gateway) startSession(
 	}
 
 	// The project's recent sessions, where the harness resumes them from.
-	if err := ts.mount(filepath.Join(accountHome, ".claude", "projects", encodeShadowProject(shadowDir))); err != nil {
+	if err := ts.mount(filepath.Join(accountHome, ".claude", "projects", encodeShadowProject(view.Path(shadowDir)))); err != nil {
 		cancel()
 		return nil, fmt.Errorf("transcripts: %w", err)
 	}
@@ -487,7 +494,7 @@ func (g *Gateway) startSession(
 	}
 	s.bridge = br
 
-	shimBinDir, err := sandbox.PrepareShadow(shadowDir, hello.Cwd, hello.Agent, g.selfExe, br.ClipFile(), syncBundle)
+	shimBinDir, err := sandbox.PrepareShadow(shadowDir, view.Path(shadowDir), hello.Cwd, hello.Agent, g.selfExe, br.ClipFile(), syncBundle)
 	if err != nil {
 		br.Close()
 		cancel()
@@ -507,7 +514,7 @@ func (g *Gateway) startSession(
 		return nil, fmt.Errorf("egress proxy: %w", err)
 	}
 	proxyCleanup := egress.Close
-	netw := sandbox.Network{SelfExe: g.selfExe, EgressSocket: egressSock}
+	netw := sandbox.Network{SelfExe: g.selfExe, EgressSocket: egressSock, View: view}
 	if g.cfg.Sandbox.Engine == "none" {
 		if netw.HostProxyURL, err = egress.ListenTCP(); err != nil {
 			proxyCleanup()
@@ -528,6 +535,7 @@ func (g *Gateway) startSession(
 	}
 	spec, err := drv.Prepare(drivers.PrepareInput{
 		ShadowDir:    shadowDir,
+		ShadowView:   view.Path(shadowDir),
 		AccountHome:  accountHome,
 		MCPCommand:   append([]string{g.selfExe}, br.MCPArgs()...),
 		RemoteTools:  mcpToolNames(initialTools),
@@ -842,7 +850,7 @@ func (s *Session) Attach(conn *websocket.Conn, lastServerSeq uint64, steal, resu
 			SessionID: s.id,
 			Agent:     s.agent,
 			Mode:      s.mode,
-			ShadowCwd: s.shadowDir,
+			ShadowCwd: s.view.Path(s.shadowDir),
 			Resumed:   true,
 			Gap:       !ok,
 		})
@@ -1010,7 +1018,7 @@ func (s *Session) handleClientFrame(env proto.Envelope) {
 			if err := os.WriteFile(dst, raw, 0o600); err == nil {
 				s.sendControl(proto.FrameFileStaged, p.ReqID, map[string]string{
 					"req_id":      p.ReqID,
-					"remote_path": dst,
+					"remote_path": s.view.Path(dst),
 				})
 			}
 		}

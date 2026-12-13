@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -289,7 +290,28 @@ func LoadServer(path string) (ServerConfig, error) {
 	if cfg.Transcript.MountRecent <= 0 {
 		cfg.Transcript.MountRecent = 50
 	}
+	if cfg.Sandbox.Home == "" {
+		cfg.Sandbox.Home = "/home/dev"
+	}
+	if err := checkSandboxHome(cfg.Sandbox.Home); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// checkSandboxHome rejects a sandbox home the sandbox cannot bind on its
+// own: it must be absolute and clean, and not the root, the tmpfs /tmp, or
+// anything under the system dirs bound from the host.
+func checkSandboxHome(h string) error {
+	if !strings.HasPrefix(h, "/") || path.Clean(h) != h || h == "/" {
+		return fmt.Errorf("sandbox.home = %q: want a clean absolute path other than /", h)
+	}
+	for _, sys := range []string{"/tmp", "/proc", "/dev", "/sys", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/run", "/var", "/opt", "/nix", "/snap"} {
+		if h == sys || strings.HasPrefix(h, sys+"/") {
+			return fmt.Errorf("sandbox.home = %q: must not be in %s", h, sys)
+		}
+	}
+	return nil
 }
 
 // QuotaAfterUseInterval parses QuotaAfterUse: 0 for off, 10m by default.

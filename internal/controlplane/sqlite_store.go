@@ -517,6 +517,11 @@ func (p *SQLiteProvider) AcquireLease(ctx context.Context, req LeaseRequest) (*A
 		}
 		proxyURL = string(plain)
 	}
+	dev, err := p.accountDevice(ctx, chosen.id)
+	if err != nil {
+		_ = p.ReleaseLease(ctx, leaseID, ReleaseError)
+		return nil, err
+	}
 
 	return &AccountLease{
 		LeaseID:     leaseID,
@@ -527,6 +532,7 @@ func (p *SQLiteProvider) AcquireLease(ctx context.Context, req LeaseRequest) (*A
 		Credentials: creds,
 		Env:         env,
 		ProxyURL:    proxyURL,
+		Device:      dev,
 		ExpiresAt:   exp,
 	}, nil
 }

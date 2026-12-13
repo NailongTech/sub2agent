@@ -29,7 +29,11 @@ type ACPLaunch struct {
 
 // PrepareInput supplies everything a Driver needs to configure a shadow dir.
 type PrepareInput struct {
-	ShadowDir   string
+	ShadowDir string
+	// ShadowView is where the CLI sees ShadowDir inside the sandbox, for
+	// paths written into files (args, env and workdir are remapped by the
+	// sandbox). Empty: ShadowDir.
+	ShadowView  string
 	AccountHome string
 	MCPCommand  []string // e.g. [sub2agentd, "_mcp-shim", callbackFile, toolsFile, listedFile]
 	// RemoteTools names the client tools the remote MCP server offers at
@@ -41,6 +45,13 @@ type PrepareInput struct {
 	SafeSettings map[string]any // allowlisted project-level behavioral settings
 	ExtraArgs    []string
 	IsRoot       bool
+}
+
+func (in PrepareInput) shadowView() string {
+	if in.ShadowView != "" {
+		return in.ShadowView
+	}
+	return in.ShadowDir
 }
 
 // Driver adapts one official coding CLI to sub2agentd's server runtime.
