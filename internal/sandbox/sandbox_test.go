@@ -36,7 +36,7 @@ func claudeImport(s string) (string, bool) {
 func prepare(t *testing.T, cwd string, b *proto.SyncBundlePayload) string {
 	t.Helper()
 	shadow := filepath.Join(t.TempDir(), "workspace")
-	if _, err := PrepareShadow(shadow, cwd, "claude", "", "", b); err != nil {
+	if _, err := PrepareShadow(shadow, shadow, cwd, "claude", "", "", b); err != nil {
 		t.Fatalf("PrepareShadow: %v", err)
 	}
 	return shadow
@@ -140,7 +140,7 @@ func TestShadowWriteDoesNotFollowSymlinks(t *testing.T) {
 			if err := os.Symlink(target, link); err != nil {
 				t.Fatal(err)
 			}
-			_, err := PrepareShadow(shadow, "/home/tenant/project", "claude", "", "", &proto.SyncBundlePayload{
+			_, err := PrepareShadow(shadow, shadow, "/home/tenant/project", "claude", "", "", &proto.SyncBundlePayload{
 				ExtraFiles: []proto.SyncFile{{RelPath: tc.rel, Content: "PLANTED"}},
 			})
 			if err == nil {
@@ -206,7 +206,7 @@ hide_full_access_warning = true
 	}
 	home := filepath.Join(t.TempDir(), "home")
 	shadow := "/srv/sessions/s1/workspace"
-	if err := SeedAccountHome(home, shadow, src, "codex", nil, nil); err != nil {
+	if err := SeedAccountHome(home, shadow, src, "codex", nil, nil, nil); err != nil {
 		t.Fatalf("SeedAccountHome: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
@@ -241,7 +241,7 @@ hide_full_access_warning = true
 	if err := os.WriteFile(filepath.Join(bad, "config.toml"), []byte("model = \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedAccountHome(filepath.Join(t.TempDir(), "home"), shadow, bad, "codex", nil, nil); err == nil {
+	if err := SeedAccountHome(filepath.Join(t.TempDir(), "home"), shadow, bad, "codex", nil, nil, nil); err == nil {
 		t.Error("an account config that does not parse was accepted")
 	}
 }
@@ -271,7 +271,7 @@ func TestSeededAgySettingsCannotRunHarnessCommands(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "settings.json"), []byte(planted), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedAccountHome(home, filepath.Join(root, "shadow"), src, "agy", nil, nil); err != nil {
+	if err := SeedAccountHome(home, filepath.Join(root, "shadow"), src, "agy", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
@@ -297,7 +297,7 @@ func TestSeededAgySettingsCannotRunHarnessCommands(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "settings.json"), []byte(`{"model":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedAccountHome(filepath.Join(root, "home2"), filepath.Join(root, "shadow"), src, "agy", nil, nil); err == nil {
+	if err := SeedAccountHome(filepath.Join(root, "home2"), filepath.Join(root, "shadow"), src, "agy", nil, nil, nil); err == nil {
 		t.Errorf("an unparsable account settings.json was accepted")
 	}
 }
@@ -319,7 +319,7 @@ func TestSeededCodexConfigCarriesTheAccountsEndpoint(t *testing.T) {
 	}
 	home := filepath.Join(root, "home")
 	env := map[string]string{"OPENAI_BASE_URL": "https://relay.example/v1"}
-	if err := SeedAccountHome(home, "/work", src, "codex", nil, env); err != nil {
+	if err := SeedAccountHome(home, "/work", src, "codex", nil, env, nil); err != nil {
 		t.Fatalf("SeedAccountHome: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
@@ -340,7 +340,7 @@ func TestSeededCodexConfigCarriesTheAccountsEndpoint(t *testing.T) {
 	// No endpoint (or a subscription account): the vendor's own, never
 	// whatever the account's config file happened to say.
 	home = filepath.Join(root, "home2")
-	if err := SeedAccountHome(home, "/work", src, "codex", nil, nil); err != nil {
+	if err := SeedAccountHome(home, "/work", src, "codex", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ = os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
@@ -349,7 +349,7 @@ func TestSeededCodexConfigCarriesTheAccountsEndpoint(t *testing.T) {
 	}
 
 	if err := SeedAccountHome(filepath.Join(root, "home3"), "/work", "", "codex", nil,
-		map[string]string{"OPENAI_BASE_URL": "http://relay.example/v1"}); err == nil {
+		map[string]string{"OPENAI_BASE_URL": "http://relay.example/v1"}, nil); err == nil {
 		t.Error("a plain-http endpoint on another host was seeded")
 	}
 }

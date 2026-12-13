@@ -49,6 +49,7 @@ listen = "127.0.0.1:8444"
 engine = "bwrap"
 bwrap_path = "/usr/bin/bwrap"
 block_private_net = true
+home = "/home/dev"
 ```
 
 | 设置 | 用途 |
@@ -61,5 +62,6 @@ block_private_net = true
 | `[security].master_key_file` | 加密主密钥文件路径。也可用 `SUB2AGENTD_MASTER_KEY` 提供密钥。 |
 | `[admin].listen` | 门户监听地址。置空可关闭门户。 |
 | `[sandbox]` | Bubblewrap 和网络隔离设置。 |
+| `[sandbox].home` | 沙箱内 CLI 看到的 HOME，工作目录为 `<home>/<项目名>`。每个会话都相同，同一账号的主机名和设备 ID 也固定不变，看起来始终是同一台机器。默认 `/home/dev`。 |
 | `[binaries]` | 各 Agent CLI 的可执行文件名或路径。 |
 | `[acp_binaries]` | 为需要外部 ACP 适配器的 Agent 指定可执行文件。 |

@@ -165,4 +165,8 @@ type SandboxConfig struct {
 	Engine          string `toml:"engine"` // "bwrap" | "none"
 	BwrapPath       string `toml:"bwrap_path"`
 	BlockPrivateNet bool   `toml:"block_private_net"`
+	// Home is the HOME every sandboxed CLI sees; its cwd is <home>/<project>.
+	// The same for every session, so an account looks like one machine.
+	// Default "/home/dev".
+	Home string `toml:"home"`
 }

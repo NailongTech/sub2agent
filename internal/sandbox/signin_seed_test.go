@@ -20,7 +20,7 @@ func TestAgyLoginIsSeededAsTokenFile(t *testing.T) {
 	}
 	home := t.TempDir()
 	tok := []byte(`{"token":{"access_token":"a","refresh_token":"r"},"auth_method":"consumer","id_token_email":"x@example.com"}`)
-	if err := SeedAccountHome(home, "/work", "", "agy", map[string][]byte{AgyTokenFile: tok}, nil); err != nil {
+	if err := SeedAccountHome(home, "/work", "", "agy", map[string][]byte{AgyTokenFile: tok}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(home, AgyTokenFile))
@@ -47,7 +47,7 @@ func TestCodexSeededConfigKeepsLoginInFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := SeedAccountHome(home, "/work", srcDir, "codex", map[string][]byte{CodexAuthFile: []byte(`{}`)}, nil); err != nil {
+		if err := SeedAccountHome(home, "/work", srcDir, "codex", map[string][]byte{CodexAuthFile: []byte(`{}`)}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		var cfg map[string]any
@@ -68,7 +68,7 @@ func TestClaudeProfileComesFromSignIn(t *testing.T) {
 	if err := SeedAccountHome(home, "/work", "", "claude", map[string][]byte{
 		ClaudeCredentialsFile: []byte(`{"claudeAiOauth":{"accessToken":"a"}}`),
 		ClaudeAccountFile:     []byte(acct),
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{".claude.json", ".claude/.claude.json"} {
@@ -88,7 +88,7 @@ func TestClaudeProfileComesFromSignIn(t *testing.T) {
 func TestClaudeAPIKeyApprovalSurvivesFreshHome(t *testing.T) {
 	const key = "sk-ant-api03-test-key-for-claude-code-approval"
 	home := t.TempDir()
-	if err := SeedAccountHome(home, "/work", "", "claude", nil, map[string]string{"ANTHROPIC_API_KEY": key}); err != nil {
+	if err := SeedAccountHome(home, "/work", "", "claude", nil, map[string]string{"ANTHROPIC_API_KEY": key}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []string{".claude.json", ".claude/.claude.json"} {

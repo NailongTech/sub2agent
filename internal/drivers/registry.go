@@ -439,7 +439,7 @@ func (d *AgyDriver) Prepare(in PrepareInput) (*LaunchSpec, error) {
 	}
 	settingsPath := filepath.Join(agDir, "sub2agent-settings.json")
 	settingsCfg := map[string]any{
-		"trustedWorkspaces":       []string{in.ShadowDir},
+		"trustedWorkspaces":       []string{in.shadowView()},
 		"allowNonWorkspaceAccess": false,
 		"statusLine":              map[string]any{"enabled": false},
 		"permissions": map[string]any{

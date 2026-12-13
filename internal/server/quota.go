@@ -150,7 +150,11 @@ func (g *Gateway) runQuotaRead(ctx context.Context, qs QuotaStore, accountID, ag
 			return nil, err
 		}
 	}
-	if err := sandbox.SeedAccountHome(home, work, lease.ConfigDir, agent, lease.Credentials, lease.Env); err != nil {
+	// The same machine the account's sessions run on: device, HOME, cwd
+	// (dev-docs/spec.md §10.3 "Stable device per account").
+	dev := leaseDevice(lease)
+	view := g.sandboxView(dev, home, work, "", "")
+	if err := sandbox.SeedAccountHome(home, view.Path(work), lease.ConfigDir, agent, lease.Credentials, lease.Env, dev); err != nil {
 		return nil, err
 	}
 	creds := sandbox.WatchCredentials(home, agent, lease.Credentials)
@@ -174,7 +178,7 @@ func (g *Gateway) runQuotaRead(ctx context.Context, qs QuotaStore, accountID, ag
 		return nil, fmt.Errorf("egress proxy: %w", err)
 	}
 	defer egress.Close()
-	netw := sandbox.Network{SelfExe: g.selfExe, EgressSocket: egressSock}
+	netw := sandbox.Network{SelfExe: g.selfExe, EgressSocket: egressSock, View: view}
 	if g.cfg.Sandbox.Engine == "none" {
 		if netw.HostProxyURL, err = egress.ListenTCP(); err != nil {
 			return nil, err
@@ -199,7 +203,7 @@ func (g *Gateway) runQuotaRead(ctx context.Context, qs QuotaStore, accountID, ag
 	if g.selfExe != "" {
 		roBinds = append(roBinds, g.selfExe)
 	}
-	cmd, err := sandbox.BuildCommand(g.cfg.Sandbox, spec, []string{root}, roBinds, netw)
+	cmd, err := sandbox.BuildCommand(g.cfg.Sandbox, spec, []string{root, home, work}, roBinds, netw)
 	if err != nil {
 		return nil, err
 	}

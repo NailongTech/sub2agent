@@ -216,3 +216,31 @@ disabled = true
 		}
 	}
 }
+
+// The CLI's HOME inside the sandbox must be a plain absolute dir the
+// sandbox can bind: not the root, not under the tmpfs /tmp or a system dir.
+func TestSandboxHomeDefaultsAndRejectsUnusable(t *testing.T) {
+	dir := t.TempDir()
+	load := func(home string) (ServerConfig, error) {
+		p := filepath.Join(dir, "s.toml")
+		body := ""
+		if home != "-" {
+			body = "[sandbox]\nhome = \"" + home + "\"\n"
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadServer(p)
+	}
+	if c, err := load("-"); err != nil || c.Sandbox.Home != "/home/dev" {
+		t.Fatalf("default home = %q (%v)", c.Sandbox.Home, err)
+	}
+	if c, err := load("/home/alice"); err != nil || c.Sandbox.Home != "/home/alice" {
+		t.Fatalf("home = %q (%v)", c.Sandbox.Home, err)
+	}
+	for _, bad := range []string{"/", "home/dev", "/home/dev/", "/home/../etc", "/tmp/h", "/proc/x", "/etc", "/usr/local/h", "/dev/h", "/bin"} {
+		if _, err := load(bad); err == nil {
+			t.Errorf("home = %q accepted", bad)
+		}
+	}
+}

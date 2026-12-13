@@ -119,6 +119,10 @@ func (p *SQLiteProvider) LeaseAccount(ctx context.Context, accountID string) (*A
 		}
 		proxyURL = string(plain)
 	}
+	dev, err := p.accountDevice(ctx, r.id)
+	if err != nil {
+		return nil, err
+	}
 
 	leaseID, err := crypto.RandomHex(12)
 	if err != nil {
@@ -143,6 +147,7 @@ func (p *SQLiteProvider) LeaseAccount(ctx context.Context, accountID string) (*A
 		Credentials: creds,
 		Env:         env,
 		ProxyURL:    proxyURL,
+		Device:      dev,
 		ExpiresAt:   exp,
 	}, nil
 }
