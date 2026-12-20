@@ -7,12 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -73,26 +72,87 @@ func (g *Gateway) WaitQuotaReads() { g.quota.wg.Wait() }
 // the account's sandbox like a session (only its sign-in, only its proxy),
 // and stores the reading or why it failed.
 func (g *Gateway) readQuota(ctx context.Context, accountID, agent string) error {
-	qs, ok := g.cp.(QuotaStore)
-	if !ok {
-		return errors.New("this server keeps no quota")
+	if !g.claimQuotaRead(accountID) {
+		return nil // the read in flight answers this one too
 	}
+	return g.readClaimedQuota(ctx, accountID, agent)
+}
+
+// claimQuotaRead marks an account's read as in flight; false: one is.
+func (g *Gateway) claimQuotaRead(accountID string) bool {
 	g.quota.mu.Lock()
+	defer g.quota.mu.Unlock()
+	if g.quota.inFlight[accountID] {
+		return false
+	}
 	if g.quota.inFlight == nil {
 		g.quota.inFlight = map[string]bool{}
 	}
-	if g.quota.inFlight[accountID] {
-		g.quota.mu.Unlock()
-		return nil // the read in flight answers this one too
-	}
 	g.quota.inFlight[accountID] = true
-	g.quota.mu.Unlock()
+	return true
+}
+
+// ReadingQuota lists the accounts whose quota is being read now.
+func (g *Gateway) ReadingQuota() map[string]bool {
+	g.quota.mu.Lock()
+	defer g.quota.mu.Unlock()
+	return maps.Clone(g.quota.inFlight)
+}
+
+// ErrNoQuotaAccount: a refresh named no active account with a quota read.
+var ErrNoQuotaAccount = errors.New("no such active account with a quota read")
+
+// StartQuotaReads reads in the background the quota of one account (by
+// name or id), of one agent's accounts, or, both empty, of every account.
+// The accounts are in ReadingQuota before it returns, and wait returns
+// once the reads it started are stored.
+func (g *Gateway) StartQuotaReads(ctx context.Context, agent, account string) (n int, wait func(), err error) {
+	qs, ok := g.cp.(QuotaStore)
+	if !ok {
+		return 0, nil, errors.New("this server keeps no quota")
+	}
+	all, err := qs.AccountQuotas(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	var wg sync.WaitGroup
+	for _, a := range all {
+		if !drivers.QuotaReadable(a.Agent) || (agent != "" && a.Agent != agent) || (account != "" && a.Name != account && a.AccountID != account) {
+			continue
+		}
+		n++
+		if !g.claimQuotaRead(a.AccountID) {
+			continue
+		}
+		wg.Add(1)
+		g.quota.wg.Add(1)
+		go func(id, agent string) {
+			defer g.quota.wg.Done()
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), quotaReadTimeout+30*time.Second)
+			defer cancel()
+			if err := g.readClaimedQuota(ctx, id, agent); err != nil {
+				log.Printf("sub2agentd: quota of account %s: %v", id, err)
+			}
+		}(a.AccountID, a.Agent)
+	}
+	if n == 0 && (agent != "" || account != "") {
+		return 0, nil, ErrNoQuotaAccount
+	}
+	return n, wg.Wait, nil
+}
+
+func (g *Gateway) readClaimedQuota(ctx context.Context, accountID, agent string) error {
 	defer func() {
 		g.quota.mu.Lock()
 		delete(g.quota.inFlight, accountID)
 		g.quota.mu.Unlock()
 	}()
 
+	qs, ok := g.cp.(QuotaStore)
+	if !ok {
+		return errors.New("this server keeps no quota")
+	}
 	windows, err := g.runQuotaRead(ctx, qs, accountID, agent)
 	if errors.Is(err, controlplane.ErrAccountBusy) || errors.Is(err, controlplane.ErrNoAccount) {
 		return err // nothing was read; the last reading stands as it was
@@ -319,33 +379,16 @@ func (g *Gateway) handleQuotaRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	all, err := qs.AccountQuotas(r.Context())
+	_, wait, err := g.StartQuotaReads(r.Context(), req.Agent, req.Account)
+	if errors.Is(err, ErrNoQuotaAccount) {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		internalError(w, "quota", err)
 		return
 	}
-	var wg sync.WaitGroup
-	matched := false
-	for _, a := range all {
-		if !drivers.QuotaReadable(a.Agent) || (req.Agent != "" && a.Agent != req.Agent) || (req.Account != "" && a.Name != req.Account && a.AccountID != req.Account) {
-			continue
-		}
-		matched = true
-		wg.Add(1)
-		go func(id, agent string) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), quotaReadTimeout+30*time.Second)
-			defer cancel()
-			if err := g.readQuota(ctx, id, agent); err != nil {
-				log.Printf("sub2agentd: quota of account %s: %v", id, err)
-			}
-		}(a.AccountID, a.Agent)
-	}
-	if !matched && (req.Agent != "" || req.Account != "") {
-		http.Error(w, "no such active account with a quota read", http.StatusNotFound)
-		return
-	}
-	wg.Wait()
+	wait()
 	writeQuotas(w, r.Context(), qs, p)
 }
 
@@ -369,22 +412,9 @@ func writeQuotas(w http.ResponseWriter, ctx context.Context, qs QuotaStore, p *c
 		return
 	}
 	out := proto.QuotaResponse{Accounts: []proto.AccountQuota{}}
-	n := map[string]int{}
-	for _, a := range all {
-		if !drivers.QuotaReadable(a.Agent) || (len(p.AllowedAgents) > 0 && !slices.Contains(p.AllowedAgents, a.Agent)) {
-			continue
-		}
-		n[a.Agent]++
-		name := "#" + strconv.Itoa(n[a.Agent])
-		if p.Admin {
-			name = a.Name
-		}
-		windows := a.Windows
-		if windows == nil {
-			windows = []proto.QuotaWindow{}
-		}
+	for _, a := range controlplane.VisibleQuotas(all, p.AllowedAgents, p.Admin, drivers.QuotaReadable) {
 		out.Accounts = append(out.Accounts, proto.AccountQuota{
-			Agent: a.Agent, Account: name, ReadAt: a.ReadAt, TriedAt: a.TriedAt, Error: a.Error, Windows: windows,
+			Agent: a.Agent, Account: a.Name, ReadAt: a.ReadAt, TriedAt: a.TriedAt, Error: a.Error, Windows: a.Windows,
 		})
 	}
 	writeJSON(w, out)

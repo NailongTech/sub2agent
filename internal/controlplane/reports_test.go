@@ -176,3 +176,30 @@ func TestReportsCountAContinuedMessageAsOneTurn(t *testing.T) {
 		t.Fatalf("records = %+v, %v", recs, err)
 	}
 }
+
+// TestSessionSearchTakesItsTextLiterally pins the sessions search: % and _
+// are not wildcards, and the range keeps what still runs.
+func TestSessionSearchTakesItsTextLiterally(t *testing.T) {
+	p, uid := openTestProvider(t)
+	ctx := context.Background()
+	now := time.Now()
+	for id, s := range map[string]struct {
+		cwd string
+		at  time.Time
+	}{"s1": {"/x/my_app", now}, "s2": {"/x/myZapp", now}, "s3": {"/x/100%", now.AddDate(0, 0, -10)}, "s4": {"/x/old", now.AddDate(0, 0, -10)}} {
+		if err := p.RecordSessionStart(ctx, SessionStart{ID: id, UserID: uid, Agent: "claude", Mode: "pty", Cwd: s.cwd, StartedAt: s.at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.RecordSessionEnd(ctx, "s4", EndClosed, nil); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{"my_app": 1, "MY": 2, "%": 1, `\`: 0, "s4": 1, "": 4} {
+		if _, n, err := p.ListSessions(ctx, SessionFilter{UserID: uid, Query: q}); err != nil || n != want {
+			t.Errorf("search %q = %d, %v; want %d", q, n, err, want)
+		}
+	}
+	if _, n, err := p.ListSessions(ctx, SessionFilter{UserID: uid, Since: now.AddDate(0, 0, -1)}); err != nil || n != 3 {
+		t.Errorf("since yesterday = %d, %v; want the two new ones and the old one still live", n, err)
+	}
+}

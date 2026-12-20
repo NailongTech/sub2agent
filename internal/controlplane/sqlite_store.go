@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS account_quota (
 	tried_at INTEGER NOT NULL DEFAULT 0,
 	error TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS quota_history (
+	account_id TEXT NOT NULL,
+	read_at INTEGER NOT NULL,
+	windows TEXT NOT NULL,
+	PRIMARY KEY (account_id, read_at)
+) WITHOUT ROWID;
 `
 
 // UserSummary is a safe read view of a user (never contains raw keys).

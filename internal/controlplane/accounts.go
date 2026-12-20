@@ -473,14 +473,25 @@ func (p *SQLiteProvider) UpdateAccount(ctx context.Context, id string, in Update
 // DeleteAccount removes an account and its stored sign-in. Leases it holds
 // run to their end.
 func (p *SQLiteProvider) DeleteAccount(ctx context.Context, id string) error {
-	res, err := p.db.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrAccountNotFound
 	}
-	return nil
+	// Its quota readings go with it; usage rows stay, they are the books.
+	for _, table := range []string{"account_quota", "quota_history"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // AccountsToRenew lists the active accounts of agents whose sign-in the

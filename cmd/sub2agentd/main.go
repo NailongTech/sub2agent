@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -200,6 +201,7 @@ func runServe(args []string) {
 		portal := admin.New(cp, m)
 		portal.PublicURL = publicURL
 		portal.Live = liveSessions{gw}
+		portal.Quota = quotaReader{gw}
 		portal.Info = admin.SystemInfo{Version: version, StartedAt: startedAt, Listen: cfg.Listen, AdminListen: cfg.Admin.Listen,
 			Sandbox: cfg.Sandbox.Engine, Agents: gw.Agents(), Database: cfg.Database.DSN, DataDir: cfg.DataDir}
 		if downloads != nil {
@@ -534,4 +536,17 @@ func (l liveSessions) Sessions() []admin.LiveSession {
 	return out
 }
 
-func (l liveSessions) Terminate(id string) bool { return l.gw.TerminateSession(id) }
+func (l liveSessions) Terminate(id, reason string) bool { return l.gw.TerminateSession(id, reason) }
+
+// quotaReader lets the portal ask the gateway for quota readings.
+type quotaReader struct{ gw *server.Gateway }
+
+func (q quotaReader) Read(ctx context.Context, agent, accountID string) (int, error) {
+	n, _, err := q.gw.StartQuotaReads(ctx, agent, accountID)
+	if errors.Is(err, server.ErrNoQuotaAccount) {
+		return 0, nil
+	}
+	return n, err
+}
+
+func (q quotaReader) Reading() map[string]bool { return q.gw.ReadingQuota() }

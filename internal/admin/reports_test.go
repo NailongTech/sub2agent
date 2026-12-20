@@ -81,13 +81,22 @@ func TestUserReportsSeeOnlyTheirOwnData(t *testing.T) {
 	if code != 200 || u["totals"].(map[string]any)["input_tokens"] != 100.0 || u["users"] != nil {
 		t.Fatalf("usage = %d %v", code, u)
 	}
-	code, r := p.do("GET", "/admin/api/usage/records?format=csv", nil)
+	code, r := p.do("GET", "/admin/api/usage/records", nil)
 	recs, _ := r["records"].([]any)
 	if code != 200 || r["total"] != 1.0 || len(recs) != 1 {
 		t.Fatalf("records = %d %v", code, r)
 	}
 	if rec := recs[0].(map[string]any); rec["account_id"] != nil || rec["account_name"] != nil || rec["session_id"] != "alice-1" {
 		t.Fatalf("a user's record = %v", rec)
+	}
+	res, err := p.c.Get(p.srv.URL + "/admin/api/usage/records?format=csv&user_id=anyone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	csvRows, err := csv.NewReader(res.Body).ReadAll()
+	if err != nil || len(csvRows) != 2 || strings.Contains(strings.Join(csvRows[0], ","), "account") || strings.Contains(strings.Join(csvRows[1], ","), "pool") {
+		t.Fatalf("a user's csv = %v, %v", csvRows, err)
 	}
 	code, s := p.do("GET", "/admin/api/sessions?user_id=anyone", nil)
 	rows, _ := s["sessions"].([]any)
@@ -113,6 +122,8 @@ func TestAdminReportsNeedTheAdminRole(t *testing.T) {
 		{"GET", "/admin/api/admin/overview"}, {"GET", "/admin/api/admin/usage"},
 		{"GET", "/admin/api/admin/usage/records?format=csv"}, {"GET", "/admin/api/admin/sessions"},
 		{"POST", "/admin/api/admin/sessions/root-1/terminate"}, {"GET", "/admin/api/admin/system"},
+		{"GET", "/admin/api/admin/sessions/root-1"}, {"GET", "/admin/api/admin/quota"},
+		{"GET", "/admin/api/admin/quota/history?account_id=x"}, {"POST", "/admin/api/admin/quota/refresh"},
 		{"GET", "/admin/api/users/x/keys"}, {"DELETE", "/admin/api/users/x/keys/y"},
 	} {
 		var body any
@@ -172,6 +183,7 @@ func TestAdminUsageFiltersAndCSVExport(t *testing.T) {
 type fakeLive struct {
 	mu   sync.Mutex
 	live map[string]bool
+	why  map[string]string // set by Terminate
 }
 
 func (f *fakeLive) Sessions() []LiveSession {
@@ -184,13 +196,17 @@ func (f *fakeLive) Sessions() []LiveSession {
 	return out
 }
 
-func (f *fakeLive) Terminate(id string) bool {
+func (f *fakeLive) Terminate(id, reason string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.live[id] {
 		return false
 	}
 	delete(f.live, id)
+	if f.why == nil {
+		f.why = map[string]string{}
+	}
+	f.why[id] = reason
 	return true
 }
 

@@ -26,6 +26,7 @@ type Reports interface {
 	SummarizeUsage(ctx context.Context, f controlplane.UsageFilter, byOwner bool) (controlplane.UsageSummary, error)
 	UsageRecords(ctx context.Context, f controlplane.UsageFilter, max int) ([]controlplane.UsageRecord, int, error)
 	ListSessions(ctx context.Context, f controlplane.SessionFilter) ([]controlplane.SessionRow, int, error)
+	SessionOwner(ctx context.Context, id string) (string, error)
 	CountUsers(ctx context.Context) (controlplane.Counts, error)
 	RenameKey(ctx context.Context, userID, keyID, name string) error
 }
@@ -40,7 +41,9 @@ type LiveSession struct {
 // Live is the gateway's view of its running sessions.
 type Live interface {
 	Sessions() []LiveSession
-	Terminate(id string) bool
+	// Terminate stops a session for reason, controlplane.EndTerminated or
+	// EndStopped. False: it doesn't run here.
+	Terminate(id, reason string) bool
 }
 
 // SystemInfo is the read-only System page. Never put a secret in it.
@@ -74,7 +77,7 @@ func queryInt(w http.ResponseWriter, r *http.Request, name string, def, lo, hi i
 	return n, true
 }
 
-// usageFilter reads days, agent and model, and with admin also user_id
+// usageFilter reads days, agent, model and session_id, and with admin also user_id
 // and account_id. A user's own reads are always pinned to userID.
 func usageFilter(w http.ResponseWriter, r *http.Request, userID string, admin bool) (controlplane.UsageFilter, int, bool) {
 	days, ok := queryInt(w, r, "days", 7, 1, proto.UsageMaxDays)
@@ -83,7 +86,7 @@ func usageFilter(w http.ResponseWriter, r *http.Request, userID string, admin bo
 	}
 	q := r.URL.Query()
 	f := controlplane.UsageFilter{
-		UserID: userID, Agent: q.Get("agent"), Model: q.Get("model"),
+		UserID: userID, Agent: q.Get("agent"), Model: q.Get("model"), SessionID: q.Get("session_id"),
 		Since: controlplane.DayStart(time.Now()).AddDate(0, 0, -(days - 1)),
 	}
 	if admin {
@@ -191,7 +194,7 @@ func (s *Server) usageRecords(admin bool) authedHandler {
 		if !ok {
 			return
 		}
-		csvOut := admin && r.URL.Query().Get("format") == "csv"
+		csvOut := r.URL.Query().Get("format") == "csv"
 		max := 200
 		if csvOut {
 			max = maxCSVRows
@@ -211,7 +214,7 @@ func (s *Server) usageRecords(admin bool) authedHandler {
 			return
 		}
 		if csvOut {
-			writeUsageCSV(w, recs)
+			writeUsageCSV(w, recs, admin)
 			return
 		}
 		if !admin {
@@ -231,18 +234,26 @@ func csvCell(v string) string {
 	return v
 }
 
-func writeUsageCSV(w http.ResponseWriter, recs []controlplane.UsageRecord) {
+// writeUsageCSV names the user and account of each turn only with owners
+// (the admin export).
+func writeUsageCSV(w http.ResponseWriter, recs []controlplane.UsageRecord, owners bool) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="sub2agent-usage-`+time.Now().UTC().Format("20060102-150405")+`.csv"`)
 	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"time_utc", "user", "user_id", "account", "account_id", "agent", "model", "session_id",
-		"input_tokens", "output_tokens", "cache_read", "cache_create", "cost_usd"})
+	row := func(at string, owner []string, rest ...string) {
+		if !owners {
+			owner = nil
+		}
+		_ = cw.Write(slices.Concat([]string{at}, owner, rest))
+	}
+	row("time_utc", []string{"user", "user_id", "account", "account_id"}, "agent", "model", "session_id",
+		"input_tokens", "output_tokens", "cache_read", "cache_create", "cost_usd")
 	for _, r := range recs {
-		_ = cw.Write([]string{r.CreatedAt.Format(time.RFC3339), csvCell(r.UserName), r.UserID, csvCell(r.AccountName), r.AccountID,
+		row(r.CreatedAt.Format(time.RFC3339), []string{csvCell(r.UserName), r.UserID, csvCell(r.AccountName), r.AccountID},
 			csvCell(r.Agent), csvCell(r.Model), r.SessionID,
 			strconv.FormatInt(r.InputTokens, 10), strconv.FormatInt(r.OutputTokens, 10),
 			strconv.FormatInt(r.CacheRead, 10), strconv.FormatInt(r.CacheCreate, 10),
-			strconv.FormatFloat(r.CostUSD, 'f', 6, 64)})
+			strconv.FormatFloat(r.CostUSD, 'f', 6, 64))
 	}
 	cw.Flush()
 }
@@ -275,13 +286,25 @@ func (s *Server) sessionList(admin bool) authedHandler {
 			return
 		}
 		q := r.URL.Query()
-		f := controlplane.SessionFilter{UserID: userID, Agent: q.Get("agent"), Status: q.Get("status")}
+		f := controlplane.SessionFilter{UserID: userID, Agent: q.Get("agent"), Status: q.Get("status"),
+			Query: strings.TrimSpace(q.Get("q")), Owners: admin}
 		if admin {
 			f.UserID = q.Get("user_id")
 		}
 		if f.Status != "" && f.Status != "live" && f.Status != "ended" {
 			writeErr(w, http.StatusBadRequest, "status is live or ended")
 			return
+		}
+		if len(f.Query) > 200 {
+			writeErr(w, http.StatusBadRequest, "q: at most 200 characters")
+			return
+		}
+		days, ok := queryInt(w, r, "days", 0, 0, proto.UsageMaxDays)
+		if !ok {
+			return
+		}
+		if days > 0 { // absent or 0: from the start
+			f.Since = controlplane.DayStart(time.Now()).AddDate(0, 0, -(days - 1))
 		}
 		if f.Limit, ok = queryInt(w, r, "limit", 50, 1, 200); !ok {
 			return
@@ -294,14 +317,70 @@ func (s *Server) sessionList(admin bool) authedHandler {
 			s.failed(w, "sessions", err)
 			return
 		}
-		rows = s.markAttached(rows)
-		if !admin {
-			for i := range rows {
-				rows[i].UserName, rows[i].AccountID, rows[i].AccountName = "", "", ""
-			}
-		}
-		writeJSON(w, map[string]any{"sessions": rows, "total": total})
+		writeJSON(w, map[string]any{"sessions": s.sessionViews(rows, admin), "total": total})
 	}
+}
+
+// sessionViews readies rows to show: the attached mark, and no account
+// for anyone but an admin.
+func (s *Server) sessionViews(rows []controlplane.SessionRow, admin bool) []controlplane.SessionRow {
+	rows = s.markAttached(rows)
+	if !admin {
+		for i := range rows {
+			rows[i].UserName, rows[i].AccountID, rows[i].AccountName = "", "", ""
+		}
+	}
+	return rows
+}
+
+// sessionDetail is one session and what each model used in it. Another
+// user's session is as unknown to a user as one that never was.
+func (s *Server) sessionDetail(admin bool) authedHandler {
+	return func(w http.ResponseWriter, r *http.Request, userID string) {
+		rp, ok := s.reports(w)
+		if !ok {
+			return
+		}
+		f := controlplane.SessionFilter{ID: r.PathValue("id"), Limit: 1}
+		if !admin {
+			f.UserID = userID
+		}
+		rows, _, err := rp.ListSessions(r.Context(), f)
+		if err != nil {
+			s.failed(w, "session", err)
+			return
+		}
+		if len(rows) == 0 {
+			writeErr(w, http.StatusNotFound, "no such session")
+			return
+		}
+		sum, err := rp.SummarizeUsage(r.Context(), controlplane.UsageFilter{UserID: rows[0].UserID, SessionID: rows[0].ID}, false)
+		if err != nil {
+			s.failed(w, "session", err)
+			return
+		}
+		writeJSON(w, map[string]any{"session": s.sessionViews(rows, admin)[0], "models": sum.Models})
+	}
+}
+
+// stopSession lets a user stop a session of their own.
+func (s *Server) stopSession(w http.ResponseWriter, r *http.Request, userID string) {
+	rp, ok := s.reports(w)
+	if !ok || !readJSON(w, r, &struct{}{}) {
+		return
+	}
+	id := r.PathValue("id")
+	owner, err := rp.SessionOwner(r.Context(), id)
+	if err != nil && !errors.Is(err, controlplane.ErrSessionNotFound) {
+		s.failed(w, "stop session", err)
+		return
+	}
+	if err != nil || owner != userID || s.Live == nil || !s.Live.Terminate(id, controlplane.EndStopped) {
+		writeErr(w, http.StatusNotFound, "no such live session")
+		return
+	}
+	log.Printf("portal: user %s stopped their session %s", userID, id)
+	writeJSON(w, map[string]any{})
 }
 
 func (s *Server) terminateSession(w http.ResponseWriter, r *http.Request, adminID string) {
@@ -309,7 +388,7 @@ func (s *Server) terminateSession(w http.ResponseWriter, r *http.Request, adminI
 		return
 	}
 	id := r.PathValue("id")
-	if s.Live == nil || !s.Live.Terminate(id) {
+	if s.Live == nil || !s.Live.Terminate(id, controlplane.EndTerminated) {
 		writeErr(w, http.StatusNotFound, "no such live session")
 		return
 	}

@@ -115,3 +115,39 @@ func TestAPIKeyAccountHasNoQuotaToRead(t *testing.T) {
 		t.Fatalf("quota lease of an API-key account: %v, want ErrNoAccount", err)
 	}
 }
+
+// TestQuotaHistoryKeepsGoodReadingsFor90Days pins that only good readings
+// make the history, that old ones are dropped, and that it goes with its
+// account.
+func TestQuotaHistoryKeepsGoodReadingsFor90Days(t *testing.T) {
+	ctx := context.Background()
+	p := openTestStore(t)
+	id, err := p.AddAccount(ctx, AddAccountParams{Agent: "claude", Name: "c-1", MaxConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	save := func(used float64, readErr string, at time.Time) {
+		t.Helper()
+		if err := p.SaveQuota(ctx, id, []proto.QuotaWindow{{Name: "5h", UsedPercent: used}}, readErr, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(1, "", now.AddDate(0, 0, -100))
+	save(2, "", now.AddDate(0, 0, -20))
+	save(3, "boom", now.Add(-time.Hour))
+	save(4, "", now)
+	got, err := p.QuotaHistory(ctx, id, time.Time{})
+	if err != nil || len(got) != 2 || got[0].Windows[0].UsedPercent != 2 || got[1].Windows[0].UsedPercent != 4 {
+		t.Fatalf("history = %+v, %v", got, err)
+	}
+	if got, _ := p.QuotaHistory(ctx, id, now.AddDate(0, 0, -7)); len(got) != 1 {
+		t.Fatalf("last week = %+v", got)
+	}
+	if err := p.DeleteAccount(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.QuotaHistory(ctx, id, time.Time{}); len(got) != 0 {
+		t.Fatalf("a removed account left %+v", got)
+	}
+}
