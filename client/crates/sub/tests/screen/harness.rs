@@ -1,0 +1,267 @@
+//! Runs the real `sub-next` in a real PTY and reads its screen through a
+//! terminal emulator.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+use serde_json::Value;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// Longer than a new dialog ignores keys.
+const DIALOG_OPENS: Duration = Duration::from_millis(800);
+
+type Shared = Arc<(Mutex<vt100::Parser>, Condvar)>;
+
+pub struct App {
+    screen: Shared,
+    input: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    master: Box<dyn MasterPty + Send>,
+    /// Kept open so that the terminal's settings can be read after the exit.
+    _slave: Box<dyn SlavePty + Send>,
+    pub dir: tempfile::TempDir,
+    pub started: Instant,
+    /// The terminal's settings before anyone changed them.
+    settings: String,
+}
+
+/// The mock agent, built once in the profile of this test.
+pub fn mock_agent() -> PathBuf {
+    static AGENT: OnceLock<PathBuf> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            let sub = Path::new(env!("CARGO_BIN_EXE_sub-next"));
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo.args(["build", "--quiet", "-p", "acpc-mock-agent"]);
+            if sub.parent().is_some_and(|dir| dir.ends_with("release")) {
+                cargo.arg("--release");
+            }
+            assert!(cargo.status().expect("cargo").success());
+            sub.with_file_name("acpc-mock-agent")
+        })
+        .clone()
+}
+
+impl App {
+    /// The mock agent with a scenario; `Null` is its demo.
+    pub fn mock(scenario: Value) -> Self {
+        Self::sized(scenario, 80, 30)
+    }
+
+    pub fn sized(scenario: Value, columns: u16, rows: u16) -> Self {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut agent = vec![mock_agent().display().to_string()];
+        if !scenario.is_null() {
+            let path = dir.path().join("scenario.json");
+            std::fs::write(&path, scenario.to_string()).expect("scenario");
+            agent.extend(["--scenario".to_string(), path.display().to_string()]);
+        }
+        // Leaves its process id behind, to see what becomes of it.
+        let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
+        let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        command.extend(agent);
+        Self::start(dir, &command, columns, rows)
+    }
+
+    pub fn start(dir: tempfile::TempDir, agent: &[String], columns: u16, rows: u16) -> Self {
+        let size = PtySize {
+            rows,
+            cols: columns,
+            ..PtySize::default()
+        };
+        let pty = native_pty_system().openpty(size).expect("pty");
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
+        command.args(["run", "--"]);
+        command.args(agent);
+        command.cwd(dir.path());
+        command.env("TERM", "xterm-256color");
+        let mut output = pty.master.try_clone_reader().expect("reader");
+        let settings = settings(&*pty.master);
+        let input = pty.master.take_writer().expect("writer");
+        let started = Instant::now();
+        let child = pty.slave.spawn_command(command).expect("sub-next");
+
+        let screen: Shared = Arc::new((
+            Mutex::new(vt100::Parser::new(rows, columns, 0)),
+            Condvar::new(),
+        ));
+        let shared = screen.clone();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 65536];
+            while let Ok(count @ 1..) = output.read(&mut bytes) {
+                let Ok(mut parser) = shared.0.lock() else {
+                    return; // the test has failed
+                };
+                parser.process(&bytes[..count]);
+                drop(parser);
+                shared.1.notify_all();
+            }
+        });
+        Self {
+            screen,
+            input,
+            child,
+            master: pty.master,
+            _slave: pty.slave,
+            dir,
+            started,
+            settings,
+        }
+    }
+
+    pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
+        read(self.screen.0.lock().expect("lock").screen())
+    }
+
+    pub fn text(&self) -> String {
+        self.with(|screen| screen.contents())
+    }
+
+    /// Waits for a screen that fits, and returns how long that took.
+    #[track_caller]
+    pub fn until(&self, what: &str, fits: impl Fn(&vt100::Screen) -> bool) -> Duration {
+        let start = Instant::now();
+        let mut screen = self.screen.0.lock().expect("lock");
+        while !fits(screen.screen()) {
+            let left = TIMEOUT.saturating_sub(start.elapsed());
+            assert!(
+                !left.is_zero(),
+                "never saw {what}; the screen:\n{}",
+                screen.screen().contents()
+            );
+            screen = self.screen.1.wait_timeout(screen, left).expect("lock").0;
+        }
+        start.elapsed()
+    }
+
+    #[track_caller]
+    pub fn see(&self, text: &str) {
+        self.until(&format!("{text:?}"), |screen| {
+            screen.contents().contains(text)
+        });
+    }
+
+    #[track_caller]
+    pub fn gone(&self, text: &str) {
+        self.until(&format!("no {text:?}"), |screen| {
+            !screen.contents().contains(text)
+        });
+    }
+
+    pub fn keys(&mut self, keys: &str) {
+        self.input.write_all(keys.as_bytes()).expect("write");
+        self.input.flush().expect("flush");
+    }
+
+    /// Types a message once there is a session.
+    #[track_caller]
+    pub fn send(&mut self, text: &str) {
+        self.see("for shortcuts");
+        self.keys(text);
+        self.keys("\r");
+    }
+
+    /// Waits for a question and until it accepts answers.
+    #[track_caller]
+    pub fn question(&self, text: &str) {
+        self.see(text);
+        std::thread::sleep(DIALOG_OPENS);
+        self.gone("one moment");
+    }
+
+    pub fn resize(&self, columns: u16, rows: u16) {
+        let size = PtySize {
+            rows,
+            cols: columns,
+            ..PtySize::default()
+        };
+        self.screen
+            .0
+            .lock()
+            .expect("lock")
+            .screen_mut()
+            .set_size(rows, columns);
+        self.master.resize(size).expect("resize");
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.process_id().expect("pid")
+    }
+
+    pub fn agent_pid(&self) -> u32 {
+        let text = std::fs::read_to_string(self.dir.path().join("agent.pid")).expect("agent.pid");
+        text.trim().parse().expect("pid")
+    }
+
+    /// Waits for `sub-next` to end; true if it reported success.
+    #[track_caller]
+    pub fn ended(&mut self) -> bool {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.success();
+            }
+            assert!(start.elapsed() < TIMEOUT, "still runs:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Everything the interface changed about the terminal is undone.
+    #[track_caller]
+    pub fn assert_restored(&self) {
+        assert_eq!(settings(&*self.master), self.settings);
+        self.until("the normal screen", |screen| {
+            !screen.alternate_screen()
+                && !screen.hide_cursor()
+                && !screen.bracketed_paste()
+                && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+        });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // After a failed test; its hang-up ends the agent as well.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn settings(master: &dyn MasterPty) -> String {
+    format!("{:?}", master.get_termios().expect("termios"))
+}
+
+pub fn signal(name: &str, pid: u32) {
+    let status = Command::new("kill")
+        .args([&format!("-{name}"), &pid.to_string()])
+        .status();
+    assert!(status.expect("kill").success());
+}
+
+#[track_caller]
+pub fn assert_ends(pid: u32) {
+    let start = Instant::now();
+    while Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill")
+        .success()
+    {
+        assert!(start.elapsed() < TIMEOUT, "process {pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The text of the row with the cursor.
+pub fn cursor_row(screen: &vt100::Screen) -> String {
+    let (row, _) = screen.cursor_position();
+    let text = screen.contents_between(row, 0, row, u16::MAX);
+    text.trim_end().to_string()
+}
