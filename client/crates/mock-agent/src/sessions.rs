@@ -136,6 +136,14 @@ impl MockAgent {
         session_id: &acp::SessionId,
         replay_to: Option<&Cx>,
     ) -> Result<SetupState, Error> {
+        if self
+            .scenario
+            .broken_sessions
+            .iter()
+            .any(|id| *id == *session_id.0)
+        {
+            return Err(Error::internal_error().data("the session is broken"));
+        }
         let mut inner = self.lock();
         let Inner {
             client, sessions, ..

@@ -1,12 +1,15 @@
 //! All state of the interface and how events change it. Nothing here waits:
 //! slow work runs in tasks that report back as [`Task`] events.
 
+mod sessions;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acp_client::{
-    AcpError, AgentCommand, AgentConnection, AgentEvent, ClientOptions, ConnectError, schema as acp,
+    AcpError, AgentCommand, AgentConnection, AgentEvent, ClientOptions, ConnectError, LoadId,
+    schema as acp,
 };
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -18,14 +21,17 @@ use sub_wire::config::ConfigError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
+use crate::commands::{Known, Run};
 use crate::composer::{self, Composer};
 use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
-use crate::page::{Page, Reply};
+use crate::page::{Action, Page, Reply};
+use crate::sessions::Start;
 use crate::theme;
 use crate::transcript::Transcript;
+use sessions::Previous;
 
 /// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
 const AGAIN: Duration = Duration::from_secs(2);
@@ -38,7 +44,9 @@ const PASTE_GAP: Duration = Duration::from_millis(5);
 /// Results of background work.
 pub enum Task {
     Connected(Result<(Arc<AgentConnection>, UnboundedReceiver<AgentEvent>), ConnectError>),
+    Listed(Result<Vec<acp::SessionInfo>, AcpError>),
     Opened(Result<acp::NewSessionResponse, AcpError>),
+    Resumed(Result<acp::ResumeSessionResponse, AcpError>),
     Authenticated(Result<(), AcpError>),
     /// New option values, if the agent sets its mode through an option.
     ModeSet(Result<Option<Vec<acp::SessionConfigOption>>, AcpError>),
@@ -52,6 +60,8 @@ pub enum Stage {
     Connecting,
     /// The agent wants a login before it opens a session.
     Login,
+    /// The user looks for an earlier conversation, with none open.
+    Choosing,
     Opening,
     Open,
     /// No session and no way to get one.
@@ -103,6 +113,10 @@ pub struct App {
     pub since: Instant,
     pub connection: Option<Arc<AgentConnection>>,
     pub session: Option<Session>,
+    /// What [`App::begin`] is after.
+    start: Start,
+    previous: Option<Previous>,
+    load: Option<LoadId>,
     /// Stands in until there is a session: shows errors and answers
     /// questions that belong to no session, such as those of a login.
     pub lobby: Session,
@@ -136,6 +150,7 @@ impl App {
     pub fn new(
         command: AgentCommand,
         cwd: PathBuf,
+        start: Start,
         tasks: UnboundedSender<Task>,
         now: Instant,
     ) -> Self {
@@ -146,6 +161,9 @@ impl App {
             since: now,
             connection: None,
             session: None,
+            start,
+            previous: None,
+            load: None,
             lobby: Session::new(acp::SessionId::new("")),
             early: Vec::new(),
             waiting: Vec::new(),
@@ -194,17 +212,6 @@ impl App {
         self.job = Some(job);
     }
 
-    fn open_session(&mut self, now: Instant) {
-        let Some(connection) = self.connection.clone() else {
-            return;
-        };
-        self.stage = Stage::Opening;
-        self.since = now;
-        let request = acp::NewSessionRequest::new(self.cwd.clone());
-        let job = self.spawn(async move { Task::Opened(connection.new_session(request).await) });
-        self.job = Some(job);
-    }
-
     /// Stops background work that a quit must not wait for.
     pub fn abort(&mut self) {
         if let Some(job) = self.job.take() {
@@ -229,8 +236,8 @@ impl App {
 
     pub fn queued(&self) -> &[String] {
         match &self.session {
-            Some(session) => session.queue(),
-            None => &self.waiting,
+            Some(session) if self.stage == Stage::Open => session.queue(),
+            _ => &self.waiting,
         }
     }
 
@@ -288,23 +295,20 @@ impl App {
             Task::Connected(Ok((connection, receiver))) => {
                 self.connection = Some(connection);
                 events = Some(receiver);
-                self.open_session(now);
+                self.begin(self.start.clone(), now);
             }
             Task::Connected(Err(error)) => self.fail(error.to_string()),
             Task::Opened(Ok(response)) => self.opened(response, now),
-            Task::Opened(Err(error)) if error.is_auth_required() => {
-                self.stage = Stage::Login;
-                self.ask_login(&error);
-            }
-            Task::Opened(Err(error)) => {
-                self.fail(format!("The session could not be opened: {error}"));
-            }
+            Task::Opened(Err(error)) => self.not_opened(&error, now),
+            Task::Listed(result) => self.listed(result, now),
+            Task::Resumed(result) => self.resumed(result, now),
             Task::Authenticated(result) => self.authenticated(result, now),
             Task::ModeSet(result) => self.mode_set(result, now),
             Task::Page(id, answer) => {
+                let open = self.session.as_ref().map(Session::session_id);
                 if let Some(page) = self.page.as_mut().filter(|page| page.id == id) {
-                    page.answer(answer);
-                    self.page_work();
+                    page.answer(answer, open);
+                    self.page_work(now);
                 }
             }
             Task::OptionSet(change, result) => self.option_set(&change, result, now),
@@ -325,7 +329,6 @@ impl App {
         if self.stage == Stage::Failed {
             return;
         }
-        self.stage = Stage::Open;
         let mut session = Session::new(response.session_id);
         if let Some(modes) = response.modes {
             session.set_modes(modes);
@@ -339,9 +342,7 @@ impl App {
         for event in std::mem::take(&mut self.early) {
             self.agent(event, now);
         }
-        for text in std::mem::take(&mut self.waiting) {
-            self.submit(text, now);
-        }
+        self.ready(now);
     }
 
     fn ask_login(&mut self, error: &AcpError) {
@@ -363,6 +364,7 @@ impl App {
                 "The agent needs a login that cannot be done here yet{offers}. \
                  Log in with the agent's own command, then start again.\n{error}"
             );
+            self.restore();
             match &mut self.session {
                 Some(session) => session.notice(NoticeLevel::Error, message),
                 None => self.fail(message),
@@ -394,8 +396,8 @@ impl App {
                 if matches!(&self.dialog, Some(open) if matches!(open.dialog, Dialog::Auth(_))) {
                     self.dialog = None;
                 }
-                if self.session.is_none() {
-                    self.open_session(now);
+                if self.stage == Stage::Login {
+                    self.begin(self.start.clone(), now);
                 } else {
                     self.say(
                         "Logged in. Press ↑ to get your message back.",
@@ -417,6 +419,13 @@ impl App {
     // ---- the agent -------------------------------------------------------
 
     pub fn agent(&mut self, event: AgentEvent, now: Instant) {
+        let Some(event) = self.for_previous(event) else {
+            return;
+        };
+        if matches!(event, AgentEvent::Exited { .. }) {
+            // Nothing will be opened any more; show what there was.
+            self.restore();
+        }
         if self.session.is_none() {
             self.lobby_event(event);
             self.sync_dialog(now);
@@ -434,7 +443,14 @@ impl App {
         if let AgentEvent::PendingRequestResolved { id } = event {
             let _ = self.lobby.apply(AgentEvent::PendingRequestResolved { id });
         }
+        let loaded = self.load_ended(&event);
+        if let Some(Err(error)) = loaded {
+            self.not_opened(&error, now);
+            self.sync_dialog(now);
+            return;
+        }
         if let AgentEvent::Exited { .. } = event {
+            self.stage = Stage::Open;
             // Nobody is left to take the answers.
             self.lobby = Session::new(acp::SessionId::new(""));
         }
@@ -443,6 +459,9 @@ impl App {
             .as_mut()
             .map_or_else(Vec::new, |session| session.apply(event));
         self.execute(effects, now);
+        if loaded.is_some() {
+            self.ready(now);
+        }
         if let Some(error) = login {
             self.ask_login(&error);
         }
@@ -722,7 +741,7 @@ impl App {
             Dialog::Auth(auth) => {
                 if auth.busy.take().is_some() {
                     self.abort();
-                } else if self.session.is_some() {
+                } else if self.session.is_some() || self.restore() {
                     self.dialog = None;
                 }
             }
@@ -765,7 +784,7 @@ impl App {
                 {
                     if let Some((_, at)) = self.places.page.iter().find(|(y, _)| *y == row) {
                         page.click(*at);
-                        self.page_work();
+                        self.page_work(now);
                     }
                     return;
                 }
@@ -848,7 +867,7 @@ impl App {
             self.dialog_key(key, now);
         } else if let Some(page) = &mut self.page {
             page.key(&key);
-            self.page_work();
+            self.page_work(now);
         } else {
             self.composer_key(key, now);
         }
@@ -918,37 +937,91 @@ impl App {
     }
 
     fn open_page(&mut self, open: fn(u64) -> Result<Page, ConfigError>, now: Instant) {
-        self.composer.submit();
         self.pages += 1;
         match open(self.pages) {
             Ok(page) => {
                 self.page = Some(page);
-                self.page_work();
+                self.page_work(now);
             }
             Err(error) => self.warn(error.to_string(), now),
         }
     }
 
-    fn page_work(&mut self) {
+    /// Opens a page and returns its number.
+    fn show_page(&mut self, open: impl FnOnce(u64) -> Page) -> u64 {
+        self.pages += 1;
+        self.page = Some(open(self.pages));
+        self.pages
+    }
+
+    fn close_page(&mut self, now: Instant) {
+        self.page = None;
+        if self.stage == Stage::Choosing {
+            self.begin(Start::New, now);
+        }
+    }
+
+    /// Does what the page wants after a key or an answer.
+    fn page_work(&mut self, now: Instant) {
         let Some(page) = &mut self.page else {
             return;
         };
+        if let Some(action) = page.action() {
+            return self.act(action, now);
+        }
         let id = page.id;
         for work in page.work() {
             self.spawn(async move { Task::Page(id, work.await) });
         }
     }
 
-    fn send(&mut self, now: Instant) {
-        // These work without an agent, too.
-        match self.composer.editor.text().trim() {
-            "/exit" | "/quit" => {
+    fn act(&mut self, action: Action, now: Instant) {
+        match action {
+            Action::Reopen(session) => {
+                self.page = None;
+                self.begin(Start::Reopen(session), now);
+            }
+            Action::Delete(id) => self.delete_session(id),
+        }
+    }
+
+    pub fn known(&self) -> Known<'_> {
+        Known {
+            session: self.session.as_ref(),
+            caps: self.connection.as_ref().map(|connection| connection.caps()),
+        }
+    }
+
+    /// Carries out a command of our own.
+    fn run(&mut self, command: Run, input: &str, now: Instant) {
+        match command {
+            Run::Settings => return self.open_page(Page::settings, now),
+            Run::Account => return self.open_page(Page::account, now),
+            Run::Exit => {
                 self.quit = true;
                 return;
             }
-            "/settings" => return self.open_page(Page::settings, now),
-            "/account" => return self.open_page(Page::account, now),
+            Run::Clear | Run::Resume => {}
+        }
+        if self.connection.is_none() || self.agent_gone() {
+            return self.warn("The agent is not running", now);
+        }
+        if matches!(self.stage, Stage::Opening | Stage::Login) {
+            return self.warn("A conversation is still being opened", now);
+        }
+        match command {
+            Run::Clear => self.begin(Start::New, now),
+            Run::Resume => self.choose_session(input),
             _ => {}
+        }
+    }
+
+    fn send(&mut self, now: Instant) {
+        // Our own commands work without an agent, too.
+        let typed = menu::typed(self.known(), self.composer.editor.text());
+        if let Typed::Own(command, input) = typed {
+            self.composer.submit();
+            return self.run(command, &input, now);
         }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {
             self.warn("The agent is not running. Press Ctrl+C twice to quit", now);
@@ -962,8 +1035,8 @@ impl App {
             }
             return;
         }
-        match menu::typed(self.session.as_ref(), self.composer.editor.text()) {
-            Typed::Text => {}
+        match typed {
+            Typed::Text | Typed::Own(..) => {}
             Typed::Incomplete => {
                 let text = format!("{} ", self.composer.editor.text().trim());
                 self.composer.editor.set_text(&text);
@@ -992,8 +1065,12 @@ impl App {
         if self.composer.recalled() {
             return None;
         }
-        self.menu
-            .open(self.session.as_ref(), self.composer.editor.text())
+        // `known` would borrow the menu as well.
+        let known = Known {
+            session: self.session.as_ref(),
+            caps: self.connection.as_ref().map(|connection| connection.caps()),
+        };
+        self.menu.open(known, self.composer.editor.text())
     }
 
     /// Moving and completing; true if the key was for the list.
@@ -1107,18 +1184,18 @@ impl App {
 
     fn submit(&mut self, text: String, now: Instant) {
         match &mut self.session {
-            Some(session) => {
+            Some(session) if self.stage == Stage::Open => {
                 let effects = session.submit(text);
                 self.execute(effects, now);
             }
-            None => self.waiting.push(text),
+            _ => self.waiting.push(text),
         }
     }
 
     fn take_back(&mut self) {
         let text = match &mut self.session {
-            Some(session) => session.unqueue(),
-            None => self.waiting.pop(),
+            Some(session) if self.stage == Stage::Open => session.unqueue(),
+            _ => self.waiting.pop(),
         };
         if let Some(text) = text {
             self.composer.take_back(&text);
@@ -1137,7 +1214,7 @@ impl App {
             self.escape_dialog(now);
         } else if let Some(page) = &mut self.page {
             if page.escape() {
-                self.page = None;
+                self.close_page(now);
             }
         } else if self.help {
             self.help = false;
@@ -1145,6 +1222,13 @@ impl App {
             self.menu.close();
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
+        } else if self.stage == Stage::Opening && self.restore() {
+            self.say(
+                "Back to the conversation before",
+                theme::DIM,
+                now,
+                HINT_TIME,
+            );
         } else if !self.composer.editor.is_empty() {
             if self.repeated(Repeat::ClearInput, now) {
                 self.composer.clear();
@@ -1163,7 +1247,7 @@ impl App {
         if self.dialog.is_some() {
             self.escape_dialog(now);
         } else if self.page.is_some() {
-            self.page = None;
+            self.close_page(now);
         } else if !self.composer.editor.is_empty() {
             self.composer.clear();
         } else if self.phase() == Phase::Running {

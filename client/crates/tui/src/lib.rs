@@ -5,6 +5,7 @@ mod app;
 mod blocks;
 mod browser;
 mod choices;
+mod commands;
 mod composer;
 mod dialog;
 mod editor;
@@ -12,6 +13,8 @@ mod form;
 mod menu;
 mod modes;
 mod page;
+mod picker;
+mod sessions;
 mod settings;
 mod signals;
 mod terminal;
@@ -32,6 +35,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use app::App;
+pub use sessions::Start;
 use signals::Signals;
 use terminal::Screen;
 
@@ -40,20 +44,40 @@ const FRAME: Duration = Duration::from_millis(8);
 /// Events handled before the screen gets a chance to be drawn.
 const BATCH: usize = 256;
 
-/// Runs the interface against one ACP agent until the user quits.
-pub async fn run(agent: AgentCommand, cwd: PathBuf) -> anyhow::Result<()> {
+/// How the program was started.
+pub struct Options {
+    pub agent: AgentCommand,
+    pub cwd: PathBuf,
+    pub start: Start,
+}
+
+/// A conversation that can be reopened later.
+pub struct Ended {
+    pub session_id: String,
+    pub title: Option<String>,
+}
+
+/// Runs the interface until the user quits.
+pub async fn run(options: Options) -> anyhow::Result<Option<Ended>> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         anyhow::bail!("this command needs an interactive terminal");
     }
     let mut signals = Signals::new().context("signals cannot be handled")?;
     let (tasks, mut results) = unbounded_channel();
-    let mut app = App::new(agent, cwd, tasks, Instant::now());
+    let mut app = App::new(
+        options.agent,
+        options.cwd,
+        options.start,
+        tasks,
+        Instant::now(),
+    );
     let mut screen = Screen::open().context("the terminal cannot be used")?;
     let ended = event_loop(&mut app, &mut screen, &mut signals, &mut results).await;
 
     // The user gets the terminal back before the agent has stopped.
     drop(screen);
     app.abort();
+    let farewell = app.farewell();
     if let Some(connection) = app.connection.take() {
         tokio::select! {
             () = connection.shutdown() => {}
@@ -65,7 +89,7 @@ pub async fn run(agent: AgentCommand, cwd: PathBuf) -> anyhow::Result<()> {
         // The terminal may be gone; `eprintln!` would panic then.
         let _ = writeln!(std::io::stderr(), "sub: internal error: {message}");
     }
-    ended
+    ended.map(|()| farewell)
 }
 
 async fn event_loop(

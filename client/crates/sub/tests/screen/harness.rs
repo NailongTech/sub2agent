@@ -16,6 +16,55 @@ const DIALOG_OPENS: Duration = Duration::from_millis(800);
 
 type Shared = Arc<(Mutex<vt100::Parser>, Condvar)>;
 
+/// How to start `sub-next`, for tests that need more than a scenario.
+pub struct Setup {
+    /// `{dir}` in it becomes the folder the test runs in.
+    pub scenario: Value,
+    /// For `sub-next run`, before the agent.
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+impl Setup {
+    pub fn new(scenario: Value) -> Self {
+        Self {
+            scenario,
+            args: Vec::new(),
+            env: Vec::new(),
+            columns: 80,
+            rows: 30,
+        }
+    }
+
+    pub fn args(mut self, args: &[&str]) -> Self {
+        self.args.extend(args.iter().map(ToString::to_string));
+        self
+    }
+
+    pub fn start(self) -> App {
+        self.start_in(tempfile::tempdir().expect("dir"))
+    }
+
+    pub fn start_in(self, dir: tempfile::TempDir) -> App {
+        let mut agent = vec![mock_agent().display().to_string()];
+        if !self.scenario.is_null() {
+            let path = dir.path().join("scenario.json");
+            let real = dir.path().canonicalize().expect("dir");
+            let text = self.scenario.to_string();
+            let text = text.replace("{dir}", &real.display().to_string());
+            std::fs::write(&path, text).expect("scenario");
+            agent.extend(["--scenario".to_string(), path.display().to_string()]);
+        }
+        // Leaves its process id behind, to see what becomes of it.
+        let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
+        let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        command.extend(agent);
+        App::launch(dir, &command, &self)
+    }
+}
+
 pub struct App {
     screen: Shared,
     input: Box<dyn Write + Send>,
@@ -53,21 +102,25 @@ impl App {
     }
 
     pub fn sized(scenario: Value, columns: u16, rows: u16) -> Self {
-        let dir = tempfile::tempdir().expect("dir");
-        let mut agent = vec![mock_agent().display().to_string()];
-        if !scenario.is_null() {
-            let path = dir.path().join("scenario.json");
-            std::fs::write(&path, scenario.to_string()).expect("scenario");
-            agent.extend(["--scenario".to_string(), path.display().to_string()]);
+        Setup {
+            columns,
+            rows,
+            ..Setup::new(scenario)
         }
-        // Leaves its process id behind, to see what becomes of it.
-        let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
-        let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        command.extend(agent);
-        Self::start(dir, &command, columns, rows)
+        .start()
     }
 
     pub fn start(dir: tempfile::TempDir, agent: &[String], columns: u16, rows: u16) -> Self {
+        let setup = Setup {
+            columns,
+            rows,
+            ..Setup::new(Value::Null)
+        };
+        Self::launch(dir, agent, &setup)
+    }
+
+    fn launch(dir: tempfile::TempDir, agent: &[String], setup: &Setup) -> Self {
+        let (columns, rows) = (setup.columns, setup.rows);
         let size = PtySize {
             rows,
             cols: columns,
@@ -75,12 +128,28 @@ impl App {
         };
         let pty = native_pty_system().openpty(size).expect("pty");
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
-        command.args(["run", "--"]);
+        command.arg("run");
+        command.args(&setup.args);
+        command.arg("--");
         command.args(agent);
         command.cwd(dir.path());
         command.env("TERM", "xterm-256color");
         // Never the settings of whoever runs the tests.
         command.env("SUB2AGENT_CONFIG", dir.path().join("config/config.toml"));
+        command.env("XDG_STATE_HOME", dir.path().join("state"));
+        // Never the clipboard of whoever runs the tests.
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "TMUX",
+            "SSH_CONNECTION",
+            "NO_COLOR",
+        ] {
+            command.env_remove(name);
+        }
+        for (name, value) in &setup.env {
+            command.env(name, value);
+        }
         command.env_remove("SUB2AGENT_SERVER");
         command.env_remove("SUB2AGENT_TOKEN");
         let mut output = pty.master.try_clone_reader().expect("reader");

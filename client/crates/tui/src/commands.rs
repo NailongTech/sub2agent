@@ -1,0 +1,120 @@
+//! The commands of this program. A new one is a line in [`OWN`] and an arm
+//! where [`Run`] is carried out.
+
+use acp_client::AgentCaps;
+use sub_core::Session;
+
+/// What decides which commands there are.
+#[derive(Clone, Copy, Default)]
+pub struct Known<'a> {
+    pub session: Option<&'a Session>,
+    pub caps: Option<&'a AgentCaps>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    Clear,
+    Resume,
+    Settings,
+    Account,
+    Exit,
+}
+
+pub struct Own {
+    pub name: &'static str,
+    /// Found when typed in full, but not listed.
+    pub aliases: &'static [&'static str],
+    pub about: &'static str,
+    /// Shown after the name if it takes input.
+    pub input: Option<&'static str>,
+    pub run: Run,
+    /// Whether it can work with this agent; else it is hidden.
+    pub works: fn(&Known<'_>) -> bool,
+    /// Listed before the agent's commands, not after them.
+    pub first: bool,
+    /// An agent's own command of the same name is used instead.
+    pub yields: bool,
+}
+
+const PLAIN: Own = Own {
+    name: "",
+    aliases: &[],
+    about: "",
+    input: None,
+    run: Run::Exit,
+    works: |_| true,
+    first: false,
+    yields: false,
+};
+
+/// In the order of the list.
+pub const OWN: &[Own] = &[
+    Own {
+        name: "settings",
+        about: "sub2agent: server, key, policy, sync",
+        run: Run::Settings,
+        first: true,
+        ..PLAIN
+    },
+    Own {
+        name: "account",
+        about: "sub2agent: agents, quota and usage",
+        run: Run::Account,
+        first: true,
+        ..PLAIN
+    },
+    Own {
+        name: "resume",
+        aliases: &["continue"],
+        about: "Go on with an earlier conversation",
+        input: Some("[search]"),
+        run: Run::Resume,
+        works: |known| known.caps.is_some_and(can_choose),
+        ..PLAIN
+    },
+    Own {
+        name: "clear",
+        aliases: &["new"],
+        about: "Start a new conversation",
+        run: Run::Clear,
+        ..PLAIN
+    },
+    Own {
+        name: "exit",
+        aliases: &["quit"],
+        about: "Quit",
+        run: Run::Exit,
+        ..PLAIN
+    },
+];
+
+pub fn can_reopen(caps: &AgentCaps) -> bool {
+    caps.load_session() || caps.resume_session()
+}
+
+fn can_choose(caps: &AgentCaps) -> bool {
+    caps.list_sessions() && can_reopen(caps)
+}
+
+impl Known<'_> {
+    /// The agent's own command of this name.
+    pub fn offers(&self, name: &str) -> bool {
+        self.session
+            .is_some_and(|s| s.commands().iter().any(|command| command.name == name))
+    }
+
+    /// Our commands that can be used now.
+    pub fn own(&self) -> impl Iterator<Item = &'static Own> {
+        OWN.iter()
+            .filter(|own| (own.works)(self) && !(own.yields && self.offers(own.name)))
+    }
+
+    /// Our command behind a typed name, also by an alias the agent does not
+    /// use itself.
+    pub fn find(&self, name: &str) -> Option<&'static Own> {
+        self.own().find(|own| own.name == name).or_else(|| {
+            self.own()
+                .find(|own| own.aliases.contains(&name) && !self.offers(name))
+        })
+    }
+}

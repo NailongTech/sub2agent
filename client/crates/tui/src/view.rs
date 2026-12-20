@@ -6,7 +6,7 @@ use acp_client::schema as acp;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
-use sub_core::Phase;
+use sub_core::{Phase, Session};
 
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
@@ -82,6 +82,17 @@ pub fn cut(text: &str, width: u16) -> String {
         kept.push('…');
     }
     kept
+}
+
+/// A rule with the conversation's title near its right end.
+fn titled_rule(app: &App, width: u16) -> Line<'static> {
+    let title = app.session.as_ref().and_then(Session::title);
+    let title = cut(&one_line(title.unwrap_or("")), width / 2);
+    if title.is_empty() {
+        return Line::styled(rule(width), theme::DIM);
+    }
+    let left = width.saturating_sub(editor::columns(&title) + 4);
+    Line::styled(format!("{} {title} ──", rule(left)), theme::DIM)
 }
 
 fn header(app: &App) -> Vec<Line<'static>> {
@@ -186,8 +197,8 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     }
     let area = take(rest, u16::try_from(height).unwrap_or(1));
     if with_rules {
-        let area = take(rest, 1);
-        put(frame, area, &line);
+        let top = take(rest, 1);
+        put(frame, top, &[titled_rule(app, rest.width)]);
     }
     if area.is_empty() {
         return;
@@ -209,7 +220,7 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .cloned()
         .collect();
     let text = app.composer.editor.text();
-    let known = menu::highlight(app.session.as_ref(), text);
+    let known = menu::highlight(app.known(), text);
     let name = known.as_ref().map_or(0, |(length, _)| *length);
     let mut lines: Vec<_> = ranges
         .into_iter()
@@ -408,9 +419,21 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let foot = take(rest, 2);
     put(frame, foot, &panel.foot);
     let wanted = u16::try_from(panel.lines.len()).unwrap_or(u16::MAX);
-    let area = take(rest, wanted.min(rest.height.saturating_sub(1)));
+    let fixed = u16::try_from(panel.head.len()).unwrap_or(0) + 1;
+    let area = take(rest, wanted.min(rest.height.saturating_sub(fixed)));
+    let head = take(rest, fixed - 1);
+    put(frame, head, &panel.head);
     let top = take(rest, 1);
     put(frame, top, &[Line::styled(rule(top.width), theme::ASK)]);
+    if let Some(column) = panel.cursor
+        && !head.is_empty()
+    {
+        let x = (head.x + column).min(head.right() - 1);
+        frame.set_cursor_position(Position {
+            x,
+            y: head.bottom() - 1,
+        });
+    }
     if area.is_empty() {
         return;
     }
@@ -430,7 +453,9 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         frame.buffer_mut().set_line(area.x, y, line, area.width);
         app.places.page.extend(index.map(|index| (y, index)));
     }
-    if let (Some(column), Some(focus)) = (panel.cursor, panel.focus) {
+    if let (Some(column), Some(focus)) = (panel.cursor, panel.focus)
+        && panel.head.is_empty()
+    {
         let y = area.y + u16::try_from(focus - page.scroll).unwrap_or(0);
         let x = (area.x + column).min(area.right() - 1);
         frame.set_cursor_position(Position { x, y });

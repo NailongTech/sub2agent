@@ -167,6 +167,11 @@ impl Session {
         &self.commands
     }
 
+    /// Takes over the title from the agent's list of sessions.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
+    }
+
     /// Takes over the modes from a `session/new` or `session/resume` response.
     pub fn set_modes(&mut self, modes: acp::SessionModeState) {
         self.modes = modes.available_modes;

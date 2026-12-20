@@ -5,14 +5,8 @@ use acp_client::schema as acp;
 use sub_core::Session;
 
 use crate::choices::one_line;
+use crate::commands::{Known, OWN, Run};
 use crate::modes::{Modes, Source, values};
-
-/// Commands of this program; an agent's own of the same name are hidden.
-const OWN: [(&str, &str); 3] = [
-    ("settings", "sub2agent: server, key, policy, sync"),
-    ("account", "sub2agent: agents, quota and usage"),
-    ("exit", "Quit"),
-];
 
 /// A session setting that is changed with a command of its own.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,12 +82,12 @@ impl Menu {
     }
 
     /// The entries for `text` and the selected one, if there are any.
-    pub fn open(&mut self, session: Option<&Session>, text: &str) -> Option<(Vec<Entry>, usize)> {
+    pub fn open(&mut self, known: Known<'_>, text: &str) -> Option<(Vec<Entry>, usize)> {
         self.sync(text);
         if self.closed {
             return None;
         }
-        let entries = entries(session, text);
+        let entries = entries(known, text);
         let chosen = self
             .selected
             .as_ref()
@@ -122,6 +116,8 @@ impl Menu {
 pub enum Typed {
     /// Nothing: it is for the agent.
     Text,
+    /// A command of this program and what follows its name.
+    Own(Run, String),
     /// A setting without a value.
     Incomplete,
     Change(Change),
@@ -131,11 +127,16 @@ pub enum Typed {
     },
 }
 
-pub fn typed(session: Option<&Session>, text: &str) -> Typed {
-    let Some(session) = session else {
+pub fn typed(known: Known<'_>, text: &str) -> Typed {
+    let Some((name, value)) = command(text.trim()) else {
         return Typed::Text;
     };
-    let Some((name, value)) = command(text.trim()) else {
+    if let Some(own) = known.find(name)
+        && (value.is_none() || own.input.is_some())
+    {
+        return Typed::Own(own.run, value.unwrap_or("").trim().to_string());
+    }
+    let Some(session) = known.session else {
         return Typed::Text;
     };
     let settings = settings(session);
@@ -155,7 +156,7 @@ pub fn typed(session: Option<&Session>, text: &str) -> Typed {
     match found {
         Some(value) => Typed::Change(setting.change(value)),
         // The agent may accept more than it lists, such as full model names.
-        None if offers(session, name) => Typed::Text,
+        None if known.offers(name) => Typed::Text,
         None => Typed::Unknown {
             command: setting.command.clone(),
         },
@@ -164,18 +165,23 @@ pub fn typed(session: Option<&Session>, text: &str) -> Typed {
 
 /// How many bytes of `text` name a known command, and what to show after it
 /// while its input is still missing.
-pub fn highlight(session: Option<&Session>, text: &str) -> Option<(usize, Option<String>)> {
+pub fn highlight(known: Known<'_>, text: &str) -> Option<(usize, Option<String>)> {
     let (name, rest) = command(text)?;
-    let setting = session
+    let own = known.find(name);
+    let setting = known
+        .session
         .map(settings)
         .unwrap_or_default()
         .iter()
         .any(|setting| setting.command == name);
-    let offered = session.and_then(|s| s.commands().iter().find(|c| c.name == name));
-    if !setting && offered.is_none() && name != "quit" && OWN.iter().all(|(own, _)| *own != name) {
+    let offered = known
+        .session
+        .and_then(|s| s.commands().iter().find(|c| c.name == name));
+    if !setting && offered.is_none() && own.is_none() {
         return None;
     }
     let hint = match offered.and_then(|command| command.input.as_ref()) {
+        _ if own.is_some() => own.and_then(|own| own.input).map(str::to_string),
         Some(acp::AvailableCommandInput::Unstructured(input)) => Some(input.hint.clone()),
         _ => setting.then(|| format!("[{name}]")),
     };
@@ -195,21 +201,30 @@ fn command(text: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn offers(session: &Session, name: &str) -> bool {
-    session
-        .commands()
-        .iter()
-        .any(|command| command.name == name)
+    Known {
+        session: Some(session),
+        caps: None,
+    }
+    .offers(name)
 }
 
-fn entries(session: Option<&Session>, text: &str) -> Vec<Entry> {
+fn entries(known: Known<'_>, text: &str) -> Vec<Entry> {
     let Some((name, rest)) = command(text) else {
         return Vec::new();
     };
-    let settings = session.map(settings).unwrap_or_default();
+    let settings = known.session.map(settings).unwrap_or_default();
     let mut ranked: Vec<(usize, Entry)> = match rest {
-        None => commands(session, &settings)
+        None => commands(known, &settings)
             .into_iter()
-            .filter_map(|entry| Some((rank(&entry.label[1..], name)?, entry)))
+            .filter_map(|entry| {
+                let own = &entry.label[1..];
+                let aliases = OWN
+                    .iter()
+                    .find(|o| o.name == own)
+                    .map_or(&[][..], |o| o.aliases);
+                let ranks = std::iter::once(&own).chain(aliases).map(|n| rank(n, name));
+                Some((ranks.flatten().min()?, entry))
+            })
             .collect(),
         Some(filter) => {
             let Some(setting) = settings.iter().find(|s| s.command == name) else {
@@ -247,7 +262,7 @@ fn rank(text: &str, typed: &str) -> Option<usize> {
     Some(if word { 2 } else { 3 })
 }
 
-fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
+fn commands(known: Known<'_>, settings: &[Setting]) -> Vec<Entry> {
     let entry = |name: &str, about: String, then| Entry {
         label: format!("/{name}"),
         about,
@@ -261,10 +276,15 @@ fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
         .iter()
         .map(|setting| entry(&setting.command, setting.about.clone(), Then::Value))
         .collect();
-    let [settings, account, exit] =
-        OWN.map(|(name, about)| entry(name, about.to_string(), Then::Nothing));
-    all.extend([settings, account]);
-    for command in session.map(Session::commands).unwrap_or_default() {
+    let own = |first: bool| {
+        known.own().filter(move |own| own.first == first).map(|own| {
+            let then = own.input.map_or(Then::Nothing, |_| Then::Input);
+            entry(own.name, own.about.to_string(), then)
+        })
+    };
+    all.extend(own(true));
+    let last: Vec<_> = own(false).collect();
+    for command in known.session.map(Session::commands).unwrap_or_default() {
         let new = entry(
             &command.name,
             command.description.clone(),
@@ -274,12 +294,12 @@ fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
                 Then::Nothing
             },
         );
-        let taken = new.label == exit.label || all.iter().any(|e| e.label == new.label);
+        let taken = all.iter().chain(&last).any(|e| e.label == new.label);
         if !taken && is_word(&command.name) {
             all.push(new);
         }
     }
-    all.push(exit);
+    all.extend(last);
     all
 }
 
@@ -307,7 +327,14 @@ fn settings(session: &Session) -> Vec<Setting> {
         let command = match known.filter(|name| free(name)) {
             Some(name) => name.to_string(),
             // An agent's own command of that name may mean something else.
-            None if free(&id) && id != "mode" && is_word(&id) && !offers(session, &id) => id,
+            None if free(&id)
+                && id != "mode"
+                && is_word(&id)
+                && !offers(session, &id)
+                && OWN.iter().all(|own| own.name != id) =>
+            {
+                id
+            }
             None => continue,
         };
         let values = values(select)
@@ -464,8 +491,15 @@ mod tests {
         )
     }
 
+    fn known(session: &Session) -> Known<'_> {
+        Known {
+            session: Some(session),
+            caps: None,
+        }
+    }
+
     fn labels(session: &Session, text: &str) -> Vec<String> {
-        let entries = entries(Some(session), text);
+        let entries = entries(known(session), text);
         entries.into_iter().map(|entry| entry.label).collect()
     }
 
@@ -488,37 +522,40 @@ mod tests {
             &["ok", "ok", "two words", "a\u{1b}[31mb", "", "exit"],
             vec![],
         );
-        assert_eq!(labels(&s, "/"), ["/settings", "/account", "/ok", "/exit"]);
+        assert_eq!(
+            labels(&s, "/"),
+            ["/settings", "/account", "/clear", "/ok", "/exit"]
+        );
     }
 
     #[test]
     fn the_list_of_values_starts_at_the_current_one() {
         let s = session(&["model"], vec![model()]);
         let mut menu = Menu::default();
-        let (entries, at) = menu.open(Some(&s), "/model ").expect("entries");
+        let (entries, at) = menu.open(known(&s), "/model ").expect("entries");
         assert_eq!(entries[at].label, "opus");
         assert_eq!(entries[0].about, "Opus 5.5");
         assert_eq!(entries[1].about, "");
         menu.select(&entries[2]);
-        assert_eq!(menu.open(Some(&s), "/model ").expect("entries").1, 2);
+        assert_eq!(menu.open(known(&s), "/model ").expect("entries").1, 2);
         menu.close();
-        assert!(menu.open(Some(&s), "/model ").is_none());
-        let (entries, at) = menu.open(Some(&s), "/model h").expect("entries");
+        assert!(menu.open(known(&s), "/model ").is_none());
+        let (entries, at) = menu.open(known(&s), "/model h").expect("entries");
         assert_eq!(entries[at].label, "haiku");
     }
 
     #[test]
     fn only_listed_values_are_taken_from_the_agents_own_command() {
         let own = session(&["model"], vec![model()]);
-        assert_eq!(typed(Some(&own), "/model opusplan"), Typed::Text);
-        assert_eq!(typed(Some(&own), "/model"), Typed::Incomplete);
+        assert_eq!(typed(known(&own), "/model opusplan"), Typed::Text);
+        assert_eq!(typed(known(&own), "/model"), Typed::Incomplete);
         assert!(matches!(
-            typed(Some(&own), "/model haiku "),
+            typed(known(&own), "/model haiku "),
             Typed::Change(change) if change.value == "haiku"
         ));
         let without = session(&[], vec![model()]);
         assert!(matches!(
-            typed(Some(&without), "/model opusplan"),
+            typed(known(&without), "/model opusplan"),
             Typed::Unknown { .. }
         ));
     }
@@ -535,7 +572,14 @@ mod tests {
         );
         assert_eq!(
             labels(&s, "/"),
-            ["/persona", "/settings", "/account", "/fast", "/exit"]
+            [
+                "/persona",
+                "/settings",
+                "/account",
+                "/clear",
+                "/fast",
+                "/exit"
+            ]
         );
         assert_eq!(labels(&s, "/persona "), ["on", "off"]);
         assert!(labels(&s, "/fast ").is_empty());

@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
 mod harness;
+mod sessions;
 mod speed;
 
 use std::io::{Read, Write};
@@ -506,18 +507,18 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     assert!(!app.text().contains("number 06"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
-    app.keys(UP);
-    app.keys("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
-    app.see("number 22");
+    app.keys(&DOWN.repeat(11));
+    app.see("number 08");
+    app.gone("number 00");
     let row = app.with(|s| {
         s.contents()
             .lines()
-            .position(|line| line.contains("number 24"))
+            .position(|line| line.contains("number 08"))
             .expect("row")
     });
     app.keys(&format!("\x1b[<0;5;{}M", row + 1));
-    app.see("❯ /cmd24");
-    app.gone("number 22");
+    app.see("❯ /cmd08");
+    app.gone("number 07");
 }
 
 #[test]
