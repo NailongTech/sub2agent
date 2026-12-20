@@ -2,7 +2,6 @@ use serde_json::{Value, json};
 
 use super::Stricter::*;
 use super::go::Random;
-use super::tree::KEY;
 use super::{Answer, Pair, Stricter, random};
 
 const STARTS: [&str; 12] = [
@@ -110,14 +109,7 @@ fn reads_and_writes_are_decided_as_in_go() {
             }
         }
     }
-    p.finish(&[
-        EscapedThroughLink,
-        LetterCase,
-        Arguments,
-        GitFiles,
-        PatchWithoutName,
-        DeletedWorkspace,
-    ]);
+    p.finish(&[LetterCase, Arguments, DeletedWorkspace]);
 }
 
 /// Chains of links only, which meet rarely in the test above.
@@ -161,8 +153,7 @@ fn links_are_followed_as_the_system_does() {
             _ => p.same("Write", json!({"file_path": at, "content": "x"})),
         }
     }
-    assert!(p.seen[&EscapedThroughLink] > 10, "{:?}", p.seen);
-    p.finish(&[EscapedThroughLink, DeletedWorkspace]);
+    p.finish(&[DeletedWorkspace]);
 }
 
 /// Every case where this gate refuses and Go did not, by kind.
@@ -174,14 +165,6 @@ fn stricter_than_go_only_where_listed() {
     let patch = |s: &str| json!({"input": format!("*** Begin Patch\n{s}\n*** End Patch")});
     let write = |f: &str| json!({"file_path": f, "content": "x"});
     let cases: Vec<(Stricter, &str, Value)> = vec![
-        (EscapedThroughLink, "Write", write("src/deep/top/rc")),
-        (EscapedThroughLink, "Write", write("src/deep/top/ak")),
-        (
-            EscapedThroughLink,
-            "apply_patch",
-            patch("*** Delete File: out/in"),
-        ),
-        (LetterCase, "Read", json!({"file_path": "~/.SSH/id_rsa"})),
         (LetterCase, "Write", write("Secrets/new")),
         (Arguments, "Read", json!({})),
         (Arguments, "Read", json!({"file_path": ["a.txt"]})),
@@ -199,17 +182,6 @@ fn stricter_than_go_only_where_listed() {
         ),
         (Arguments, "Glob", json!({"pattern": "*.txt", "path": 5})),
         (Arguments, "BashOutput", json!({"job_id": 5})),
-        (GitFiles, "Write", write(".git/hooks/post-checkout")),
-        (
-            GitFiles,
-            "Edit",
-            json!({"file_path": ".git/config", "old_string": "[core]", "new_string": "[core]\nfsmonitor=x"}),
-        ),
-        (
-            PatchWithoutName,
-            "apply_patch",
-            patch("*** Add File: new\n+x\n*** Delete File: "),
-        ),
     ];
     for (why, tool, args) in cases {
         p.seen.clear();
@@ -224,8 +196,7 @@ fn stricter_than_go_only_where_listed() {
     p.same("apply_patch", patch("*** Delete File: ."));
     assert_eq!(p.seen.keys().collect::<Vec<_>>(), [&DeletedWorkspace]);
 
-    // Without a home the credential stores are unknown: Go reads everything,
-    // this gate nothing.
+    // Without a home the credential stores are unknown: neither reads.
     let policy = sub_gate::Policy {
         shell: sub_gate::Shell::Deny,
         deny_paths: vec![],
@@ -236,9 +207,8 @@ fn stricter_than_go_only_where_listed() {
     let request = json!({"op": "runtime", "root": p.go_tree.ws, "home": "", "agent": "claude",
         "shell": "deny"});
     p.go.ask(&request);
-    let key = json!({"file_path": "BASE/1/2/3/4/home/.ssh/id_rsa"});
-    let (go, _) = p.ask("Read", &key, 0);
-    assert!(go.text().contains(KEY), "{go:?}");
+    let (go, _) = p.ask("Read", &json!({"file_path": "a.txt"}), 0);
+    assert!(go.denied(), "{go:?}");
 }
 
 #[test]
@@ -384,7 +354,6 @@ fn searches_find_the_same_as_in_go() {
         p.same_search("Glob", &json!({"pattern": pattern, "path": base}));
     }
     p.same_search("Glob", &json!({}));
-    assert!(p.hidden > 0);
 
     const PATTERN: [&str; 17] = [
         "one", "one", "t", "wo", "^", "$", ".", "KEY", "\\w+", "(", "[", "ü", "|", "文", "\\", "-",

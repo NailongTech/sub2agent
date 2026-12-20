@@ -205,7 +205,7 @@ fn the_same_project_files_are_sent_as_in_go() {
 
     let policy = Policy {
         shell: Shell::Deny,
-        deny_paths: vec![],
+        deny_paths: vec!["src/deny.txt".into(), ".claude/agents".into()],
         add_dirs: vec![],
     };
     let gate = Gate::new(&t.ws, Some(&t.home), policy).unwrap();
@@ -218,7 +218,7 @@ fn the_same_project_files_are_sent_as_in_go() {
                 [false; 3],
             ] {
                 let theirs =
-                    go.ask(&json!({"op": "sync", "root": t.ws, "agent": agent, "parts": parts}));
+                    go.ask(&json!({"op": "sync", "root": t.ws, "home": t.home, "deny": ["src/deny.txt", ".claude/agents"], "agent": agent, "parts": parts}));
                 let [instructions, skills, safe_settings] = parts;
                 let parts = ProjectSync {
                     instructions,

@@ -187,15 +187,8 @@ fn ripgrep(
     cancel: &Cancel,
 ) -> Result<String, String> {
     if loc.kind == Kind::Missing {
-        let why = if loc.under_file {
-            "Not a directory (os error 20)"
-        } else {
-            "No such file or directory (os error 2)"
-        };
-        return Ok(format!(
-            "rg: {0}: IO error for operation on {0}: {why}",
-            base.display()
-        ));
+        let errno = if loc.under_file { 20 } else { 2 };
+        return Err(failed("stat", base, &io::Error::from_raw_os_error(errno)));
     }
     let mut cmd = Command::new(rg);
     // The user's ripgrep settings could make it follow links or run programs.
@@ -268,12 +261,13 @@ fn ripgrep(
     if let Some(why) = problem {
         return Err(why);
     }
-    out.push(&err_text);
     if !out.is_empty() {
         return Ok(out.text());
     }
+    out.push(&err_text);
     match status.map(|s| s.code()) {
         Ok(Some(0 | 1)) => Ok(NO_MATCHES.into()),
+        _ if !out.is_empty() => Err(out.text()),
         Ok(Some(n)) => Err(format!("exit status {n}")),
         Ok(None) => Err("signal: killed".into()),
         Err(e) => Err(reason(&e)),

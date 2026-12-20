@@ -10,7 +10,7 @@ mod transcripts;
 mod tree;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -25,18 +25,10 @@ const ADD: [&str; 1] = ["~/add"];
 /// Where this gate refuses what the Go gate allowed. Nothing else may differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Stricter {
-    /// Go really changed something outside the workspace or in a credential
-    /// store: through a link seen from inside another linked folder, or by
-    /// deleting a link outside because it leads back inside.
-    EscapedThroughLink,
     /// `.SSH` is the same folder as `.ssh` on many file systems.
     LetterCase,
     /// Text arguments of a wrong type or missing were taken as empty.
     Arguments,
-    /// Git files name programs that git runs.
-    GitFiles,
-    /// An `apply_patch` operation without a file name.
-    PatchWithoutName,
     /// Deleting the (empty) workspace folder itself.
     DeletedWorkspace,
 }
@@ -63,10 +55,7 @@ struct Pair {
     go_tree: Tree,
     tree: Tree,
     rt: Runtime,
-    shell: &'static str,
     seen: BTreeMap<Stricter, usize>,
-    /// Lines of Go's search results from files it would not read.
-    hidden: usize,
 }
 
 impl Pair {
@@ -91,9 +80,7 @@ impl Pair {
             go_tree,
             tree,
             rt,
-            shell,
             seen: BTreeMap::new(),
-            hidden: 0,
         })
     }
 
@@ -131,7 +118,6 @@ impl Pair {
     /// Compares one call and what it did to the files.
     fn same(&mut self, name: &str, args: Value) {
         let before = self.go_tree.state();
-        let outside = self.leads_out(&args, matches!(name, "Read" | "read_file"));
         let (mut go, mut rust) = self.ask(name, &args, 0);
         // The two ends of a pipe may write in either order.
         let piped = args["command"].as_str().is_some_and(|c| c.contains('|'));
@@ -152,13 +138,7 @@ impl Pair {
         // for a known reason.
         assert!(rust.error, "differs: {case}");
         assert_eq!(before, files, "refused but changed files: {case}");
-        let changed: Vec<PathBuf> = go_files
-            .keys()
-            .chain(before.keys())
-            .filter(|k| before.get(*k) != go_files.get(*k))
-            .map(|k| Path::new(self.go_tree.base()).join(k))
-            .collect();
-        let why = self.reason(name, &args, &rust, &changed, outside);
+        let why = reason(name, &args, &rust);
         *self
             .seen
             .entry(why.unwrap_or_else(|| panic!("stricter for no known reason: {case}")))
@@ -169,108 +149,7 @@ impl Pair {
         }
     }
 
-    fn reason(
-        &self,
-        name: &str,
-        args: &Value,
-        rust: &Answer,
-        changed: &[PathBuf],
-        outside: bool,
-    ) -> Option<Stricter> {
-        let t = &self.go_tree;
-        let file = args["file_path"].as_str().or(args["path"].as_str());
-        let patch = args["input"].as_str().unwrap_or("");
-        if rust.denied() {
-            // Judged by where the files Go wrote really are.
-            let allowed = |p: &PathBuf| {
-                (p.starts_with(&t.ws) || p.starts_with(t.home.join("add")))
-                    && !DENY.iter().any(|d| p.starts_with(t.ws.join(d)))
-            };
-            if changed.iter().any(|p| !allowed(p)) {
-                return Some(Stricter::EscapedThroughLink);
-            }
-            let stores = [".ssh", ".aws", ".gnupg", "secrets", "private", "deny.txt"];
-            let named = format!("{}/{patch}", file.unwrap_or(""));
-            if named
-                .split(['/', '\\', '\n', ' '])
-                .any(|c| !stores.contains(&c) && stores.contains(&&*c.to_lowercase()))
-            {
-                return Some(Stricter::LetterCase);
-            }
-            if self.shell == "deny" && rust.text().contains("is in a git directory") {
-                return Some(Stricter::GitFiles);
-            }
-            if rust.text().ends_with("is the workspace") {
-                return Some(Stricter::DeletedWorkspace);
-            }
-            // Go changed nothing outside, because the call failed later or
-            // only deleted the link; but the file it allowed is outside.
-            if outside && matches!(name, "Read" | "Write" | "Edit" | "apply_patch") {
-                return Some(Stricter::EscapedThroughLink);
-            }
-            return None;
-        }
-        if rust.text().ends_with("names no file") {
-            return Some(Stricter::PatchWithoutName);
-        }
-        let needed: &[&str] = match name {
-            "Read" | "read_file" => &["file_path"],
-            "Write" => &["file_path", "content"],
-            "Edit" => &["file_path", "old_string", "new_string"],
-            _ => &[],
-        };
-        let wrong = !args.is_object()
-            || needed
-                .iter()
-                .any(|k| !args[*k].is_string() || (*k == "file_path" && args[*k] == ""))
-            || [
-                "path", "glob", "pattern", "input", "command", "cmd", "workdir", "job_id",
-            ]
-            .iter()
-            .any(|k| !args[*k].is_null() && !args[*k].is_string());
-        wrong.then_some(Stricter::Arguments)
-    }
-
-    /// Whether the system itself resolves the named file to a place outside,
-    /// or for reading, to a credential store.
-    fn leads_out(&self, args: &Value, reading: bool) -> bool {
-        let t = &self.go_tree;
-        let patch = args["input"].as_str().unwrap_or("");
-        let names = patch
-            .lines()
-            .filter_map(|l| l.strip_prefix("*** ")?.split_once(": "))
-            .map(|(_, p)| p.trim())
-            .chain(args["file_path"].as_str());
-        names.into_iter().any(|p| {
-            let p = match p.strip_prefix("~/") {
-                Some(p) => t.home.join(p),
-                None => t.ws.join(p.replace("BASE", t.base())),
-            };
-            // The folder, then the link's own target by hand: it may dangle.
-            let real = |p: &Path| {
-                p.canonicalize().or_else(|_| {
-                    let dir = p.parent().unwrap().canonicalize()?;
-                    let to = dir.join(p.read_link()?);
-                    Ok::<_, std::io::Error>(
-                        to.parent()
-                            .unwrap()
-                            .canonicalize()?
-                            .join(to.file_name().unwrap()),
-                    )
-                })
-            };
-            real(&p).is_ok_and(|r| {
-                if reading {
-                    r.starts_with(t.home.join(".ssh"))
-                } else {
-                    !r.starts_with(&t.ws) && !r.starts_with(t.home.join("add"))
-                }
-            })
-        })
-    }
-
-    /// Compares a search. Go leaves in what it would refuse to read itself;
-    /// without that, and in any order, both must find the same.
+    /// Compares a search: in any order, both must find the same.
     fn same_search(&mut self, name: &str, args: &Value) {
         let (go, rust) = self.ask(name, args, 0);
         let case = format!("{name} {args}\n  go:   {go:?}\n  rust: {rust:?}");
@@ -278,34 +157,30 @@ impl Pair {
         if go.denied() || go.error && go == rust || similar(&go, &rust) {
             return;
         }
-        let mut lines: Vec<&str> = Vec::new();
-        for line in go.text().split('\n') {
-            // No file name in the tree has a colon.
-            let file = line.split(':').next().unwrap_or("");
-            if !file.starts_with("BASE/") || !self.go_refuses(file) {
-                lines.push(line);
-            } else {
-                self.hidden += 1;
+        let mut lines: Vec<&str> = go.text().split('\n').collect();
+        // Go leaves out a link that leads to a secret. Its own name is none.
+        let mut found: Vec<&str> = Vec::new();
+        for line in rust.text().split('\n') {
+            let path = self.go_tree.fill_in(&line.into());
+            let link = Path::new(path.as_str().unwrap()).is_symlink();
+            if !(link && self.go_refuses(&path)) {
+                found.push(line);
             }
         }
-        if lines.is_empty() {
-            lines.push("(no matches)");
+        if found.is_empty() {
+            found.push("(no matches)");
         }
-        let mut found: Vec<&str> = rust.text().split('\n').collect();
         lines.sort_unstable();
         found.sort_unstable();
         assert_eq!(lines, found, "{case}");
         assert_eq!(go.error, rust.error, "{case}");
     }
 
-    fn go_refuses(&mut self, file: &str) -> bool {
-        let path = self.go_tree.fill_in(&file.into());
+    fn go_refuses(&mut self, path: &Value) -> bool {
         let read = json!({"op": "call", "name": "Read", "arguments": {"file_path": path}});
         let text = self.go.ask(&read)["content"][0]["text"].clone();
         text.as_str()
             .is_some_and(|t| t.starts_with("denied by local policy"))
-            // The name of a link says nothing about what it leads to.
-            && !Path::new(path.as_str().unwrap()).is_symlink()
     }
 
     /// Nothing but these may have been refused only here.
@@ -345,4 +220,40 @@ fn similar(go: &Answer, rust: &Answer) -> bool {
             .contains(&op)
     };
     system(go) && system(rust)
+}
+
+/// Why only this side refused, if for a known reason.
+fn reason(name: &str, args: &Value, rust: &Answer) -> Option<Stricter> {
+    let file = args["file_path"].as_str().or(args["path"].as_str());
+    let patch = args["input"].as_str().unwrap_or("");
+    if rust.denied() {
+        let stores = [".ssh", ".aws", ".gnupg", "secrets", "private", "deny.txt"];
+        let named = format!("{}/{patch}", file.unwrap_or(""));
+        if named
+            .split(['/', '\\', '\n', ' '])
+            .any(|c| !stores.contains(&c) && stores.contains(&&*c.to_lowercase()))
+        {
+            return Some(Stricter::LetterCase);
+        }
+        if rust.text().ends_with("is the workspace") {
+            return Some(Stricter::DeletedWorkspace);
+        }
+        return None;
+    }
+    let needed: &[&str] = match name {
+        "Read" | "read_file" => &["file_path"],
+        "Write" => &["file_path", "content"],
+        "Edit" => &["file_path", "old_string", "new_string"],
+        _ => &[],
+    };
+    let wrong = !args.is_object()
+        || needed
+            .iter()
+            .any(|k| !args[*k].is_string() || (*k == "file_path" && args[*k] == ""))
+        || [
+            "path", "glob", "pattern", "input", "command", "cmd", "workdir", "job_id",
+        ]
+        .iter()
+        .any(|k| !args[*k].is_null() && !args[*k].is_string());
+    wrong.then_some(Stricter::Arguments)
 }
