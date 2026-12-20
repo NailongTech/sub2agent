@@ -253,7 +253,7 @@ func dialTunnel(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) (
 	}
 	var welcome proto.WelcomePayload
 	_ = json.Unmarshal(wenv.Payload, &welcome)
-	if syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project); syncBundle != nil {
+	if syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project, rt.Denied); syncBundle != nil {
 		_ = tn.sendEnv(proto.FrameSyncBundle, "", syncBundle)
 	}
 	_ = tn.sendEnv(proto.FrameMCPToolsSync, "", map[string]any{"tools": rt.ToolDefs()})

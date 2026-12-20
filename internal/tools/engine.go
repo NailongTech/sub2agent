@@ -60,13 +60,12 @@ func NewRuntime(root, agent, profile string, pol config.PolicyConfig) *Runtime {
 	if err != nil {
 		absRoot = root
 	}
-	home, _ := os.UserHomeDir()
 	if profile == "" || profile == "auto" {
 		profile = DefaultProfileForAgent(agent)
 	}
 	return &Runtime{
 		Root:    absRoot,
-		Home:    home,
+		Home:    homeDir(),
 		Profile: profile,
 		Policy:  pol,
 		cwd:     absRoot,
@@ -190,6 +189,17 @@ func (r *Runtime) resolvePath(p string) string {
 	return filepath.Clean(filepath.Join(r.Root, p))
 }
 
+// roots are the workspace and the added directories.
+func (r *Runtime) roots() []string {
+	roots := []string{r.Root}
+	for _, d := range r.Policy.AddDirs {
+		if d != "" {
+			roots = append(roots, r.resolvePath(d))
+		}
+	}
+	return roots
+}
+
 // allowedDir reports whether target is inside the workspace or an added
 // directory both as written and with symlinks resolved, so a link inside the
 // workspace cannot reach outside it.
@@ -198,13 +208,7 @@ func (r *Runtime) allowedDir(target string) bool {
 	if !ok {
 		return false
 	}
-	roots := []string{r.Root}
-	for _, d := range r.Policy.AddDirs {
-		if d != "" {
-			roots = append(roots, r.resolvePath(d))
-		}
-	}
-	for _, root := range roots {
+	for _, root := range r.roots() {
 		if !InsideDir(root, target) {
 			continue
 		}
@@ -216,21 +220,32 @@ func (r *Runtime) allowedDir(target string) bool {
 }
 
 // isHardDeniedPath checks target as written and with symlinks resolved
-// against the sensitive stores and deny paths (themselves resolved too). An
-// unresolvable chain is denied.
+// against the sensitive stores, the files of processes and the deny paths
+// (themselves resolved too). A path that cannot be resolved is denied, and so
+// is every path when the home directory is unknown.
 func (r *Runtime) isHardDeniedPath(target string) bool {
+	if !filepath.IsAbs(r.Home) {
+		return true
+	}
+	if runtime.GOOS == "windows" && r.oddPath(target) {
+		return true
+	}
 	real, ok := RealPath(target)
-	if !ok {
+	if !ok || processFile(real) {
 		return true
 	}
 	homes := []string{r.Home}
-	if rh, ok := RealPath(r.Home); ok && r.Home != "" {
+	if rh, ok := RealPath(r.Home); ok {
 		homes = append(homes, rh)
 	}
 	for _, h := range homes {
 		if SensitivePath(h, target) || SensitivePath(h, real) {
 			return true
 		}
+	}
+	inside := InsideDir
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		inside = insideDirFold
 	}
 	for _, d := range r.Policy.DenyPaths {
 		if d == "" {
@@ -239,7 +254,7 @@ func (r *Runtime) isHardDeniedPath(target string) bool {
 		dp := r.resolvePath(d)
 		rdp, _ := RealPath(dp)
 		for _, x := range []string{dp, rdp} {
-			if x != "" && (InsideDir(x, target) || InsideDir(x, real)) {
+			if x != "" && (inside(x, target) || inside(x, real)) {
 				return true
 			}
 		}
@@ -247,16 +262,64 @@ func (r *Runtime) isHardDeniedPath(target string) bool {
 	return false
 }
 
+// oddPath reports a spelling Windows reads differently from the gate. The
+// workspace and added directories themselves may be network paths.
+func (r *Runtime) oddPath(target string) bool {
+	for _, root := range r.roots() {
+		if rel, err := filepath.Rel(root, target); err == nil && InsideDir(root, target) {
+			return oddWindowsName(rel)
+		}
+	}
+	return oddWindowsPath(target)
+}
+
+// Denied reports whether nothing may read or send path.
+func (r *Runtime) Denied(path string) bool { return r.isHardDeniedPath(path) }
+
 // authorizePath refuses sensitive paths, and writes outside the workspace
-// and its added directories.
+// and its added directories. With the shell off it also refuses writes to
+// .git: its config and hooks name programs the user's next git command runs.
 func (r *Runtime) authorizePath(target string, isWrite bool) error {
+	if !filepath.IsAbs(r.Home) {
+		return errors.New("denied by local policy: the home directory is unknown, so credentials cannot be protected (set HOME)")
+	}
 	if r.isHardDeniedPath(target) {
 		return fmt.Errorf("denied by local policy: sensitive path %s", target)
 	}
-	if isWrite && !r.allowedDir(target) {
+	if !isWrite {
+		return nil
+	}
+	if !r.allowedDir(target) {
 		return fmt.Errorf("denied by local policy: write outside workspace (%s)", target)
 	}
+	if r.Policy.Shell == config.ShellDeny {
+		if real, ok := RealPath(target); !ok || gitFile(target) || gitFile(real) {
+			return fmt.Errorf("denied by local policy: git runs what %s names, and the shell is switched off", target)
+		}
+	}
 	return nil
+}
+
+// authorizeRemove is authorizePath for deleting target. Deleting a link
+// removes the link, not what it leads to, so the link's own place counts too.
+func (r *Runtime) authorizeRemove(target string) error {
+	if err := r.authorizePath(target, true); err != nil {
+		return err
+	}
+	dir, ok := RealPath(filepath.Dir(target))
+	if !ok {
+		return fmt.Errorf("denied by local policy: cannot resolve %s", target)
+	}
+	place := filepath.Join(dir, filepath.Base(target))
+	if r.isHardDeniedPath(place) {
+		return fmt.Errorf("denied by local policy: sensitive path %s", target)
+	}
+	for _, root := range r.roots() {
+		if realRoot, ok := RealPath(root); ok && InsideDir(realRoot, place) {
+			return nil
+		}
+	}
+	return fmt.Errorf("denied by local policy: write outside workspace (%s)", target)
 }
 
 // authorizeShell refuses every command when the shell is switched off.
@@ -331,13 +394,17 @@ func (r *Runtime) Execute(ctx context.Context, call proto.MCPCallPayload) proto.
 
 	case "apply_patch":
 		patch := str("input")
-		paths, err := extractPatchPaths(patch)
+		ops, err := patchOps(patch)
 		if err != nil {
 			return textResult(call.CallID, err.Error(), true)
 		}
-		for _, rel := range paths {
-			target := r.resolvePath(rel)
-			if err := r.authorizePath(target, true); err != nil {
+		for _, op := range ops {
+			target := r.resolvePath(op.path)
+			err := r.authorizePath(target, true)
+			if op.remove {
+				err = r.authorizeRemove(target)
+			}
+			if err != nil {
 				return textResult(call.CallID, err.Error(), true)
 			}
 		}
@@ -352,7 +419,7 @@ func (r *Runtime) Execute(ctx context.Context, call proto.MCPCallPayload) proto.
 		if err := r.authorizePath(base, false); err != nil {
 			return textResult(call.CallID, err.Error(), true)
 		}
-		out, err := doGlob(base, str("pattern"))
+		out, err := doGlob(base, str("pattern"), r.Denied)
 		if err != nil {
 			return textResult(call.CallID, err.Error(), true)
 		}
@@ -363,7 +430,7 @@ func (r *Runtime) Execute(ctx context.Context, call proto.MCPCallPayload) proto.
 		if err := r.authorizePath(base, false); err != nil {
 			return textResult(call.CallID, err.Error(), true)
 		}
-		out, err := doGrep(ctx, base, str("pattern"), str("glob"))
+		out, err := doGrep(ctx, base, str("pattern"), str("glob"), r.Denied)
 		if err != nil {
 			return textResult(call.CallID, err.Error(), true)
 		}
@@ -411,7 +478,8 @@ func (r *Runtime) Execute(ctx context.Context, call proto.MCPCallPayload) proto.
 	}
 }
 
-// KillBackgroundJobs terminates any running background shell jobs on exit.
+// KillBackgroundJobs stops the running background shell jobs on exit and
+// returns when they are gone, at the latest after a few seconds.
 func (r *Runtime) KillBackgroundJobs() {
 	r.mu.Lock()
 	jobs := make([]*bgJob, 0, len(r.jobs))
@@ -419,11 +487,17 @@ func (r *Runtime) KillBackgroundJobs() {
 		jobs = append(jobs, j)
 	}
 	r.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, j := range jobs {
 		if j.cmd != nil && j.cmd.Process != nil {
-			terminateGroup(j.cmd.Process.Pid, j.done, 2*time.Second)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				terminateGroup(j.cmd.Process.Pid, j.done, 2*time.Second)
+			}()
 		}
 	}
+	wg.Wait()
 }
 
 func doRead(path string, offset, limit int) (json.RawMessage, bool) {
@@ -434,6 +508,10 @@ func doRead(path string, offset, limit int) (json.RawMessage, bool) {
 	}
 	if info.IsDir() {
 		b, _ := json.Marshal([]map[string]any{{"type": "text", "text": "EISDIR: cannot read directory: " + path}})
+		return b, true
+	}
+	if err := plainFile(path); err != nil {
+		b, _ := json.Marshal([]map[string]any{{"type": "text", "text": err.Error()}})
 		return b, true
 	}
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
@@ -488,7 +566,19 @@ func doRead(path string, offset, limit int) (json.RawMessage, bool) {
 	return b, false
 }
 
+// plainFile refuses pipes, sockets and devices: opening one may block or
+// never end. A missing file is fine.
+func plainFile(path string) error {
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() && !fi.IsDir() {
+		return fmt.Errorf("not a regular file: %s", path)
+	}
+	return nil
+}
+
 func doWrite(path, content string) (string, error) {
+	if err := plainFile(path); err != nil {
+		return "", err
+	}
 	_, statErr := os.Stat(path)
 	existed := statErr == nil
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -506,6 +596,9 @@ func doWrite(path, content string) (string, error) {
 func doEdit(path, oldStr, newStr string, replaceAll bool) (string, error) {
 	if oldStr == newStr {
 		return "", errors.New("old_string and new_string are identical")
+	}
+	if err := plainFile(path); err != nil {
+		return "", err
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -537,22 +630,29 @@ func doEdit(path, oldStr, newStr string, replaceAll bool) (string, error) {
 	return fmt.Sprintf("Updated %s (%d replacement(s)).", path, count), nil
 }
 
-func extractPatchPaths(patch string) ([]string, error) {
-	var paths []string
+type patchOp struct {
+	path   string
+	remove bool
+}
+
+// patchOps lists every file a patch names, for the gate.
+func patchOps(patch string) ([]patchOp, error) {
+	var ops []patchOp
 	for _, line := range strings.Split(patch, "\n") {
-		for _, pfx := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "} {
-			if strings.HasPrefix(line, pfx) {
-				p := strings.TrimSpace(strings.TrimPrefix(line, pfx))
-				if p != "" {
-					paths = append(paths, p)
+		for _, pfx := range []string{"*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"} {
+			if rest, ok := strings.CutPrefix(line, pfx); ok {
+				p := strings.TrimSpace(rest)
+				if p == "" {
+					return nil, fmt.Errorf("apply_patch: %q names no file", strings.TrimSpace(line))
 				}
+				ops = append(ops, patchOp{path: p, remove: pfx == "*** Delete File:"})
 			}
 		}
 	}
-	if len(paths) == 0 {
+	if len(ops) == 0 {
 		return nil, errors.New("apply_patch: no file operations found")
 	}
-	return paths, nil
+	return ops, nil
 }
 
 func (r *Runtime) doApplyPatch(patch string) (string, error) {
@@ -589,6 +689,9 @@ func (r *Runtime) doApplyPatch(patch string) (string, error) {
 			rel := strings.TrimSpace(strings.TrimPrefix(line, "*** Update File: "))
 			target := r.resolvePath(rel)
 			i++
+			if err := plainFile(target); err != nil {
+				return "", err
+			}
 			raw, err := os.ReadFile(target)
 			if err != nil {
 				return "", fmt.Errorf("apply_patch read %s: %w", rel, err)
@@ -633,7 +736,8 @@ func (r *Runtime) doApplyPatch(patch string) (string, error) {
 	return "Applied patch:\n" + strings.Join(changed, "\n"), nil
 }
 
-func doGlob(base, pattern string) (string, error) {
+// doGlob lists matching files; denied ones are left out.
+func doGlob(base, pattern string, denied func(string) bool) (string, error) {
 	if pattern == "" {
 		return "", errors.New("pattern is required")
 	}
@@ -644,7 +748,7 @@ func doGlob(base, pattern string) (string, error) {
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" {
+			if name == ".git" || name == "node_modules" || denied(p) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -658,7 +762,7 @@ func doGlob(base, pattern string) (string, error) {
 		if !ok {
 			ok = matchGlob(pattern, relSlash)
 		}
-		if ok {
+		if ok && !denied(p) {
 			matches = append(matches, p)
 			if len(matches) >= MaxGlobResults {
 				return fs.SkipAll
@@ -687,38 +791,62 @@ func matchGlob(pattern, rel string) bool {
 	return false
 }
 
-func doGrep(ctx context.Context, base, pattern, globFilter string) (string, error) {
+// doGrep searches below base; denied files are left out of the result.
+func doGrep(ctx context.Context, base, pattern, globFilter string, denied func(string) bool) (string, error) {
 	if pattern == "" {
 		return "", errors.New("pattern is required")
 	}
+	info, err := os.Stat(base)
+	if err != nil {
+		return "", err
+	}
+	if err := plainFile(base); err != nil {
+		return "", err
+	}
 	if rg, err := exec.LookPath("rg"); err == nil {
-		args := []string{"--no-heading", "--line-number", "--color=never"}
+		// --null ends each file name, so every line can be checked. The
+		// user's ripgrep config could change the format.
+		args := []string{"--no-config", "--no-messages", "--no-heading", "--line-number", "--color=never"}
+		if info.IsDir() {
+			args = append(args, "--null")
+		}
 		if globFilter != "" {
-			args = append(args, "--glob", globFilter)
+			args = append(args, "--glob="+globFilter)
 		}
 		args = append(args, "--", pattern, base)
 		cmd := exec.CommandContext(ctx, rg, args...)
-		out, err := cmd.CombinedOutput()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
 		if err != nil && len(out) == 0 {
 			var ee *exec.ExitError
 			if errors.As(err, &ee) && ee.ExitCode() == 1 {
 				return "(no matches)", nil
 			}
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				return "", errors.New(clipOutput(msg, MaxOutputChars))
+			}
 			return "", err
 		}
-		return clipOutput(strings.TrimRight(string(out), "\n"), MaxOutputChars), nil
+		if !info.IsDir() { // one file, which the gate has allowed
+			return clipOutput(strings.TrimRight(string(out), "\n"), MaxOutputChars), nil
+		}
+		return clipOutput(allowedMatches(string(out), denied), MaxOutputChars), nil
 	}
 	// Pure-Go substring fallback when ripgrep is not installed.
 	var hits []string
 	_ = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
-			if d != nil && d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			if d != nil && d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules" || denied(p)) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if !d.Type().IsRegular() && p != base {
 			return nil // never follow links found while searching
+		}
+		if denied(p) {
+			return nil
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil || len(raw) > 2<<20 {
@@ -740,6 +868,31 @@ func doGrep(ctx context.Context, base, pattern, globFilter string) (string, erro
 	return clipOutput(strings.Join(hits, "\n"), MaxOutputChars), nil
 }
 
+// allowedMatches turns ripgrep's "path\x00line:text" lines into
+// "path:line:text", without the files that are denied. A line that names no
+// absolute path cannot be checked and is dropped.
+func allowedMatches(out string, denied func(string) bool) string {
+	var keep []string
+	var last string
+	var ok bool
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		path, rest, found := strings.Cut(line, "\x00")
+		if !found || !filepath.IsAbs(path) {
+			continue
+		}
+		if path != last {
+			last, ok = path, !denied(path)
+		}
+		if ok {
+			keep = append(keep, path+":"+rest)
+		}
+	}
+	if len(keep) == 0 {
+		return "(no matches)"
+	}
+	return strings.Join(keep, "\n")
+}
+
 func doListDir(base string) (string, error) {
 	ents, err := os.ReadDir(base)
 	if err != nil {
@@ -754,6 +907,31 @@ func doListDir(base string) (string, error) {
 		out = append(out, name)
 	}
 	return strings.Join(out, "\n"), nil
+}
+
+// lockedBuffer collects output that a child may still write after the call
+// has returned.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	off bool
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.off {
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+// take returns what was written and drops whatever follows.
+func (b *lockedBuffer) take() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.off = true
+	return b.buf.String()
 }
 
 func (r *Runtime) doShell(ctx context.Context, command, workdir string, timeoutMs int, bg bool) (string, bool) {
@@ -815,7 +993,7 @@ func (r *Runtime) doShell(ctx context.Context, command, workdir string, timeoutM
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Dir = cwd
 	setProcGroup(cmd)
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 
@@ -839,7 +1017,12 @@ func (r *Runtime) doShell(ctx context.Context, command, workdir string, timeoutM
 		if cmd.Process != nil {
 			terminateGroup(cmd.Process.Pid, reaped, 2*time.Second)
 		}
-		runErr = <-waitCh
+		select {
+		case runErr = <-waitCh:
+		case <-time.After(time.Second):
+			// A child that left the group still holds the output open.
+			runErr = runCtx.Err()
+		}
 	}
 
 	if workdir == "" {
@@ -852,7 +1035,7 @@ func (r *Runtime) doShell(ctx context.Context, command, workdir string, timeoutM
 		}
 	}
 
-	out := clipOutput(strings.TrimRight(buf.String(), "\n"), MaxOutputChars)
+	out := clipOutput(strings.TrimRight(buf.take(), "\n"), MaxOutputChars)
 	if timedOut {
 		return fmt.Sprintf("%s\n[command timed out after %s]", out, limit), true
 	}
