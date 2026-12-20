@@ -117,9 +117,15 @@ func SkillDirAllowed(dir string) (string, bool) {
 // also matches the byte order mark.
 func isSpace(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' }
 
+// isWordByte is limited to ASCII so that the Rust client, with other Unicode
+// tables, gives the same output.
+func isWordByte(r rune) bool {
+	return '0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z'
+}
+
 // NeutralizeImports defuses `@path` file references so a CLI never inlines a
 // harness file (for example the account credential) into the model context.
-// An `@` that has text after it and no letter or digit before it becomes
+// An `@` that has text after it and no ASCII letter or digit before it becomes
 // ZWSP @ ZWSP. Claude Code only imports an `@` after whitespace or at the
 // start of a Markdown text token, and a token may start after any markup
 // (`**@x**`, a code span, an escape), so listing the characters that may
@@ -136,7 +142,7 @@ func NeutralizeImports(s string) string {
 	b.Grow(len(s) + 32)
 	prev := rune(-1)
 	for i, r := range s {
-		if r == '@' && !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
+		if r == '@' && !isWordByte(prev) {
 			rest := s[i+1:]
 			next, size := utf8.DecodeRuneInString(rest)
 			// U+0085 is whitespace to Go but part of a path to JavaScript.
