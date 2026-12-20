@@ -118,9 +118,11 @@ func answer(r request) (any, error) {
 	case "title":
 		return tools.TranscriptTitle(r.A, r.N), nil
 	case "sync":
+		gate := tools.NewRuntime(r.Root, r.Agent, "", config.PolicyConfig{Shell: r.Shell, DenyPaths: r.Deny})
+		gate.Home = r.Home
 		return tools.CollectProjectSync(r.Root, r.Agent, config.ProjectConfig{
 			SyncInstructions: r.Parts[0], SyncSkills: r.Parts[1], SyncSafeSettings: r.Parts[2],
-		})
+		}, gate.Denied)
 	case "local":
 		return tools.LocalTranscripts(r.Home, r.Agent, r.Root, r.N), nil
 	case "mirror":
