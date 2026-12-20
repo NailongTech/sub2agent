@@ -1,0 +1,1037 @@
+//! All state of the interface and how events change it. Nothing here waits:
+//! slow work runs in tasks that report back as [`Task`] events.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use acp_client::{
+    AcpError, AgentCommand, AgentConnection, AgentEvent, ClientOptions, ConnectError, schema as acp,
+};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use sub_core::{Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::AbortHandle;
+
+use crate::composer::{self, Composer};
+use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
+use crate::form::Form;
+use crate::modes::{Modes, Source, Switch};
+use crate::theme;
+use crate::transcript::Transcript;
+
+/// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
+const AGAIN: Duration = Duration::from_secs(2);
+const HINT_TIME: Duration = Duration::from_secs(6);
+const SPINNER_STEP: Duration = Duration::from_millis(120);
+const WHEEL_ROWS: isize = 3;
+/// Consoles without bracketed paste deliver it as keys this close together.
+const PASTE_GAP: Duration = Duration::from_millis(5);
+
+/// Results of background work.
+pub enum Task {
+    Connected(Result<(Arc<AgentConnection>, UnboundedReceiver<AgentEvent>), ConnectError>),
+    Opened(Result<acp::NewSessionResponse, AcpError>),
+    Authenticated(Result<(), AcpError>),
+    /// New option values, if the agent sets its mode through an option.
+    ModeSet(Result<Option<Vec<acp::SessionConfigOption>>, AcpError>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Connecting,
+    /// The agent wants a login before it opens a session.
+    Login,
+    Opening,
+    Open,
+    /// No session and no way to get one.
+    Failed,
+}
+
+pub struct OpenDialog {
+    pub dialog: Dialog,
+    pub guard: Guard,
+    pub scroll: usize,
+}
+
+impl OpenDialog {
+    fn new(dialog: Dialog) -> Self {
+        Self {
+            dialog,
+            guard: Guard::default(),
+            scroll: 0,
+        }
+    }
+}
+
+pub struct Hint {
+    pub text: String,
+    pub style: Style,
+    until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    Quit(char),
+    ClearInput,
+}
+
+/// Where things were drawn, for mouse clicks.
+#[derive(Debug, Default)]
+pub struct Places {
+    pub composer: Rect,
+    pub composer_scroll: usize,
+}
+
+pub struct App {
+    pub cwd: PathBuf,
+    pub command: AgentCommand,
+    pub stage: Stage,
+    pub since: Instant,
+    pub connection: Option<Arc<AgentConnection>>,
+    pub session: Option<Session>,
+    /// Stands in until there is a session: shows errors and answers
+    /// questions that belong to no session, such as those of a login.
+    pub lobby: Session,
+    /// Events for a session whose `session/new` answer is still on its way.
+    early: Vec<AgentEvent>,
+    /// Messages written before the session was open.
+    pub waiting: Vec<String>,
+    pub dialog: Option<OpenDialog>,
+    /// The login dialog while a question of the agent covers it.
+    covered_auth: Option<Auth>,
+    pub composer: Composer,
+    pub transcript: Transcript,
+    pub switch: Switch,
+    pub hint: Option<Hint>,
+    pub help: bool,
+    again: Option<(Repeat, Instant)>,
+    last_char: Option<Instant>,
+    pub places: Places,
+    tasks: UnboundedSender<Task>,
+    job: Option<AbortHandle>,
+    pub quit: bool,
+    /// Repaint every cell, in case something else wrote on the screen.
+    pub redraw: bool,
+    pub composer_scroll: usize,
+}
+
+impl App {
+    pub fn new(
+        command: AgentCommand,
+        cwd: PathBuf,
+        tasks: UnboundedSender<Task>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            cwd,
+            command,
+            stage: Stage::Connecting,
+            since: now,
+            connection: None,
+            session: None,
+            lobby: Session::new(acp::SessionId::new("")),
+            early: Vec::new(),
+            waiting: Vec::new(),
+            dialog: None,
+            covered_auth: None,
+            composer: Composer::default(),
+            transcript: Transcript::default(),
+            switch: Switch::default(),
+            hint: None,
+            help: false,
+            again: None,
+            last_char: None,
+            places: Places::default(),
+            tasks,
+            job: None,
+            quit: false,
+            redraw: false,
+            composer_scroll: 0,
+        }
+    }
+
+    /// Runs `work` in the background; its result comes back as an event.
+    fn spawn(&mut self, work: impl Future<Output = Task> + Send + 'static) -> AbortHandle {
+        let tasks = self.tasks.clone();
+        tokio::spawn(async move {
+            // Nobody listens any more once the interface is closing.
+            let _ = tasks.send(work.await);
+        })
+        .abort_handle()
+    }
+
+    pub fn connect(&mut self) {
+        let command = self.command.clone();
+        let options = ClientOptions {
+            name: "sub".to_string(),
+            title: Some("sub".to_string()),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            terminal_auth: false,
+        };
+        let job = self.spawn(async move {
+            Task::Connected(AgentConnection::connect(command, &options).await)
+        });
+        self.job = Some(job);
+    }
+
+    fn open_session(&mut self, now: Instant) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        self.stage = Stage::Opening;
+        self.since = now;
+        let request = acp::NewSessionRequest::new(self.cwd.clone());
+        let job = self.spawn(async move { Task::Opened(connection.new_session(request).await) });
+        self.job = Some(job);
+    }
+
+    /// Stops background work that a quit must not wait for.
+    pub fn abort(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        self.session.as_ref().unwrap_or(&self.lobby).blocks()
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.session.as_ref().map_or(Phase::Idle, Session::phase)
+    }
+
+    pub fn agent_name(&self) -> String {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.caps().agent_name().map(str::to_string))
+            .unwrap_or_else(|| self.command.command.clone())
+    }
+
+    pub fn queued(&self) -> &[String] {
+        match &self.session {
+            Some(session) => session.queue(),
+            None => &self.waiting,
+        }
+    }
+
+    /// Whether something moves on the screen without events.
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Connecting | Stage::Opening)
+            || matches!(self.phase(), Phase::Running | Phase::Cancelling)
+    }
+
+    /// When the screen changes next by itself.
+    pub fn wake_at(&self, now: Instant) -> Option<Instant> {
+        let guard = self
+            .dialog
+            .as_ref()
+            .and_then(|open| open.guard.opens())
+            .filter(|at| *at > now);
+        [
+            self.busy().then(|| now + SPINNER_STEP),
+            self.hint.as_ref().map(|hint| hint.until),
+            guard,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn spinner_frame(&self, now: Instant) -> usize {
+        let steps =
+            now.saturating_duration_since(self.since).as_millis() / SPINNER_STEP.as_millis();
+        usize::try_from(steps).unwrap_or(0)
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        self.hint.take_if(|hint| now >= hint.until);
+    }
+
+    fn say(&mut self, text: impl Into<String>, style: Style, now: Instant, time: Duration) {
+        self.hint = Some(Hint {
+            text: text.into(),
+            style,
+            until: now + time,
+        });
+    }
+
+    fn warn(&mut self, text: impl Into<String>, now: Instant) {
+        self.say(text, theme::WARN, now, HINT_TIME);
+    }
+
+    // ---- results of background work -------------------------------------
+
+    /// Returns the agent's event stream once there is one.
+    pub fn task(&mut self, task: Task, now: Instant) -> Option<UnboundedReceiver<AgentEvent>> {
+        let mut events = None;
+        match task {
+            Task::Connected(Ok((connection, receiver))) => {
+                self.connection = Some(connection);
+                events = Some(receiver);
+                self.open_session(now);
+            }
+            Task::Connected(Err(error)) => self.fail(error.to_string()),
+            Task::Opened(Ok(response)) => self.opened(response, now),
+            Task::Opened(Err(error)) if error.is_auth_required() => {
+                self.stage = Stage::Login;
+                self.ask_login(&error);
+            }
+            Task::Opened(Err(error)) => {
+                self.fail(format!("The session could not be opened: {error}"));
+            }
+            Task::Authenticated(result) => self.authenticated(result, now),
+            Task::ModeSet(result) => self.mode_set(result, now),
+        }
+        self.sync_dialog(now);
+        events
+    }
+
+    fn fail(&mut self, message: String) {
+        // The agent's exit may already have told the reason.
+        if self.stage != Stage::Failed {
+            self.stage = Stage::Failed;
+            self.lobby.notice(NoticeLevel::Error, message);
+        }
+    }
+
+    fn opened(&mut self, response: acp::NewSessionResponse, now: Instant) {
+        if self.stage == Stage::Failed {
+            return;
+        }
+        self.stage = Stage::Open;
+        let mut session = Session::new(response.session_id);
+        if let Some(modes) = response.modes {
+            session.set_modes(modes);
+        }
+        if let Some(options) = response.config_options {
+            session.set_config_options(options);
+        }
+        // Block ids start over.
+        self.transcript = Transcript::default();
+        self.session = Some(session);
+        for event in std::mem::take(&mut self.early) {
+            self.agent(event, now);
+        }
+        for text in std::mem::take(&mut self.waiting) {
+            self.submit(text, now);
+        }
+    }
+
+    fn ask_login(&mut self, error: &AcpError) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let methods = connection.caps().auth_methods();
+        let usable = methods
+            .iter()
+            .any(|method| matches!(method, acp::AuthMethod::Agent(_)));
+        if !usable {
+            let names: Vec<_> = methods.iter().map(acp::AuthMethod::name).collect();
+            let offers = if names.is_empty() {
+                String::new()
+            } else {
+                format!(" (it offers: {})", names.join(", "))
+            };
+            let message = format!(
+                "The agent needs a login that cannot be done here yet{offers}. \
+                 Log in with the agent's own command, then start again.\n{error}"
+            );
+            match &mut self.session {
+                Some(session) => session.notice(NoticeLevel::Error, message),
+                None => self.fail(message),
+            }
+            return;
+        }
+        let auth = Auth::new(self.agent_name(), methods, None);
+        match &self.dialog {
+            Some(open) if open.dialog.request().is_some() => self.covered_auth = Some(auth),
+            _ => self.dialog = Some(OpenDialog::new(Dialog::Auth(auth))),
+        }
+    }
+
+    fn auth_mut(&mut self) -> Option<&mut Auth> {
+        if let Some(OpenDialog {
+            dialog: Dialog::Auth(auth),
+            ..
+        }) = &mut self.dialog
+        {
+            return Some(auth);
+        }
+        self.covered_auth.as_mut()
+    }
+
+    fn authenticated(&mut self, result: Result<(), AcpError>, now: Instant) {
+        match result {
+            Ok(()) => {
+                self.covered_auth = None;
+                if matches!(&self.dialog, Some(open) if matches!(open.dialog, Dialog::Auth(_))) {
+                    self.dialog = None;
+                }
+                if self.session.is_none() {
+                    self.open_session(now);
+                } else {
+                    self.say(
+                        "Logged in. Press ↑ to get your message back.",
+                        theme::OK,
+                        now,
+                        HINT_TIME,
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(auth) = self.auth_mut() {
+                    auth.busy = None;
+                    auth.error = Some(format!("The login failed: {error}"));
+                }
+            }
+        }
+    }
+
+    // ---- the agent -------------------------------------------------------
+
+    pub fn agent(&mut self, event: AgentEvent, now: Instant) {
+        if self.session.is_none() {
+            self.lobby_event(event);
+            self.sync_dialog(now);
+            return;
+        }
+        if self.refuse_foreign(&event) {
+            return;
+        }
+        let login = match &event {
+            AgentEvent::PromptFinished {
+                result: Err(error), ..
+            } if error.is_auth_required() => Some(error.clone()),
+            _ => None,
+        };
+        if let AgentEvent::PendingRequestResolved { id } = event {
+            let _ = self.lobby.apply(AgentEvent::PendingRequestResolved { id });
+        }
+        if let AgentEvent::Exited { .. } = event {
+            // Nobody is left to take the answers.
+            self.lobby = Session::new(acp::SessionId::new(""));
+        }
+        let effects = self
+            .session
+            .as_mut()
+            .map_or_else(Vec::new, |session| session.apply(event));
+        self.execute(effects, now);
+        if let Some(error) = login {
+            self.ask_login(&error);
+        }
+        self.sync_dialog(now);
+    }
+
+    /// Questions of a session that is not ours would stay open for ever, and
+    /// the agent with them; what nobody can see is never approved.
+    fn refuse_foreign(&mut self, event: &AgentEvent) -> bool {
+        let (Some(session), Some(connection)) = (&mut self.session, &self.connection) else {
+            return false;
+        };
+        match event {
+            AgentEvent::PermissionRequested { id, request }
+                if request.session_id != *session.session_id() =>
+            {
+                connection.respond_permission(*id, acp::RequestPermissionOutcome::Cancelled);
+            }
+            AgentEvent::ElicitationRequested { id, request }
+                if matches!(
+                    elicitation_scope(request),
+                    Some(acp::ElicitationScope::Session(scope))
+                        if scope.session_id != *session.session_id()
+                ) =>
+            {
+                connection.respond_elicitation(
+                    *id,
+                    acp::CreateElicitationResponse::new(acp::ElicitationAction::Cancel),
+                );
+            }
+            _ => return false,
+        }
+        session.notice(
+            NoticeLevel::Warning,
+            "The agent asked a question for another session; it was cancelled.",
+        );
+        true
+    }
+
+    /// Events before there is a session.
+    fn lobby_event(&mut self, event: AgentEvent) {
+        let mine = match &event {
+            AgentEvent::ElicitationRequested { request, .. } => !matches!(
+                elicitation_scope(request),
+                Some(acp::ElicitationScope::Session(_))
+            ),
+            AgentEvent::PendingRequestResolved { id } => {
+                // It may belong to an event still held back.
+                self.early
+                    .push(AgentEvent::PendingRequestResolved { id: *id });
+                true
+            }
+            AgentEvent::ElicitationCompleted(_) => true,
+            AgentEvent::Exited { .. } => {
+                self.stage = Stage::Failed;
+                self.dialog = None;
+                self.covered_auth = None;
+                true
+            }
+            _ => false,
+        };
+        if !mine {
+            self.early.push(event);
+            return;
+        }
+        let effects = self.lobby.apply(event);
+        self.answer(effects);
+    }
+
+    /// Does what a session asked for.
+    fn execute(&mut self, effects: Vec<Effect>, now: Instant) {
+        let (Some(session), Some(connection)) = (&mut self.session, &self.connection) else {
+            return;
+        };
+        let mut answers = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Prompt(text) => {
+                    self.since = now;
+                    let request = acp::PromptRequest::new(
+                        session.session_id().clone(),
+                        vec![acp::ContentBlock::from(text)],
+                    );
+                    match connection.prompt(request) {
+                        Ok(id) => session.prompt_sent(id),
+                        Err(error) => session.prompt_failed(&error.to_string()),
+                    }
+                }
+                Effect::Cancel => {
+                    if let Err(error) = connection.cancel(session.session_id()) {
+                        session.notice(
+                            NoticeLevel::Error,
+                            format!("The turn could not be cancelled: {error}"),
+                        );
+                    }
+                }
+                answer => answers.push(answer),
+            }
+        }
+        self.answer(answers);
+    }
+
+    fn answer(&self, effects: Vec<Effect>) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        for effect in effects {
+            // An answer that comes too late has nobody waiting for it.
+            match effect {
+                Effect::AnswerPermission { id, outcome } => {
+                    connection.respond_permission(id, outcome);
+                }
+                Effect::AnswerElicitation { id, response } => {
+                    connection.respond_elicitation(id, response);
+                }
+                Effect::Prompt(_) | Effect::Cancel => {}
+            }
+        }
+    }
+
+    // ---- dialogs ---------------------------------------------------------
+
+    /// Shows the oldest open question, or none.
+    fn sync_dialog(&mut self, now: Instant) {
+        loop {
+            let question = self
+                .lobby
+                .interaction()
+                .or_else(|| self.session.as_ref().and_then(Session::interaction));
+            let wanted = question.map(|question| match question {
+                Interaction::Permission { id, .. } | Interaction::Elicitation { id, .. } => *id,
+            });
+            let shown = self.dialog.as_ref().and_then(|open| open.dialog.request());
+            if wanted == shown {
+                return;
+            }
+            if let Some(OpenDialog {
+                dialog: Dialog::Auth(auth),
+                ..
+            }) = self.dialog.take()
+            {
+                self.covered_auth = Some(auth);
+            }
+            let Some(question) = question else {
+                self.dialog = self
+                    .covered_auth
+                    .take()
+                    .map(|auth| OpenDialog::new(Dialog::Auth(auth)));
+                return;
+            };
+            match self.build(question) {
+                Some(dialog) => {
+                    self.dialog = Some(OpenDialog::new(dialog));
+                    return;
+                }
+                // What cannot be shown must not be answered for the user.
+                None => {
+                    if let Some(id) = wanted {
+                        self.answer_question(id, acp::ElicitationAction::Cancel, now);
+                        self.warn("A question that cannot be shown safely was cancelled", now);
+                    }
+                }
+            }
+        }
+    }
+
+    fn build(&self, question: &Interaction) -> Option<Dialog> {
+        match question {
+            Interaction::Permission { id, request } => {
+                let call = self.tool_call(&request.tool_call);
+                Some(Dialog::Permission(Box::new(Permission::new(
+                    *id,
+                    call,
+                    &request.options,
+                ))))
+            }
+            Interaction::Elicitation { id, request } => match &request.mode {
+                acp::ElicitationMode::Form(form) => {
+                    Form::new(*id, &request.message, &form.requested_schema).map(Dialog::Form)
+                }
+                acp::ElicitationMode::Url(url) => {
+                    Url::new(*id, &request.message, &url.url).map(Dialog::Url)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// The session merged the request into the call's block already.
+    fn tool_call(&self, update: &acp::ToolCallUpdate) -> ToolCall {
+        let id = update.tool_call_id.to_string();
+        self.blocks()
+            .iter()
+            .rev()
+            .find_map(|block| match &block.kind {
+                BlockKind::Tool(call) if call.id == id => Some((**call).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| ToolCall {
+                id,
+                title: update.fields.title.clone().unwrap_or_default(),
+                kind: update.fields.kind.unwrap_or_default(),
+                status: acp::ToolCallStatus::Pending,
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: update.fields.raw_input.clone(),
+                raw_output: None,
+            })
+    }
+
+    fn answer_question(
+        &mut self,
+        id: acp_client::PendingRequestId,
+        action: acp::ElicitationAction,
+        now: Instant,
+    ) {
+        let response = acp::CreateElicitationResponse::new(action);
+        let effects = self.lobby.answer_elicitation(id, response.clone());
+        self.answer(effects);
+        if let Some(session) = &mut self.session {
+            let effects = session.answer_elicitation(id, response);
+            self.execute(effects, now);
+        }
+    }
+
+    fn answered(&mut self, answer: Answer, now: Instant) {
+        let request = self.dialog.as_ref().and_then(|open| open.dialog.request());
+        match (answer, request) {
+            (Answer::Permission(option), Some(id)) => {
+                if let Some(session) = &mut self.session {
+                    let effects = session.answer_permission(id, Some(&option));
+                    self.execute(effects, now);
+                }
+            }
+            (Answer::Elicitation(action), Some(id)) => self.answer_question(id, action, now),
+            (Answer::OpenUrl(url), Some(id)) => match crate::browser::open(&url) {
+                Ok(()) => self.answer_question(id, dialog::accept_url(), now),
+                Err(error) => self.warn(
+                    format!("No browser could be opened ({error}); open the address yourself"),
+                    now,
+                ),
+            },
+            (Answer::Authenticate(method), _) => {
+                if let Some(connection) = self.connection.clone() {
+                    let job = self.spawn(async move {
+                        Task::Authenticated(connection.authenticate(method).await)
+                    });
+                    self.job = Some(job);
+                }
+            }
+            _ => {}
+        }
+        self.sync_dialog(now);
+    }
+
+    fn escape_dialog(&mut self, now: Instant) {
+        let Some(open) = &mut self.dialog else {
+            return;
+        };
+        match &mut open.dialog {
+            Dialog::Permission(_) => {
+                let id = open.dialog.request();
+                self.cancel_turn(now);
+                // Without a running turn, only the question itself goes away.
+                if let Some(session) = &mut self.session
+                    && let Some(id) = id
+                {
+                    let effects = session.answer_permission(id, None);
+                    self.execute(effects, now);
+                }
+            }
+            Dialog::Form(_) | Dialog::Url(_) => {
+                if let Some(id) = open.dialog.request() {
+                    self.answer_question(id, acp::ElicitationAction::Cancel, now);
+                }
+            }
+            Dialog::Auth(auth) => {
+                if auth.busy.take().is_some() {
+                    self.abort();
+                } else if self.session.is_some() {
+                    self.dialog = None;
+                }
+            }
+        }
+        self.sync_dialog(now);
+    }
+
+    // ---- the user --------------------------------------------------------
+
+    pub fn input(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, now),
+            Event::Paste(text) => match &mut self.dialog {
+                Some(open) if open.guard.open(now) => open.dialog.paste(&text),
+                Some(open) => {
+                    open.guard.key(now);
+                    self.composer.editor.insert(&text);
+                }
+                None => self.composer.editor.insert(&text),
+            },
+            Event::Mouse(mouse) => self.mouse(mouse),
+            _ => {}
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let rows = match mouse.kind {
+            MouseEventKind::ScrollUp => -WHEEL_ROWS,
+            MouseEventKind::ScrollDown => WHEEL_ROWS,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let (column, row) = (mouse.column, mouse.row);
+                let blocks = self.session.as_ref().unwrap_or(&self.lobby).blocks();
+                let area = self.places.composer;
+                if !self.transcript.click(column, row, blocks)
+                    && area.contains((column, row).into())
+                {
+                    self.composer.editor.click(
+                        area.width,
+                        usize::from(row - area.y) + self.places.composer_scroll,
+                        column - area.x,
+                    );
+                }
+                return;
+            }
+            _ => return,
+        };
+        // Over the conversation the wheel scrolls it, even under a dialog.
+        if self.transcript.covers(mouse.column, mouse.row) {
+            self.transcript.scroll(rows);
+        } else {
+            self.scroll(rows);
+        }
+    }
+
+    fn scroll(&mut self, rows: isize) {
+        match &mut self.dialog {
+            Some(open) => open.scroll = open.scroll.saturating_add_signed(rows),
+            None => self.transcript.scroll(rows),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, now: Instant) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return self.interrupt(now),
+            KeyCode::Char('d')
+                if ctrl && (self.composer.editor.is_empty() || self.dialog.is_some()) =>
+            {
+                return self.quit_on_repeat('d', now);
+            }
+            KeyCode::Char('l') if ctrl => {
+                self.redraw = true;
+                return;
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let direction = if key.code == KeyCode::PageUp { -1 } else { 1 };
+                match &mut self.dialog {
+                    Some(open) => open.scroll = open.scroll.saturating_add_signed(direction * 8),
+                    None => self.transcript.page(direction),
+                }
+                return;
+            }
+            KeyCode::Home if ctrl => return self.transcript.show_top(),
+            KeyCode::End if ctrl => return self.transcript.follow(),
+            KeyCode::Esc => return self.escape(now),
+            _ => {}
+        }
+        // Any other key means the user goes on working.
+        self.again = None;
+        if self.dialog.is_some() {
+            self.dialog_key(key, now);
+        } else {
+            self.composer_key(key, now);
+        }
+    }
+
+    fn dialog_key(&mut self, key: KeyEvent, now: Instant) {
+        let Some(open) = &mut self.dialog else {
+            return;
+        };
+        if open.guard.open(now) {
+            if let Some(answer) = open.dialog.key(&key) {
+                self.answered(answer, now);
+            }
+            return;
+        }
+        open.guard.key(now);
+        // Still typing the next message: it goes where it was meant to go.
+        // A lone digit is rather an early answer, which must be repeated.
+        let digit = matches!(key.code, KeyCode::Char('0'..='9'));
+        if !digit || !self.composer.editor.is_empty() {
+            composer::edit(&mut self.composer.editor, &key);
+        }
+    }
+
+    fn composer_key(&mut self, key: KeyEvent, now: Instant) {
+        let width = self.places.composer.width;
+        let empty = self.composer.editor.is_empty();
+        let pasting = cfg!(windows)
+            && self
+                .last_char
+                .is_some_and(|last| now.duration_since(last) < PASTE_GAP);
+        self.last_char = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter).then_some(now);
+        if self.help {
+            self.help = false;
+            if key.code == KeyCode::Char('?') {
+                return;
+            }
+        }
+        match key.code {
+            _ if composer::is_newline(&key) => self.composer.editor.insert("\n"),
+            KeyCode::Enter if pasting => self.composer.editor.insert("\n"),
+            KeyCode::Enter => {
+                if !self.composer.editor.backslash_newline() {
+                    self.send(now);
+                }
+            }
+            KeyCode::BackTab => self.cycle_mode(now),
+            KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
+                self.transcript.toggle_all();
+            }
+            KeyCode::Char('?') if empty => self.help = true,
+            KeyCode::End if empty => self.transcript.follow(),
+            KeyCode::Up if empty && !self.queued().is_empty() => self.take_back(),
+            KeyCode::Up | KeyCode::Down => self.composer.vertical(key.code, width),
+            _ => {
+                composer::edit(&mut self.composer.editor, &key);
+            }
+        }
+    }
+
+    fn send(&mut self, now: Instant) {
+        if self.stage == Stage::Failed || self.phase() == Phase::Exited {
+            self.warn("The agent is not running. Press Ctrl+C twice to quit", now);
+            return;
+        }
+        if self.composer.editor.text().trim().is_empty() {
+            // Enter lets a queue go on that an interruption has paused.
+            if let Some(session) = &mut self.session {
+                let effects = session.resume_queue();
+                self.execute(effects, now);
+            }
+            return;
+        }
+        let text = self.composer.submit();
+        self.transcript.follow();
+        if matches!(text.trim(), "/exit" | "/quit") {
+            self.quit = true;
+            return;
+        }
+        self.submit(text, now);
+    }
+
+    fn submit(&mut self, text: String, now: Instant) {
+        match &mut self.session {
+            Some(session) => {
+                let effects = session.submit(text);
+                self.execute(effects, now);
+            }
+            None => self.waiting.push(text),
+        }
+    }
+
+    fn take_back(&mut self) {
+        let text = match &mut self.session {
+            Some(session) => session.unqueue(),
+            None => self.waiting.pop(),
+        };
+        if let Some(text) = text {
+            self.composer.take_back(&text);
+        }
+    }
+
+    fn cancel_turn(&mut self, now: Instant) {
+        if let Some(session) = &mut self.session {
+            let effects = session.cancel();
+            self.execute(effects, now);
+        }
+    }
+
+    fn escape(&mut self, now: Instant) {
+        if self.dialog.is_some() {
+            self.escape_dialog(now);
+        } else if self.help {
+            self.help = false;
+        } else if self.phase() == Phase::Running {
+            self.cancel_turn(now);
+        } else if !self.composer.editor.is_empty() {
+            if self.repeated(Repeat::ClearInput, now) {
+                self.composer.clear();
+                self.hint = None;
+            } else {
+                self.say("Press Esc again to clear", theme::DIM, now, AGAIN);
+            }
+        }
+    }
+
+    fn interrupt(&mut self, now: Instant) {
+        if self.again_is(Repeat::Quit('c'), now) {
+            self.quit = true;
+            return;
+        }
+        if self.dialog.is_some() {
+            self.escape_dialog(now);
+        } else if !self.composer.editor.is_empty() {
+            self.composer.clear();
+        } else if self.phase() == Phase::Running {
+            self.cancel_turn(now);
+        }
+        self.quit_on_repeat('c', now);
+    }
+
+    fn quit_on_repeat(&mut self, letter: char, now: Instant) {
+        if self.repeated(Repeat::Quit(letter), now) {
+            self.quit = true;
+        } else {
+            let key = letter.to_ascii_uppercase();
+            self.say(
+                format!("Press Ctrl+{key} again to exit"),
+                theme::DIM,
+                now,
+                AGAIN,
+            );
+        }
+    }
+
+    fn again_is(&self, what: Repeat, now: Instant) -> bool {
+        self.again
+            .is_some_and(|(last, at)| last == what && now.duration_since(at) < AGAIN)
+    }
+
+    /// True for the second of two equal presses.
+    fn repeated(&mut self, what: Repeat, now: Instant) -> bool {
+        let second = self.again_is(what, now);
+        self.again = (!second).then_some((what, now));
+        second
+    }
+
+    // ---- modes -----------------------------------------------------------
+
+    fn cycle_mode(&mut self, now: Instant) {
+        match self.session.as_ref().and_then(Modes::of) {
+            Some(modes) => {
+                self.switch.cycle(&modes);
+                self.request_mode();
+            }
+            None if self.session.is_some() => {
+                self.say(
+                    "This agent offers no modes to switch",
+                    theme::DIM,
+                    now,
+                    HINT_TIME,
+                );
+            }
+            None => {}
+        }
+    }
+
+    fn request_mode(&mut self) {
+        let (Some(session), Some(connection)) = (&self.session, self.connection.clone()) else {
+            return;
+        };
+        let Some(modes) = Modes::of(session) else {
+            return;
+        };
+        let Some(mode) = self.switch.request(&modes) else {
+            return;
+        };
+        let session_id = session.session_id().clone();
+        self.spawn(async move {
+            Task::ModeSet(match modes.source {
+                Source::Modes => connection
+                    .set_mode(acp::SetSessionModeRequest::new(session_id, mode))
+                    .await
+                    .map(|()| None),
+                Source::Config(id) => connection
+                    .set_config_option(acp::SetSessionConfigOptionRequest::new(
+                        session_id,
+                        id,
+                        acp::SessionConfigOptionValue::value_id(mode),
+                    ))
+                    .await
+                    .map(|response| Some(response.config_options)),
+            })
+        });
+    }
+
+    fn mode_set(
+        &mut self,
+        result: Result<Option<Vec<acp::SessionConfigOption>>, AcpError>,
+        now: Instant,
+    ) {
+        let sent = self.switch.answered(result.is_ok());
+        match (result, &mut self.session) {
+            (Ok(Some(options)), Some(session)) => session.set_config_options(options),
+            (Ok(None), Some(session)) => {
+                if let Some(mode) = sent {
+                    session.set_current_mode(acp::SessionModeId::new(mode));
+                }
+            }
+            (Err(error), _) => self.warn(format!("The mode was not changed: {error}"), now),
+            _ => {}
+        }
+        self.request_mode();
+    }
+}
+
+fn elicitation_scope(request: &acp::CreateElicitationRequest) -> Option<&acp::ElicitationScope> {
+    match &request.mode {
+        acp::ElicitationMode::Form(form) => Some(&form.scope),
+        acp::ElicitationMode::Url(url) => Some(&url.scope),
+        _ => None,
+    }
+}

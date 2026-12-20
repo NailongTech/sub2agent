@@ -1,0 +1,453 @@
+//! The scrolling conversation.
+//!
+//! The position is an anchor (item, row inside it), not a distance from the
+//! top, so only items near the screen are ever laid out: cost per frame does
+//! not grow with the length of the conversation.
+
+use std::collections::{HashMap, HashSet};
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use sub_core::{Block, BlockId, BlockKind};
+use sub_render::MarkdownStream;
+
+use crate::{blocks, theme};
+
+/// Laid-out blocks kept around; far more than any screen shows.
+const CACHE_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Stick to the newest output.
+    Follow,
+    /// `item` 0 is the header, `n` is block `n - 1`.
+    At { item: usize, row: usize },
+}
+
+struct Entry {
+    rev: u64,
+    width: u16,
+    expanded: bool,
+    lines: Vec<Line<'static>>,
+    used: u64,
+    stream: Option<(MarkdownStream, String)>,
+}
+
+pub struct Transcript {
+    position: Position,
+    /// Where the last frame started.
+    top: (usize, usize),
+    /// Rows to scroll at the next frame; negative is up.
+    pending: isize,
+    width: u16,
+    height: u16,
+    frame: u64,
+    cache: HashMap<BlockId, Entry>,
+    expand_all: bool,
+    /// Blocks shown the other way round than `expand_all`.
+    flipped: HashSet<BlockId>,
+    /// What each visible screen row belongs to, for mouse clicks.
+    rows: Vec<Option<BlockId>>,
+    area: Rect,
+    /// Newest content when the user scrolled away.
+    seen: Option<(usize, u64)>,
+    new_output: bool,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            position: Position::Follow,
+            top: (0, 0),
+            pending: 0,
+            width: 0,
+            height: 0,
+            frame: 0,
+            cache: HashMap::new(),
+            expand_all: false,
+            flipped: HashSet::new(),
+            rows: Vec::new(),
+            area: Rect::ZERO,
+            seen: None,
+            new_output: false,
+        }
+    }
+}
+
+impl Transcript {
+    pub fn scroll(&mut self, rows: isize) {
+        self.pending = self.pending.saturating_add(rows);
+    }
+
+    pub fn page(&mut self, direction: isize) {
+        let page = isize::try_from(self.height.saturating_sub(2).max(1)).unwrap_or(1);
+        self.scroll(direction * page);
+    }
+
+    pub fn show_top(&mut self) {
+        self.pending = 0;
+        self.position = Position::At { item: 0, row: 0 };
+    }
+
+    pub fn follow(&mut self) {
+        self.pending = 0;
+        self.position = Position::Follow;
+    }
+
+    pub fn toggle_all(&mut self) {
+        self.expand_all = !self.expand_all;
+        self.flipped.clear();
+    }
+
+    pub fn covers(&self, column: u16, row: u16) -> bool {
+        self.area.contains((column, row).into())
+    }
+
+    /// Handles a click; true if it did something.
+    pub fn click(&mut self, column: u16, row: u16, blocks: &[Block]) -> bool {
+        if !self.covers(column, row) {
+            return false;
+        }
+        if self.position != Position::Follow && row + 1 == self.area.bottom() {
+            self.follow();
+            return true;
+        }
+        let Some(Some(id)) = self.rows.get(usize::from(row - self.area.y)).copied() else {
+            return false;
+        };
+        let foldable = blocks
+            .iter()
+            .rev()
+            .find(|block| block.id == id)
+            .is_some_and(|block| blocks::foldable(&block.kind));
+        if foldable && !self.flipped.remove(&id) {
+            self.flipped.insert(id);
+        }
+        foldable
+    }
+
+    pub fn draw(&mut self, area: Rect, buf: &mut Buffer, header: &[Line<'static>], all: &[Block]) {
+        self.frame += 1;
+        self.area = area;
+        self.rows.clear();
+        if area.is_empty() {
+            return;
+        }
+        if area.width != self.width {
+            self.keep_place(area.width, header, all);
+        }
+        self.width = area.width;
+        self.height = area.height;
+        self.apply_scroll(header, all);
+
+        let screen = usize::from(area.height);
+        let newest = (all.len(), all.last().map_or(0, |block| block.rev));
+        let position = self.position;
+        let start = match position {
+            Position::At { item, row } if self.below(item, row, screen, header, all) => {
+                let seen = *self.seen.get_or_insert(newest);
+                self.new_output = seen != newest;
+                (item, row)
+            }
+            _ => {
+                self.position = Position::Follow;
+                self.seen = None;
+                self.new_output = false;
+                self.last_page(screen, header, all)
+            }
+        };
+        self.top = start;
+        self.paint(start, area, buf, header, all);
+        if self.position != Position::Follow {
+            self.paint_hint(area, buf);
+        }
+        if self.cache.len() > CACHE_LIMIT {
+            let frame = self.frame;
+            self.cache.retain(|_, entry| entry.used == frame);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        start: (usize, usize),
+        area: Rect,
+        buf: &mut Buffer,
+        header: &[Line<'static>],
+        all: &[Block],
+    ) {
+        let (mut item, mut skip) = start;
+        let mut y = area.y;
+        while y < area.bottom() && item <= all.len() {
+            let height = self.height_of(item, header, all);
+            let block = item.checked_sub(1).and_then(|index| all.get(index));
+            let lines = match block {
+                None => header,
+                Some(block) => self
+                    .cache
+                    .get(&block.id)
+                    .map_or(&[][..], |entry| &entry.lines),
+            };
+            for row in skip..height {
+                if y >= area.bottom() {
+                    break;
+                }
+                if let Some(line) = lines.get(row) {
+                    buf.set_line(area.x, y, line, area.width);
+                }
+                self.rows
+                    .push(block.filter(|_| row < lines.len()).map(|block| block.id));
+                y += 1;
+            }
+            skip = 0;
+            item += 1;
+        }
+    }
+
+    fn paint_hint(&self, area: Rect, buf: &mut Buffer) {
+        let (text, style) = if self.new_output {
+            (" ↓ New output (ctrl+end) ", theme::SELECTED)
+        } else {
+            (" ↓ Jump to the end (ctrl+end) ", theme::DIM)
+        };
+        let y = area.bottom() - 1;
+        buf.set_style(
+            Rect {
+                y,
+                height: 1,
+                ..area
+            },
+            ratatui::style::Style::reset(),
+        );
+        for x in area.x..area.right() {
+            buf[(x, y)].set_symbol(" ");
+        }
+        let width = u16::try_from(text.chars().count()).unwrap_or(0);
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        buf.set_stringn(x, y, text, usize::from(area.width), style);
+    }
+
+    /// Rows of an item including the blank line after it.
+    fn height_of(&mut self, item: usize, header: &[Line<'static>], all: &[Block]) -> usize {
+        match item.checked_sub(1) {
+            None => header.len() + 1,
+            Some(index) => all.get(index).map_or(0, |block| self.layout(block) + 1),
+        }
+    }
+
+    fn layout(&mut self, block: &Block) -> usize {
+        let expanded = self.expand_all != self.flipped.contains(&block.id);
+        let (width, frame) = (self.width, self.frame);
+        let mut stream = None;
+        if let Some(entry) = self.cache.get_mut(&block.id) {
+            if entry.rev == block.rev && entry.width == width && entry.expanded == expanded {
+                entry.used = frame;
+                return entry.lines.len();
+            }
+            stream = entry.stream.take();
+        }
+        let (lines, stream) = match &block.kind {
+            // Only the growing tail of streamed Markdown is parsed again.
+            BlockKind::Agent { text, open: true } => {
+                let (mut markdown, mut pushed) = stream.unwrap_or_default();
+                if !text.starts_with(&pushed) {
+                    (markdown, pushed) = Default::default();
+                }
+                let chunk = &text[pushed.len()..];
+                markdown.push(chunk);
+                pushed.push_str(chunk);
+                let lines = blocks::agent(markdown.lines(width.saturating_sub(2).max(1)));
+                (lines, Some((markdown, pushed)))
+            }
+            kind => (blocks::render(kind, width, expanded), None),
+        };
+        let height = lines.len();
+        self.cache.insert(
+            block.id,
+            Entry {
+                rev: block.rev,
+                width,
+                expanded,
+                lines,
+                used: frame,
+                stream,
+            },
+        );
+        height
+    }
+
+    /// Whether more than `screen` rows follow the given position.
+    fn below(
+        &mut self,
+        item: usize,
+        row: usize,
+        screen: usize,
+        header: &[Line<'static>],
+        all: &[Block],
+    ) -> bool {
+        let mut rows = 0;
+        for next in item..=all.len() {
+            rows += self.height_of(next, header, all);
+            if rows > screen + row {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The position that shows the end of the conversation.
+    fn last_page(
+        &mut self,
+        screen: usize,
+        header: &[Line<'static>],
+        all: &[Block],
+    ) -> (usize, usize) {
+        let mut rows = 0;
+        for item in (0..=all.len()).rev() {
+            rows += self.height_of(item, header, all);
+            if rows >= screen {
+                return (item, rows - screen);
+            }
+        }
+        (0, 0)
+    }
+
+    fn apply_scroll(&mut self, header: &[Line<'static>], all: &[Block]) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending == 0 {
+            return;
+        }
+        let (mut item, mut row) = match self.position {
+            Position::Follow if pending > 0 => return,
+            // New output may have arrived since the last frame.
+            Position::Follow => self.last_page(usize::from(self.height), header, all),
+            Position::At { item, row } => (item.min(all.len()), row),
+        };
+        let mut left = pending.unsigned_abs();
+        if pending < 0 {
+            while left > row {
+                if item == 0 {
+                    left = row;
+                    break;
+                }
+                left -= row;
+                item -= 1;
+                row = self.height_of(item, header, all);
+            }
+            row -= left;
+        } else {
+            row += left;
+            loop {
+                let height = self.height_of(item, header, all);
+                if row < height || item >= all.len() {
+                    break;
+                }
+                row -= height;
+                item += 1;
+            }
+        }
+        self.position = Position::At { item, row };
+    }
+
+    /// After a width change the same text stays at the top of the screen.
+    fn keep_place(&mut self, width: u16, header: &[Line<'static>], all: &[Block]) {
+        let Position::At { item, row } = self.position else {
+            self.width = width;
+            return;
+        };
+        let before = self.height_of(item, header, all).max(1);
+        self.width = width;
+        let after = self.height_of(item, header, all);
+        self.position = Position::At {
+            item,
+            row: (row * after / before).min(after.saturating_sub(1)),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn block(id: u64, text: &str) -> Block {
+        Block {
+            id: BlockId(id),
+            rev: 1,
+            kind: BlockKind::User(text.to_string()),
+        }
+    }
+
+    fn many(count: u64) -> Vec<Block> {
+        (0..count)
+            .map(|id| block(id, &format!("message {id}")))
+            .collect()
+    }
+
+    fn screen(t: &mut Transcript, width: u16, height: u16, all: &[Block]) -> Vec<String> {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        t.draw(area, &mut buf, &[Line::from("header")], all);
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn follows_the_end_until_scrolled_up() {
+        let mut all = many(20);
+        let mut t = Transcript::default();
+        assert_eq!(screen(&mut t, 40, 4, &all)[2], "❯ message 19");
+        t.scroll(-2);
+        assert_eq!(screen(&mut t, 40, 4, &all)[2], "❯ message 18");
+        all.push(block(20, "message 20"));
+        let rows = screen(&mut t, 40, 4, &all);
+        assert_eq!(rows[2], "❯ message 18", "reading position moved");
+        assert!(rows[3].contains("New output"), "{rows:?}");
+        t.scroll(100);
+        assert_eq!(screen(&mut t, 40, 4, &all)[2], "❯ message 20");
+    }
+
+    #[test]
+    fn scrolling_past_the_top_stops_at_the_header() {
+        let all = many(20);
+        let mut t = Transcript::default();
+        screen(&mut t, 40, 6, &all);
+        t.scroll(-1000);
+        assert_eq!(screen(&mut t, 40, 6, &all)[0], "header");
+        t.scroll(2);
+        assert_eq!(screen(&mut t, 40, 6, &all)[0], "❯ message 0");
+    }
+
+    #[test]
+    fn a_short_conversation_starts_at_the_top_and_cannot_scroll() {
+        let all = many(2);
+        let mut t = Transcript::default();
+        t.scroll(-5);
+        let rows = screen(&mut t, 40, 10, &all);
+        assert_eq!(
+            (rows[0].as_str(), rows[2].as_str()),
+            ("header", "❯ message 0")
+        );
+        assert!(!rows[9].contains("Jump"));
+    }
+
+    #[test]
+    fn scrolling_lays_out_only_what_is_near_the_screen() {
+        let all = many(10_000);
+        let mut t = Transcript::default();
+        let started = Instant::now();
+        for _ in 0..100 {
+            screen(&mut t, 80, 40, &all);
+            t.page(-1);
+        }
+        assert!(t.cache.len() <= CACHE_LIMIT + 40, "{}", t.cache.len());
+        assert!(started.elapsed().as_secs() < 5);
+    }
+}

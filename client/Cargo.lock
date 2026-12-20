@@ -2231,6 +2231,7 @@ dependencies = [
  "crossterm",
  "futures",
  "ratatui",
+ "serde_json",
  "sub-core",
  "sub-render",
  "tokio",
