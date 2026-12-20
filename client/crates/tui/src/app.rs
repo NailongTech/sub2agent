@@ -20,6 +20,7 @@ use tokio::task::AbortHandle;
 use crate::composer::{self, Composer};
 use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
+use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
 use crate::theme;
 use crate::transcript::Transcript;
@@ -39,6 +40,7 @@ pub enum Task {
     Authenticated(Result<(), AcpError>),
     /// New option values, if the agent sets its mode through an option.
     ModeSet(Result<Option<Vec<acp::SessionConfigOption>>, AcpError>),
+    OptionSet(Change, Result<Vec<acp::SessionConfigOption>, AcpError>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,7 @@ enum Repeat {
 pub struct Places {
     pub composer: Rect,
     pub composer_scroll: usize,
+    pub menu: Rect,
 }
 
 pub struct App {
@@ -105,6 +108,7 @@ pub struct App {
     /// The login dialog while a question of the agent covers it.
     covered_auth: Option<Auth>,
     pub composer: Composer,
+    pub menu: Menu,
     pub transcript: Transcript,
     pub switch: Switch,
     pub hint: Option<Hint>,
@@ -140,6 +144,7 @@ impl App {
             dialog: None,
             covered_auth: None,
             composer: Composer::default(),
+            menu: Menu::default(),
             transcript: Transcript::default(),
             switch: Switch::default(),
             hint: None,
@@ -286,6 +291,7 @@ impl App {
             }
             Task::Authenticated(result) => self.authenticated(result, now),
             Task::ModeSet(result) => self.mode_set(result, now),
+            Task::OptionSet(change, result) => self.option_set(&change, result, now),
         }
         self.sync_dialog(now);
         events
@@ -721,17 +727,26 @@ impl App {
                 }
                 None => self.composer.editor.insert(&text),
             },
-            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Mouse(mouse) => self.mouse(mouse, now),
             _ => {}
         }
     }
 
-    fn mouse(&mut self, mouse: MouseEvent) {
+    fn mouse(&mut self, mouse: MouseEvent, now: Instant) {
         let rows = match mouse.kind {
             MouseEventKind::ScrollUp => -WHEEL_ROWS,
             MouseEventKind::ScrollDown => WHEEL_ROWS,
             MouseEventKind::Down(MouseButton::Left) => {
                 let (column, row) = (mouse.column, mouse.row);
+                if self.places.menu.contains((column, row).into()) {
+                    let at = usize::from(row - self.places.menu.y) + self.menu.scroll;
+                    if let Some((entries, _)) = self.menu_entries()
+                        && let Some(entry) = entries.into_iter().nth(at)
+                    {
+                        self.pick(entry, now);
+                    }
+                    return;
+                }
                 let blocks = self.session.as_ref().unwrap_or(&self.lobby).blocks();
                 let area = self.places.composer;
                 if !self.transcript.click(column, row, blocks)
@@ -830,11 +845,17 @@ impl App {
                 return;
             }
         }
+        if self.menu_key(&key) {
+            return;
+        }
         match key.code {
             _ if composer::is_newline(&key) => self.composer.editor.insert("\n"),
             KeyCode::Enter if pasting => self.composer.editor.insert("\n"),
             KeyCode::Enter => {
-                if !self.composer.editor.backslash_newline() {
+                if self.composer.editor.backslash_newline() {
+                } else if let Some((mut entries, at)) = self.menu_entries() {
+                    self.pick(entries.swap_remove(at), now);
+                } else {
                     self.send(now);
                 }
             }
@@ -865,6 +886,23 @@ impl App {
             }
             return;
         }
+        match menu::typed(self.session.as_ref(), self.composer.editor.text()) {
+            Typed::Text => {}
+            Typed::Incomplete => {
+                let text = format!("{} ", self.composer.editor.text().trim());
+                self.composer.editor.set_text(&text);
+                return;
+            }
+            Typed::Change(change) => {
+                self.composer.submit();
+                self.change(change);
+                return;
+            }
+            Typed::Unknown { command } => {
+                self.warn(format!("/{command} has no such value"), now);
+                return;
+            }
+        }
         let text = self.composer.submit();
         self.transcript.follow();
         if matches!(text.trim(), "/exit" | "/quit") {
@@ -872,6 +910,127 @@ impl App {
             return;
         }
         self.submit(text, now);
+    }
+
+    // ---- the list above the composer -------------------------------------
+
+    /// The open list and the selected entry.
+    pub fn menu_entries(&mut self) -> Option<(Vec<Entry>, usize)> {
+        // Up and Down go on through the history there.
+        if self.composer.recalled() {
+            return None;
+        }
+        self.menu
+            .open(self.session.as_ref(), self.composer.editor.text())
+    }
+
+    /// Moving and completing; true if the key was for the list.
+    fn menu_key(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let plain = key.modifiers.is_empty();
+        let step = match key.code {
+            KeyCode::Up if plain => Some(false),
+            KeyCode::Down if plain => Some(true),
+            KeyCode::Char('p') if ctrl => Some(false),
+            KeyCode::Char('n') if ctrl => Some(true),
+            KeyCode::Tab if plain => None,
+            _ => return false,
+        };
+        let Some((entries, at)) = self.menu_entries() else {
+            return false;
+        };
+        match step {
+            Some(down) => {
+                let last = entries.len() - 1;
+                let next = match (down, at) {
+                    (true, at) if at == last => 0,
+                    (true, at) => at + 1,
+                    (false, 0) => last,
+                    (false, at) => at - 1,
+                };
+                self.menu.select(&entries[next]);
+            }
+            None => {
+                let text = match &entries[at].pick {
+                    Pick::Command { name, .. } => format!("/{name} "),
+                    Pick::Change(change) => format!("/{} {}", change.command, change.value),
+                };
+                self.composer.editor.set_text(&text);
+            }
+        }
+        true
+    }
+
+    /// Does what an entry stands for.
+    fn pick(&mut self, entry: Entry, now: Instant) {
+        match entry.pick {
+            Pick::Command { name, then } => {
+                let text = format!("/{name}");
+                // Input may be optional: the full name with Enter sends it.
+                let complete = match then {
+                    Then::Nothing => true,
+                    Then::Input => self.composer.editor.text() == text,
+                    Then::Value => false,
+                };
+                if complete {
+                    self.composer.editor.set_text(&text);
+                    self.send(now);
+                } else {
+                    self.composer.editor.set_text(&format!("{text} "));
+                }
+            }
+            Pick::Change(change) => {
+                let text = format!("/{} {}", change.command, change.value);
+                self.composer.editor.set_text(&text);
+                self.composer.submit();
+                self.change(change);
+            }
+        }
+    }
+
+    /// Asks the agent to change a setting.
+    fn change(&mut self, change: Change) {
+        if change.is_mode {
+            self.switch.choose(change.value);
+            self.request_mode();
+            return;
+        }
+        let (Some(session), Some(connection)) = (&self.session, self.connection.clone()) else {
+            return;
+        };
+        let Source::Config(id) = change.source.clone() else {
+            return;
+        };
+        let request = acp::SetSessionConfigOptionRequest::new(
+            session.session_id().clone(),
+            id,
+            acp::SessionConfigOptionValue::value_id(change.value.clone()),
+        );
+        self.spawn(async move {
+            let result = connection.set_config_option(request).await;
+            Task::OptionSet(change, result.map(|response| response.config_options))
+        });
+    }
+
+    fn option_set(
+        &mut self,
+        change: &Change,
+        result: Result<Vec<acp::SessionConfigOption>, AcpError>,
+        now: Instant,
+    ) {
+        match result {
+            Ok(options) => {
+                if let Some(session) = &mut self.session {
+                    session.set_config_options(options);
+                }
+                let text = format!("Set {} to {}", change.command, change.name);
+                self.say(text, theme::OK, now, HINT_TIME);
+            }
+            Err(error) => self.warn(
+                format!("The {} was not changed: {error}", change.command),
+                now,
+            ),
+        }
     }
 
     fn submit(&mut self, text: String, now: Instant) {
@@ -906,6 +1065,8 @@ impl App {
             self.escape_dialog(now);
         } else if self.help {
             self.help = false;
+        } else if self.menu_entries().is_some() {
+            self.menu.close();
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
         } else if !self.composer.editor.is_empty() {

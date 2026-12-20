@@ -8,6 +8,7 @@ mod composer;
 mod dialog;
 mod editor;
 mod form;
+mod menu;
 mod modes;
 mod signals;
 mod terminal;

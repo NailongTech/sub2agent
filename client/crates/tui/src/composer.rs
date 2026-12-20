@@ -32,6 +32,14 @@ impl Composer {
         }
     }
 
+    /// Whether the field shows an old message, as it was.
+    pub fn recalled(&self) -> bool {
+        self.browsing
+            .as_ref()
+            .and_then(|(index, _)| self.history.get(*index))
+            .is_some_and(|text| text == self.editor.text())
+    }
+
     /// Puts `text` before the current draft.
     pub fn take_back(&mut self, text: &str) {
         let draft = self.editor.text();

@@ -86,6 +86,11 @@ impl Switch {
             .cloned();
     }
 
+    /// Wants a mode the user has picked by name.
+    pub fn choose(&mut self, mode: String) {
+        self.wanted = Some(mode);
+    }
+
     /// The change to ask the agent for now. One at a time, so that quick
     /// presses cannot arrive out of order.
     pub fn request(&mut self, modes: &Modes) -> Option<String> {
@@ -133,14 +138,19 @@ pub fn option_name(
 }
 
 fn choices(select: &acp::SessionConfigSelect) -> Vec<(String, String)> {
-    let pair =
-        |option: &acp::SessionConfigSelectOption| (option.value.to_string(), option.name.clone());
+    values(select)
+        .into_iter()
+        .map(|option| (option.value.to_string(), option.name.clone()))
+        .collect()
+}
+
+/// All values of an option, whatever group they are in.
+pub fn values(select: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSelectOption> {
     match &select.options {
-        acp::SessionConfigSelectOptions::Ungrouped(options) => options.iter().map(pair).collect(),
-        acp::SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| group.options.iter().map(pair))
-            .collect(),
+        acp::SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
+        acp::SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
         _ => Vec::new(),
     }
 }

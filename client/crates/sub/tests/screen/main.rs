@@ -423,3 +423,104 @@ fn a_question_for_another_session_is_cancelled() {
     app.gone("Working");
     assert!(!app.text().contains("Hidden"));
 }
+
+#[test]
+fn a_command_is_chosen_from_the_list() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("/");
+    app.see("List the demo keywords");
+    app.see("Echo the given text");
+    app.see("/model");
+    app.keys("ec");
+    app.gone("List the demo keywords");
+    app.keys("\r");
+    // It takes input, so it is only completed.
+    app.until("the hint", |s| cursor_row(s) == "❯ /echo text to echo");
+    app.until("the cursor", |s| s.cursor_position().1 == 8);
+    app.keys("hi\r");
+    app.see("❯ /echo hi");
+    app.until("an empty composer", |s| cursor_row(s) == "❯");
+}
+
+#[test]
+fn a_model_is_chosen_from_the_list() {
+    let mut app = App::mock(Value::Null);
+    app.see("Mock Fast · Medium");
+    app.keys("/mod\r");
+    app.see("mock-fast ✔");
+    app.see("The same canned answers");
+    app.until("the hint", |s| cursor_row(s) == "❯ /model [model]");
+    app.keys(DOWN);
+    app.keys("\r");
+    app.see("Mock Smart · Medium");
+    app.see("Set model to Mock Smart");
+    app.until("no list", |s| !s.contents().contains("mock-fast"));
+    // Nothing was sent to the agent as a message.
+    assert!(!app.text().contains("❯ /model"), "{}", app.text());
+    // Typed in full, and from the history.
+    app.keys("/effort high\r");
+    app.see("Mock Smart · High");
+    app.keys(UP);
+    app.keys(UP);
+    app.until("the older command", |s| {
+        cursor_row(s) == "❯ /model mock-smart"
+    });
+    app.keys("\x15/model nonsense\r");
+    app.see("/model has no such value");
+}
+
+#[test]
+fn escape_closes_the_list_and_the_text_can_be_sent() {
+    let mut app = App::mock(json!({"turns": [
+        {"match": "", "steps": [{"sleep_ms": 60000}]}
+    ]}));
+    app.send("wait");
+    app.see("Working…");
+    app.keys("/he");
+    app.see("List the demo keywords");
+    app.keys(ESC);
+    app.gone("List the demo keywords");
+    app.see("Working…");
+    assert!(!app.text().contains("Stopping"), "{}", app.text());
+    app.keys("\r");
+    app.see("queued");
+    app.see("❯ /he");
+    // Now it stops the turn as ever.
+    app.keys(ESC);
+    app.see("Interrupted.");
+}
+
+#[test]
+fn a_long_list_scrolls_and_a_click_chooses() {
+    let commands: Vec<_> = (0..30)
+        .map(|n| json!({"name": format!("cmd{n:02}"), "description": format!("number {n:02}")}))
+        .collect();
+    let mut app = App::mock(json!({"commands": commands, "config_options": [], "modes": null}));
+    app.see("for shortcuts");
+    app.keys("/");
+    app.see("number 07");
+    assert!(!app.text().contains("number 08"), "{}", app.text());
+    app.keys(UP);
+    app.see("/exit");
+    app.keys(UP);
+    app.keys("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
+    app.see("number 22");
+    let row = app.with(|s| {
+        s.contents()
+            .lines()
+            .position(|line| line.contains("number 24"))
+            .expect("row")
+    });
+    app.keys(&format!("\x1b[<0;5;{}M", row + 1));
+    app.see("❯ /cmd24");
+    app.gone("number 22");
+}
+
+#[test]
+fn a_mode_is_chosen_by_name() {
+    let mut app = App::mock(Value::Null);
+    app.see("Default (shift+tab");
+    app.keys("/mode pl\r");
+    app.see("Plan (shift+tab");
+}

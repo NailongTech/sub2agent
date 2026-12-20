@@ -11,10 +11,11 @@ use sub_core::Phase;
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
 use crate::modes::{Modes, option_name};
-use crate::{editor, theme};
+use crate::{editor, menu, theme};
 
 const SPINNER: [&str; 8] = ["·", "✢", "✶", "✻", "✽", "✻", "✶", "✢"];
 const QUEUE_ROWS: usize = 3;
+const MENU_ROWS: u16 = 8;
 /// Rows of the conversation that stay visible above a long question.
 const CONTEXT_ROWS: u16 = 4;
 
@@ -31,6 +32,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
+        draw_menu(app, frame, &mut rest);
         draw_queue(app, frame, &mut rest);
         draw_status(app, frame, &mut rest, now);
     }
@@ -205,17 +207,29 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .cloned()
         .collect();
     let text = app.composer.editor.text();
+    let known = menu::highlight(app.session.as_ref(), text);
+    let name = known.as_ref().map_or(0, |(length, _)| *length);
     let mut lines: Vec<_> = ranges
         .into_iter()
         .enumerate()
         .map(|(index, range)| {
             let lead = if scroll + index == 0 { "❯ " } else { "  " };
+            let split = name.clamp(range.start, range.end);
             Line::from(vec![
                 Span::styled(lead, theme::ACCENT),
-                Span::raw(text[range].to_string()),
+                Span::styled(text[range.start..split].to_string(), theme::ASK),
+                Span::raw(text[split..range.end].to_string()),
             ])
         })
         .collect();
+    if let Some((_, Some(hint))) = known
+        && let Some(line) = lines.last_mut()
+    {
+        let used = u16::try_from(line.width()).unwrap_or(u16::MAX);
+        // One column stays free for the cursor at the end of the text.
+        let room = area.width.saturating_sub(used);
+        line.push_span(Span::styled(cut(&one_line(&hint), room), theme::DIM));
+    }
     if text.is_empty() && app.blocks().is_empty() && app.stage != Stage::Failed {
         lines = vec![Line::from(vec![
             Span::styled("❯ ", theme::ACCENT),
@@ -230,15 +244,71 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
             ..area
         },
         composer_scroll: scroll,
+        ..Places::default()
     };
     let x = (area.x + 2 + column).min(area.right() - 1);
     let y = area.y + u16::try_from(row - scroll).unwrap_or(0);
     frame.set_cursor_position(Position { x, y });
 }
 
-const SHORTCUTS: [(&str, &str); 14] = [
+/// Commands or values to choose from, with the selected one in view.
+fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let Some((entries, at)) = app.menu_entries() else {
+        return;
+    };
+    let count = u16::try_from(entries.len()).unwrap_or(u16::MAX);
+    // Something of the conversation stays visible, if there is room.
+    let area = take(
+        rest,
+        count
+            .min(MENU_ROWS)
+            .min(rest.height.saturating_sub(2).max(1)),
+    );
+    if area.is_empty() {
+        return;
+    }
+    let rows = usize::from(area.height);
+    let scroll = app
+        .menu
+        .scroll
+        .min(entries.len() - rows)
+        .clamp((at + 1).saturating_sub(rows), at);
+    app.menu.scroll = scroll;
+    app.places.menu = area;
+
+    let label = |entry: &menu::Entry| {
+        let mark = if entry.current { " ✔" } else { "" };
+        format!("{}{mark}", one_line(&entry.label))
+    };
+    let widest = entries.iter().map(|e| editor::columns(&label(e))).max();
+    let column = widest.unwrap_or(0).min(area.width / 2);
+    let lines: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(rows)
+        .map(|(index, entry)| {
+            let name = cut(&label(entry), column);
+            let gap = usize::from(column.saturating_sub(editor::columns(&name))) + 2;
+            let about = cut(
+                &one_line(&entry.about),
+                area.width.saturating_sub(column + 6),
+            );
+            let style = if index == at {
+                theme::SELECTED
+            } else {
+                theme::DIM
+            };
+            Line::styled(format!("  {name}{}{about}", " ".repeat(gap)), style)
+        })
+        .collect();
+    put(frame, area, &lines);
+}
+
+const SHORTCUTS: [(&str, &str); 15] = [
     ("enter", "send, or queue while the agent works"),
     ("shift+enter, ctrl+j, \\ enter", "new line"),
+    ("/", "commands; ↑ / ↓ and enter choose, tab completes"),
     ("esc", "stop the agent; twice: clear the text"),
     ("↑ / ↓", "take back a queued message; history"),
     ("shift+tab", "change the mode"),
