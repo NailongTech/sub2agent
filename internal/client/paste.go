@@ -17,6 +17,11 @@ var (
 	}
 )
 
+// maxAttachmentBytes is the largest file or clipboard content sent: the
+// server closes a connection that sends a frame over 32 MiB, and base64 adds
+// a third.
+const maxAttachmentBytes = 20 << 20
+
 // RewriteBracketedPaste checks whether stdin chunk is a bracketed-paste of an
 // existing local attachment (image/PDF). If so, it stages the file to the server
 // via stageFn and replaces the pasted path with the remote staging path.
@@ -37,7 +42,7 @@ func RewriteBracketedPaste(chunk []byte, stageFn func(localPath string) (string,
 		return chunk
 	}
 	fi, err := os.Stat(candidate)
-	if err != nil || fi.IsDir() || fi.Size() > 25<<20 {
+	if err != nil || fi.IsDir() || fi.Size() > maxAttachmentBytes {
 		return chunk
 	}
 	remotePath, err := stageFn(candidate)
@@ -60,8 +65,16 @@ func unescapePastedPath(s string) string {
 }
 
 // ReadLocalClipboard fetches image/png or text/plain from the local OS clipboard
-// without CGo dependencies.
+// without CGo dependencies. Too much content counts as none.
 func ReadLocalClipboard(mimeTypes []string) (mime string, data []byte, empty bool) {
+	mime, data, empty = readClipboard(mimeTypes)
+	if len(data) > maxAttachmentBytes {
+		return "", nil, true
+	}
+	return mime, data, empty
+}
+
+func readClipboard(mimeTypes []string) (mime string, data []byte, empty bool) {
 	wantImage := false
 	for _, m := range mimeTypes {
 		if strings.HasPrefix(m, "image/") {

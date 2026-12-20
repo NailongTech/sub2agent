@@ -12,14 +12,19 @@ workspace = true
 acp-client = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
+sub-pty = { workspace = true }
 sub-tui = { workspace = true }
 tokio = { workspace = true }
 
 # The tests drive the binary in a real PTY, which only Unix has.
 [target.'cfg(unix)'.dev-dependencies]
 portable-pty = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls = { workspace = true }
 vt100 = { workspace = true }
 
 # Installed as sub-next until it replaces the Go client (dev-docs/plan-tui.md §7 T5).
