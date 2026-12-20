@@ -22,6 +22,7 @@ use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
+use crate::settings::Settings;
 use crate::theme;
 use crate::transcript::Transcript;
 
@@ -88,6 +89,8 @@ pub struct Places {
     pub composer: Rect,
     pub composer_scroll: usize,
     pub menu: Rect,
+    /// The rows of the settings, with the setting in each.
+    pub settings: Vec<(u16, usize)>,
 }
 
 pub struct App {
@@ -109,6 +112,7 @@ pub struct App {
     covered_auth: Option<Auth>,
     pub composer: Composer,
     pub menu: Menu,
+    pub settings: Option<Settings>,
     pub transcript: Transcript,
     pub switch: Switch,
     pub hint: Option<Hint>,
@@ -145,6 +149,7 @@ impl App {
             covered_auth: None,
             composer: Composer::default(),
             menu: Menu::default(),
+            settings: None,
             transcript: Transcript::default(),
             switch: Switch::default(),
             hint: None,
@@ -723,9 +728,15 @@ impl App {
                 Some(open) if open.guard.open(now) => open.dialog.paste(&text),
                 Some(open) => {
                     open.guard.key(now);
-                    self.composer.editor.insert(&text);
+                    // It may be a key meant for the settings underneath.
+                    if self.settings.is_none() {
+                        self.composer.editor.insert(&text);
+                    }
                 }
-                None => self.composer.editor.insert(&text),
+                None => match &mut self.settings {
+                    Some(settings) => settings.paste(&text),
+                    None => self.composer.editor.insert(&text),
+                },
             },
             Event::Mouse(mouse) => self.mouse(mouse, now),
             _ => {}
@@ -738,6 +749,14 @@ impl App {
             MouseEventKind::ScrollDown => WHEEL_ROWS,
             MouseEventKind::Down(MouseButton::Left) => {
                 let (column, row) = (mouse.column, mouse.row);
+                if let Some(settings) = &mut self.settings
+                    && self.dialog.is_none()
+                {
+                    if let Some((_, at)) = self.places.settings.iter().find(|(y, _)| *y == row) {
+                        settings.click(*at);
+                    }
+                    return;
+                }
                 if self.places.menu.contains((column, row).into()) {
                     let at = usize::from(row - self.places.menu.y) + self.menu.scroll;
                     if let Some((entries, _)) = self.menu_entries()
@@ -762,6 +781,9 @@ impl App {
             }
             _ => return,
         };
+        if self.settings.is_some() && self.dialog.is_none() {
+            return self.scroll(rows);
+        }
         // Over the conversation the wheel scrolls it, even under a dialog.
         if self.transcript.covers(mouse.column, mouse.row) {
             self.transcript.scroll(rows);
@@ -773,7 +795,10 @@ impl App {
     fn scroll(&mut self, rows: isize) {
         match &mut self.dialog {
             Some(open) => open.scroll = open.scroll.saturating_add_signed(rows),
-            None => self.transcript.scroll(rows),
+            None => match &mut self.settings {
+                Some(settings) => settings.step(rows > 0),
+                None => self.transcript.scroll(rows),
+            },
         }
     }
 
@@ -782,7 +807,9 @@ impl App {
         match key.code {
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             KeyCode::Char('d')
-                if ctrl && (self.composer.editor.is_empty() || self.dialog.is_some()) =>
+                if ctrl
+                    && (self.composer.editor.is_empty() || self.dialog.is_some())
+                    && self.settings.is_none() =>
             {
                 return self.quit_on_repeat('d', now);
             }
@@ -807,6 +834,8 @@ impl App {
         self.again = None;
         if self.dialog.is_some() {
             self.dialog_key(key, now);
+        } else if let Some(settings) = &mut self.settings {
+            settings.key(&key);
         } else {
             self.composer_key(key, now);
         }
@@ -826,7 +855,9 @@ impl App {
         // Still typing the next message: it goes where it was meant to go.
         // A lone digit is rather an early answer, which must be repeated.
         let digit = matches!(key.code, KeyCode::Char('0'..='9'));
-        if !digit || !self.composer.editor.is_empty() {
+        if self.settings.is_some() {
+            // It was typed for the settings, perhaps a password.
+        } else if !digit || !self.composer.editor.is_empty() {
             composer::edit(&mut self.composer.editor, &key);
         }
     }
@@ -874,6 +905,22 @@ impl App {
     }
 
     fn send(&mut self, now: Instant) {
+        // These work without an agent, too.
+        match self.composer.editor.text().trim() {
+            "/exit" | "/quit" => {
+                self.quit = true;
+                return;
+            }
+            "/settings" => {
+                self.composer.submit();
+                match Settings::open() {
+                    Ok(settings) => self.settings = Some(settings),
+                    Err(error) => self.warn(error.to_string(), now),
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {
             self.warn("The agent is not running. Press Ctrl+C twice to quit", now);
             return;
@@ -905,10 +952,6 @@ impl App {
         }
         let text = self.composer.submit();
         self.transcript.follow();
-        if matches!(text.trim(), "/exit" | "/quit") {
-            self.quit = true;
-            return;
-        }
         self.submit(text, now);
     }
 
@@ -1063,6 +1106,10 @@ impl App {
     fn escape(&mut self, now: Instant) {
         if self.dialog.is_some() {
             self.escape_dialog(now);
+        } else if let Some(settings) = &mut self.settings {
+            if !settings.cancel_edit() {
+                self.settings = None;
+            }
         } else if self.help {
             self.help = false;
         } else if self.menu_entries().is_some() {
@@ -1086,6 +1133,8 @@ impl App {
         }
         if self.dialog.is_some() {
             self.escape_dialog(now);
+        } else if self.settings.is_some() {
+            self.settings = None;
         } else if !self.composer.editor.is_empty() {
             self.composer.clear();
         } else if self.phase() == Phase::Running {

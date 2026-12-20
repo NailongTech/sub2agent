@@ -10,6 +10,7 @@ mod editor;
 mod form;
 mod menu;
 mod modes;
+mod settings;
 mod signals;
 mod terminal;
 mod theme;

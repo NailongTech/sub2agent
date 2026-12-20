@@ -244,6 +244,41 @@ fn valid_agent_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Checks a server address before it is written: `https`, `http`, `wss` or
+/// `ws`, a host and perhaps a port and path. Stricter than the Go client:
+/// a login, query or fragment in the address is refused.
+pub fn valid_server(text: &str) -> Result<(), ConfigError> {
+    let bad = |why: &str| Err(ConfigError::Invalid(format!("server {text:?}: {why}")));
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return bad("want an address such as https://sub2agent.example.com");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "https" | "http" | "wss" | "ws") {
+        return bad("want an https:// or wss:// address");
+    }
+    let odd = |c: char| c.is_whitespace() || c.is_control() || "@?#%\\\"<>".contains(c);
+    if rest.contains(odd) {
+        return bad("want only a host, a port and a path");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((host, port)) if host.parse::<std::net::Ipv6Addr>().is_ok() => (host, port),
+            _ => return bad("not an IPv6 address"),
+        },
+        None => authority.split_at(authority.find(':').unwrap_or(authority.len())),
+    };
+    if host.is_empty() {
+        return bad("no host");
+    }
+    let number = port.strip_prefix(':').unwrap_or("");
+    let digits = number.bytes().all(|b| b.is_ascii_digit());
+    if !port.is_empty() && (!digits || number.parse::<u16>().is_err()) {
+        return bad("bad port");
+    }
+    Ok(())
+}
+
 /// Checks a keepalive setting before it is written: empty (the default) or a
 /// positive Go duration such as "20s".
 pub fn valid_keepalive(text: &str) -> Result<(), ConfigError> {
@@ -253,4 +288,38 @@ pub fn valid_keepalive(text: &str) -> Result<(), ConfigError> {
     Err(ConfigError::Invalid(format!(
         "keepalive = {text:?}: want a positive duration such as \"20s\""
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_server;
+
+    #[test]
+    fn server_addresses_are_checked_before_they_are_written() {
+        for good in [
+            "https://sub2agent.example.com",
+            "WSS://host:8443/v1/session",
+            "ws://127.0.0.1:8443",
+            "http://[::1]:80/",
+        ] {
+            assert!(valid_server(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "host",
+            "ftp://host",
+            "https://",
+            "https:///path",
+            "https://host:port",
+            "https://host:99999",
+            "https://host:",
+            "https://user:pw@host",
+            "https://a b",
+            "https://host/\u{1b}[31m",
+            "http://[::1",
+            "http://[::1]x",
+        ] {
+            assert!(valid_server(bad).is_err(), "{bad}");
+        }
+    }
 }

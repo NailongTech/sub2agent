@@ -7,6 +7,12 @@ use sub_core::Session;
 use crate::choices::one_line;
 use crate::modes::{Modes, Source, values};
 
+/// Commands of this program; an agent's own of the same name are hidden.
+const OWN: [(&str, &str); 2] = [
+    ("settings", "sub2agent: server, key, policy, sync"),
+    ("exit", "Quit"),
+];
+
 /// A session setting that is changed with a command of its own.
 #[derive(Debug, Clone, PartialEq)]
 struct Setting {
@@ -165,7 +171,7 @@ pub fn highlight(session: Option<&Session>, text: &str) -> Option<(usize, Option
         .iter()
         .any(|setting| setting.command == name);
     let offered = session.and_then(|s| s.commands().iter().find(|c| c.name == name));
-    if !setting && offered.is_none() && !matches!(name, "exit" | "quit") {
+    if !setting && offered.is_none() && name != "quit" && OWN.iter().all(|(own, _)| *own != name) {
         return None;
     }
     let hint = match offered.and_then(|command| command.input.as_ref()) {
@@ -254,7 +260,8 @@ fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
         .iter()
         .map(|setting| entry(&setting.command, setting.about.clone(), Then::Value))
         .collect();
-    let exit = entry("exit", "Quit".to_string(), Then::Nothing);
+    let [settings, exit] = OWN.map(|(name, about)| entry(name, about.to_string(), Then::Nothing));
+    all.push(settings);
     for command in session.map(Session::commands).unwrap_or_default() {
         let new = entry(
             &command.name,
@@ -479,7 +486,7 @@ mod tests {
             &["ok", "ok", "two words", "a\u{1b}[31mb", "", "exit"],
             vec![],
         );
-        assert_eq!(labels(&s, "/"), ["/ok", "/exit"]);
+        assert_eq!(labels(&s, "/"), ["/settings", "/ok", "/exit"]);
     }
 
     #[test]
@@ -524,7 +531,7 @@ mod tests {
                 select("persona", None, "on", &values),
             ],
         );
-        assert_eq!(labels(&s, "/"), ["/persona", "/fast", "/exit"]);
+        assert_eq!(labels(&s, "/"), ["/persona", "/settings", "/fast", "/exit"]);
         assert_eq!(labels(&s, "/persona "), ["on", "off"]);
         assert!(labels(&s, "/fast ").is_empty());
     }

@@ -2420,6 +2420,7 @@ dependencies = [
  "serde_json",
  "sub-core",
  "sub-render",
+ "sub-wire",
  "tokio",
  "unicode-segmentation",
  "unicode-width",

@@ -499,8 +499,8 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     let mut app = App::mock(json!({"commands": commands, "config_options": [], "modes": null}));
     app.see("for shortcuts");
     app.keys("/");
-    app.see("number 07");
-    assert!(!app.text().contains("number 08"), "{}", app.text());
+    app.see("number 06");
+    assert!(!app.text().contains("number 07"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
     app.keys(UP);
@@ -523,4 +523,99 @@ fn a_mode_is_chosen_by_name() {
     app.see("Default (shift+tab");
     app.keys("/mode pl\r");
     app.see("Plan (shift+tab");
+}
+
+#[test]
+fn settings_are_changed_and_written() {
+    let mut app = App::mock(Value::Null);
+    let file = app.dir.path().join("config/config.toml");
+    app.send("/settings");
+    app.see("default_agent");
+    app.see("✔ claude");
+    // The server: a wrong address is refused and stays to be corrected.
+    app.keys("\r\x15nowhere\r");
+    app.see("Not saved");
+    assert!(!file.exists());
+    app.keys("\x15https://sub.example.com\r");
+    app.see("Saved server = https://sub.example.com");
+    // The key is never on the screen.
+    app.keys(DOWN);
+    app.keys("\r");
+    app.keys("\x1b[200~sub_k_verysecretkey\n\x1b[201~");
+    app.see("•••••••••••••••");
+    app.keys("\r");
+    app.see("sub_k_ve••••••");
+    assert!(!app.text().contains("secretkey"), "{}", app.text());
+    app.keys(DOWN);
+    app.keys("\x1b[C");
+    app.see("✔ codex");
+    let text = std::fs::read_to_string(&file).expect("config");
+    for line in [
+        r#"server = "https://sub.example.com""#,
+        r#"token = "sub_k_verysecretkey""#,
+        r#"default_agent = "codex""#,
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    // Esc leaves the edit first, then the settings.
+    app.keys(UP);
+    app.keys(UP);
+    app.keys("\rjunk");
+    app.see("junk");
+    app.keys(ESC);
+    app.gone("junk");
+    app.see("default_agent");
+    app.keys(ESC);
+    app.see("for shortcuts");
+    assert!(!app.text().contains("default_agent"), "{}", app.text());
+}
+
+#[test]
+fn settings_open_without_an_agent_and_scroll() {
+    let dir = tempfile::tempdir().expect("dir");
+    let agent = ["/nonexistent/agent".to_string()];
+    let mut app = App::start(dir, &agent, 80, 14);
+    app.see("nonexistent");
+    app.keys("/settings\r");
+    app.see("default_agent");
+    app.keys(UP);
+    app.see("cloud sync");
+    app.see("sub login");
+    app.keys(UP);
+    app.keys("\r");
+    app.see("Saved rewrite_tool_names = off");
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+}
+
+#[test]
+fn keys_for_the_settings_never_reach_a_question_or_a_message() {
+    let mut app = App::mock(json!({"turns": [{"match": "", "steps": [
+        {"sleep_ms": 1000},
+        {"permission": {
+            "tool_call": {"toolCallId": "t", "title": "Wipe the disk", "kind": "execute"},
+            "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"},
+                        {"optionId": "no", "name": "No", "kind": "reject_once"}],
+            "on": {"yes": [{"text": "WIPED"}], "no": [{"text": "kept"}]}
+        }}
+    ]}]}));
+    app.send("go");
+    app.see("Working…");
+    app.keys("/settings\r");
+    app.see("default_agent");
+    app.keys(DOWN);
+    app.keys("\r");
+    for _ in 0..25 {
+        app.keys("s");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    app.question("Wipe the disk");
+    app.keys("2");
+    app.see("enter save");
+    app.keys(ESC);
+    app.see("enter edit");
+    app.keys(ESC);
+    app.see("kept");
+    app.until("an empty composer", |s| cursor_row(s) == "❯");
 }

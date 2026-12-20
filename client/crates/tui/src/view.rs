@@ -29,6 +29,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     let mut rest = screen;
     if app.dialog.is_some() {
         draw_dialog(app, frame, &mut rest, now);
+    } else if app.settings.is_some() {
+        draw_settings(app, frame, &mut rest);
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
@@ -393,6 +395,43 @@ fn settings(app: &App) -> Vec<String> {
         parts.push(format!("{percent}% context used"));
     }
     parts
+}
+
+fn draw_settings(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let Some(settings) = &mut app.settings else {
+        return;
+    };
+    let mut panel = settings.panel(rest.width);
+    if let Some(hint) = &app.hint {
+        panel.foot[0] = Line::styled(format!(" {}", one_line(&hint.text)), hint.style);
+    }
+    let foot = take(rest, 2);
+    put(frame, foot, &panel.foot);
+    let wanted = u16::try_from(panel.lines.len()).unwrap_or(u16::MAX);
+    let area = take(rest, wanted.min(rest.height.saturating_sub(1)));
+    let top = take(rest, 1);
+    put(frame, top, &[Line::styled(rule(top.width), theme::ASK)]);
+    if area.is_empty() {
+        return;
+    }
+    let rows = usize::from(area.height);
+    // The heading above the first setting of a section comes along.
+    let lead = panel.focus.saturating_sub(1);
+    settings.scroll = settings
+        .scroll
+        .min(panel.lines.len() - rows)
+        .min(if rows > 1 { lead } else { panel.focus })
+        .max((panel.focus + 1).saturating_sub(rows));
+    let visible = panel.lines.iter().skip(settings.scroll).take(rows);
+    for (y, (index, line)) in (area.y..).zip(visible) {
+        frame.buffer_mut().set_line(area.x, y, line, area.width);
+        app.places.settings.extend(index.map(|index| (y, index)));
+    }
+    if let Some(column) = panel.cursor {
+        let y = area.y + u16::try_from(panel.focus - settings.scroll).unwrap_or(0);
+        let x = (area.x + column).min(area.right() - 1);
+        frame.set_cursor_position(Position { x, y });
+    }
 }
 
 fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Instant) {

@@ -79,6 +79,10 @@ impl App {
         command.args(agent);
         command.cwd(dir.path());
         command.env("TERM", "xterm-256color");
+        // Never the settings of whoever runs the tests.
+        command.env("SUB2AGENT_CONFIG", dir.path().join("config/config.toml"));
+        command.env_remove("SUB2AGENT_SERVER");
+        command.env_remove("SUB2AGENT_TOKEN");
         let mut output = pty.master.try_clone_reader().expect("reader");
         let settings = settings(&*pty.master);
         let input = pty.master.take_writer().expect("writer");

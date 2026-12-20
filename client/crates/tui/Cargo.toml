@@ -17,6 +17,7 @@ ratatui = { workspace = true }
 serde_json = { workspace = true }
 sub-core = { workspace = true }
 sub-render = { workspace = true }
+sub-wire = { workspace = true }
 tokio = { workspace = true, features = ["process", "signal"] }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
