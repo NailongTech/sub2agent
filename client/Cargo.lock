@@ -2166,7 +2166,11 @@ name = "sub-core"
 version = "0.0.0"
 dependencies = [
  "acp-client",
+ "pretty_assertions",
+ "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

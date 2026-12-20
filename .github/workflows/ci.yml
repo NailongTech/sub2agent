@@ -69,6 +69,34 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The Rust client that will replace the Go one. Go is needed too: its
+  # tests compare the port with the Go code on the same input.
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: install the pinned toolchain
+        run: rustup toolchain install
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: no Codex crates
+        run: "! grep -E '^name = \"codex-' Cargo.lock"
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: tests
+        run: cargo test --locked
+
   # The client runs on users' Macs and Windows machines: run its tests there
   # and install the npm packages the linux job built, byte for byte.
   client:
