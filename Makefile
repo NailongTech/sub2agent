@@ -1,6 +1,6 @@
 .PHONY: help build build-server build-client clients dist npm-packages npm-smoke \
 	install install-client install-server uninstall \
-	test test-live vet fmt-check cross check clean
+	test test-live vet fmt-check cross check check-rust clean
 
 # `make` alone prints the commands below and the variables they take.
 .DEFAULT_GOAL := help
@@ -126,6 +126,11 @@ cross: ## Compile the client and server for every target platform
 	  echo "server $$t"; \
 	  GOOS=$${t%/*} GOARCH=$${t#*/} CGO_ENABLED=0 go build -o /dev/null ./cmd/sub2agentd; \
 	done
+
+check-rust: ## Format, lint and test the Rust client in client/
+	cd client && cargo fmt --all --check
+	cd client && cargo clippy --locked --all-targets -- -D warnings
+	cd client && cargo test --locked
 
 check: fmt-check vet test cross ## Everything above but live tests: run before committing
 

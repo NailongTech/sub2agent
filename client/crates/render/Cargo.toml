@@ -13,5 +13,9 @@ pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 similar = { workspace = true }
 syntect = { workspace = true }
+two-face = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
