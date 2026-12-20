@@ -251,14 +251,14 @@ fn local_host_concurrent_connect_shares_one_host() {
                 s.spawn(|| {
                     let start = || -> std::io::Result<()> {
                         match ipc::listen(&f.paths) {
-                            Err(IpcError::Running) => return Ok(()),
-                            Err(e) => return Err(std::io::Error::other(e.to_string())),
-                            Ok(listener) => drop(listener),
+                            Err(IpcError::Running) => Ok(()),
+                            Err(e) => Err(std::io::Error::other(e.to_string())),
+                            Ok(listener) => {
+                                let r = Running::on(listener, "1.0", cfg.clone(), fast(), None);
+                                started.lock().expect("lock").push(r);
+                                Ok(())
+                            }
                         }
-                        // The lock is free again: serve under it.
-                        let r = Running::start(&f.paths, "1.0", cfg.clone(), fast());
-                        started.lock().expect("lock").push(r);
-                        Ok(())
                     };
                     ipc::connect(&f.paths, "1.0", "", Some(&start)).map(drop)
                 })

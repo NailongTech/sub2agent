@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sub_host::Index;
 use sub_host::host::{Host, Options, Timers};
-use sub_host::ipc::{self, Connection};
+use sub_host::ipc::{self, Connection, Listener};
 use sub_host::paths::Paths;
 use sub_host::serve::{Stop, serve};
 use sub_wire::config::{ClientConfig, LocalAgent};
@@ -150,7 +150,21 @@ impl Running {
         timers: Timers,
         idle: Option<Duration>,
     ) -> Self {
-        let listener = Arc::new(ipc::listen(paths).expect("listen"));
+        let listener = ipc::listen(paths).expect("listen");
+        Self::on(listener, version, cfg, timers, idle)
+    }
+
+    /// Serves on a listener the caller already holds.
+    pub fn on(
+        listener: Listener,
+        version: &str,
+        cfg: ClientConfig,
+        timers: Timers,
+        idle: Option<Duration>,
+    ) -> Self {
+        let paths = listener.paths().clone();
+        let paths = &paths;
+        let listener = Arc::new(listener);
         let index = Index::open(&paths.index()).expect("index");
         let mut options = Options::new(version, Arc::new(move || Ok(cfg.clone())), index);
         options.timers = timers;
