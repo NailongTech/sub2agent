@@ -137,6 +137,18 @@ func TestRealPathFollowsLinksFromWhereTheyAre(t *testing.T) {
 	}
 }
 
+// TestPathBelowAFileIsNotCalledSensitive pins a wrong reason: a path that
+// uses a file as a folder is only missing.
+func TestPathBelowAFileIsNotCalledSensitive(t *testing.T) {
+	rt, ws, _ := symlinkFixture(t)
+	put(t, filepath.Join(ws, "a.txt"), "x")
+	for _, p := range []string{"a.txt/x", "a.txt/x/y"} {
+		if res := execTool(t, rt, "Read", map[string]any{"file_path": p}); !res.IsError || !strings.Contains(string(res.Content), "does not exist") {
+			t.Errorf("Read %s: %s", p, res.Content)
+		}
+	}
+}
+
 // TestUnknownHomeDeniesPaths pins a silent downgrade: without a home
 // directory the credential stores were not protected at all.
 func TestUnknownHomeDeniesPaths(t *testing.T) {

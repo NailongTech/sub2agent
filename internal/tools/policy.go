@@ -3,10 +3,12 @@
 package tools
 
 import (
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // InsideDir reports whether target resolves inside root (preventing ../ escapes).
@@ -151,7 +153,7 @@ func RealPath(p string) (string, bool) {
 			continue
 		}
 		fi, err := os.Lstat(next)
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 			at, missing = next, true
 			continue
 		}
