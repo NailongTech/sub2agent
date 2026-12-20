@@ -2912,10 +2912,13 @@ version = "0.0.0"
 dependencies = [
  "acp-client",
  "anyhow",
+ "chrono",
  "clap",
  "portable-pty",
  "serde_json",
+ "sub-host",
  "sub-tui",
+ "sub-wire",
  "tempfile",
  "tokio",
  "vt100",
@@ -2960,6 +2963,23 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+]
+
+[[package]]
+name = "sub-host"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.3.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "sub-gate",
+ "sub-wire",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

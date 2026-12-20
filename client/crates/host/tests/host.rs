@@ -1,0 +1,419 @@
+//! The Go Local Host's tests (internal/host/host_test.go), by name, against
+//! the real mock agent over the real socket.
+
+// clippy.toml allows these in test functions only, not in their helpers.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use serde_json::{Value, json};
+use sub_host::ipc::{self, IpcError};
+use sub_host::paths::Paths;
+
+fn host(scenario: Value) -> (Fixture, Running) {
+    let f = Fixture::new();
+    std::fs::create_dir_all(format!("{}/child", f.ws)).expect("child");
+    let r = Running::start(&f.paths, "1.0", f.mock_config(scenario), fast());
+    (f, r)
+}
+
+fn code(e: &Value) -> i64 {
+    e["code"].as_i64().unwrap_or_default()
+}
+
+#[test]
+fn local_host_runs_agent_in_session_workspace() {
+    let (f, _r) = host(echo());
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(false);
+    let child = format!("{}/child", f.ws);
+    let id = c.new_session(&child);
+    assert_eq!(c.prompt(&id, "hi"), "end_turn");
+    let updates: Vec<_> = c
+        .seen
+        .iter()
+        .filter(|v| v["method"] == "session/update")
+        .cloned()
+        .collect();
+    assert_eq!(c.text(), format!("echo:hi@{child}"));
+    for u in updates {
+        assert_eq!(
+            u["params"]["sessionId"],
+            json!(id),
+            "update under the Host id"
+        );
+    }
+}
+
+#[test]
+fn local_host_lists_sessions_by_exact_workspace() {
+    let (f, _r) = host(echo());
+    let mut a = Client::dial(&f.paths, "1.0", "");
+    a.init(false);
+    let parent = a.new_session(&f.ws);
+    let child = a.new_session(&format!("{}/child", f.ws));
+    let mut b = Client::dial(&f.paths, "1.0", "");
+    b.init(false);
+    assert_eq!(list_ids(&mut b, &f.ws), [parent]);
+    assert_eq!(list_ids(&mut b, &format!("{}/child", f.ws)), [child]);
+    assert_eq!(
+        list_ids(&mut a, &format!("{}/", f.ws)),
+        list_ids(&mut b, &f.ws)
+    );
+    let all = b.ok("session/list", json!({}));
+    assert_eq!(all["sessions"].as_array().map(Vec::len), Some(2));
+    let e = b.err("session/list", json!({ "cwd": "relative" }));
+    assert_eq!(code(&e), -32602);
+}
+
+fn ask() -> Value {
+    json!({ "turns": [{ "match": "ask", "steps": [
+        { "update": { "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Deploy", "kind": "execute" } },
+        { "permission": {
+            "tool_call": { "toolCallId": "t1" },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ],
+            "on": { "allow": [{ "text": "allowed" }], "deny": [{ "text": "denied" }], "cancelled": [{ "text": "aborted" }] }
+        } }
+    ] }, { "match": "", "steps": [{ "text": "echo:{{prompt}}@{{cwd}}" }] }] })
+}
+
+#[test]
+fn local_host_forwards_permission_to_owner() {
+    let (f, _r) = host(ask());
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(false);
+    let id = c.new_session(&f.ws);
+    let p = c.send_prompt(&id, "ask");
+    let asked = c.take("permission", |v| {
+        is_request(v, "session/request_permission")
+    });
+    assert_eq!(asked["params"]["sessionId"], json!(id), "names the Host id");
+    c.answer(
+        &asked["id"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow" } }),
+    );
+    c.reply(p).expect("prompt");
+    assert_eq!(c.text(), "allowed");
+}
+
+#[test]
+fn local_host_load_replays_under_host_id() {
+    let (f, r) = host(echo());
+    let mut a = Client::dial(&f.paths, "1.0", "");
+    a.init(false);
+    let id = a.new_session(&f.ws);
+    a.prompt(&id, "first task\nsecond line");
+    a.hang_up();
+    wait_for("the session to unload", || r.host.live_count() == 0);
+
+    let mut b = Client::dial(&f.paths, "1.0", "");
+    b.init(false);
+    let other = json!({ "sessionId": id, "cwd": format!("{}/child", f.ws), "mcpServers": [] });
+    assert_eq!(code(&b.err("session/load", other)), -32002);
+    b.ok(
+        "session/load",
+        json!({ "sessionId": id, "cwd": f.ws, "mcpServers": [] }),
+    );
+    assert!(b.text().contains("echo:first task"), "replayed");
+    for u in b.seen.iter().filter(|v| v["method"] == "session/update") {
+        assert_eq!(
+            u["params"]["sessionId"],
+            json!(id),
+            "replay under the Host id"
+        );
+    }
+    b.prompt(&id, "again");
+    let list = b.ok("session/list", json!({ "cwd": f.ws }));
+    assert_eq!(list["sessions"][0]["title"], "first task");
+    let unknown = json!({ "sessionId": "s_nope", "cwd": f.ws, "mcpServers": [] });
+    assert_eq!(code(&b.err("session/load", unknown)), -32002);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_agent_exit_interrupts_task() {
+    // The agent writes its pid and is then killed mid-turn.
+    let f = Fixture::new();
+    let mut cfg = f
+        .mock_config(json!({ "turns": [{ "match": "", "steps": [{ "wait_for_cancel": true }] }] }));
+    let pid_file = f.dir.path().join("agent.pid");
+    let program = cfg.local.agents[0].command.join("' '");
+    cfg.local.agents[0].command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("echo $$ > '{}'; exec '{program}'", pid_file.display()),
+    ];
+    let _r = Running::start(&f.paths, "1.0", cfg, fast());
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(true);
+    let id = c.new_session(&f.ws);
+    let p = c.send_prompt(&id, "work");
+    wait_for("the turn to start", || {
+        c.gets_within(Duration::from_millis(50), |v| {
+            v["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+        })
+    });
+    let pid = std::fs::read_to_string(&pid_file).expect("pid");
+    let killed = std::process::Command::new("kill")
+        .args(["-9", pid.trim()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    let e = c.reply(p).expect_err("prompt survived the agent's exit");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("session ended"),
+        "{e}"
+    );
+    let st = c.ok("_com.subagent/session/status", json!({ "sessionId": id }));
+    assert_eq!(st["runtime"], "unloaded");
+    assert_eq!(st["lastOutcome"], "interrupted");
+    let e = c.err("session/prompt", prompt_params(&id, "again"));
+    assert_eq!(code(&e), -32002);
+}
+
+#[test]
+fn local_host_extensions_need_opt_in() {
+    let (f, _r) = host(echo());
+    let mut plain = Client::dial(&f.paths, "1.0", "");
+    plain.init(false);
+    let e = plain.err("_com.subagent/agents/list", json!({ "cwd": f.ws }));
+    assert_eq!(code(&e), -32601);
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(true);
+    let list = c.ok("_com.subagent/agents/list", json!({ "cwd": f.ws }));
+    let find = |id: &str| {
+        list["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["id"] == id)
+            .cloned()
+            .expect(id)
+    };
+    assert_eq!(find("local:mock")["availability"]["available"], true);
+    let codex = find("local:codex");
+    assert_eq!(codex["availability"]["available"], false);
+    assert!(
+        codex["availability"]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("npm install")
+    );
+    let e = c.err(
+        "session/new",
+        json!({ "cwd": f.ws, "mcpServers": [], "_meta": { "com.subagent/agentId": "local:codex" } }),
+    );
+    assert_eq!(code(&e), -32090);
+    assert_eq!(e["data"]["reason"], "providerUnavailable");
+}
+
+#[test]
+fn local_host_refuses_requests_before_initialize() {
+    let (f, _r) = host(echo());
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    let e = c.err("session/new", json!({ "cwd": f.ws, "mcpServers": [] }));
+    assert_eq!(code(&e), -32600);
+}
+
+#[test]
+fn local_host_version_mismatch_is_refused() {
+    let (f, _r) = host(echo());
+    let start = || -> std::io::Result<()> { panic!("started a second Host") };
+    let err = ipc::connect(&f.paths, "2.0", "", Some(&start))
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(&err, IpcError::Version { running, .. } if running == "1.0"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("sub host stop"));
+    let reply = ipc::ping(&f.paths, Duration::from_secs(1)).expect("ping");
+    assert_eq!(reply.version, "1.0");
+}
+
+#[test]
+fn local_host_concurrent_connect_shares_one_host() {
+    let f = Fixture::new();
+    let cfg = f.mock_config(echo());
+    let started = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    let start = || -> std::io::Result<()> {
+                        match ipc::listen(&f.paths) {
+                            Err(IpcError::Running) => return Ok(()),
+                            Err(e) => return Err(std::io::Error::other(e.to_string())),
+                            Ok(listener) => drop(listener),
+                        }
+                        // The lock is free again: serve under it.
+                        let r = Running::start(&f.paths, "1.0", cfg.clone(), fast());
+                        started.lock().expect("lock").push(r);
+                        Ok(())
+                    };
+                    ipc::connect(&f.paths, "1.0", "", Some(&start)).map(drop)
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().expect("thread").expect("connect");
+        }
+    });
+    assert_eq!(started.lock().expect("lock").len(), 1, "one Host");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_replaces_stale_socket() {
+    let f = Fixture::new();
+    sub_host::paths::private_run_dir(&f.paths.run_dir).expect("run dir");
+    // A Host that died left its socket behind.
+    let stale = std::os::unix::net::UnixListener::bind(&f.paths.socket).expect("bind");
+    drop(stale);
+    assert!(f.paths.socket.exists());
+    let _r = Running::start(&f.paths, "1.0", f.mock_config(echo()), fast());
+    ipc::ping(&f.paths, Duration::from_secs(1)).expect("new Host answers");
+    assert!(matches!(ipc::listen(&f.paths), Err(IpcError::Running)));
+}
+
+#[test]
+fn local_host_refuses_non_socket_at_socket_path() {
+    let f = Fixture::new();
+    sub_host::paths::private_run_dir(&f.paths.run_dir).expect("run dir");
+    std::fs::write(&f.paths.socket, "keep me").expect("file");
+    let err = ipc::listen(&f.paths).err().expect("refused");
+    assert!(err.to_string().contains("not a socket"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&f.paths.socket).expect("kept"),
+        "keep me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_refuses_shared_run_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    std::fs::create_dir_all(&f.paths.run_dir).expect("dir");
+    std::fs::set_permissions(&f.paths.run_dir, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod");
+    let err = ipc::listen(&f.paths).err().expect("refused");
+    assert!(err.to_string().contains("open to other users"), "{err}");
+    let err = ipc::ping(&f.paths, Duration::from_secs(1)).expect_err("refused");
+    assert!(err.to_string().contains("open to other users"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_paths_differ_per_config() {
+    let run = std::path::PathBuf::from("/run/user/1000/sub2agent");
+    let a = Paths::in_run_dir(
+        "/home/u/.config/sub2agent/config.toml".as_ref(),
+        run.clone(),
+    )
+    .expect("a");
+    let b = Paths::in_run_dir("/home/u/other/config.toml".as_ref(), run).expect("b");
+    assert_ne!(a.socket, b.socket);
+    assert_ne!(a.state, b.state);
+    assert_eq!(
+        a.state,
+        std::path::Path::new("/home/u/.config/sub2agent/host")
+    );
+    // The name the Go Host uses for the same config.
+    assert_eq!(
+        a.socket,
+        std::path::Path::new("/run/user/1000/sub2agent/ad336204e5cc8617.sock")
+    );
+}
+
+#[test]
+fn local_host_idle_exit() {
+    let f = Fixture::new();
+    let r = Running::with_idle(
+        &f.paths,
+        "1.0",
+        f.mock_config(echo()),
+        fast(),
+        Some(Duration::from_millis(200)),
+    );
+    wait_for("the idle Host to exit", || r.finished());
+    assert!(!f.paths.socket.exists(), "socket removed");
+}
+
+#[test]
+fn local_host_stop_refused_while_sessions_live() {
+    let (f, r) = host(echo());
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(false);
+    c.new_session(&f.ws);
+    let err = ipc::stop(&f.paths).expect_err("refused");
+    assert!(err.to_string().contains("sessions are live"), "{err}");
+    c.hang_up();
+    wait_for("the session to unload", || r.host.live_count() == 0);
+    ipc::stop(&f.paths).expect("stop");
+    wait_for("the Host to stop", || r.finished());
+}
+
+/// codex keeps no history of a thread without a turn, so loading such a
+/// session must start the harness afresh (live run, 2026-12-12).
+#[test]
+fn local_host_loads_session_that_never_ran() {
+    let (f, r) = host(echo());
+    let mut a = Client::dial(&f.paths, "1.0", "");
+    a.init(false);
+    let id = a.new_session(&f.ws);
+    a.hang_up();
+    wait_for("the session to unload", || r.host.live_count() == 0);
+    // The agent forgets it, as codex does.
+    let _ = std::fs::remove_dir_all(f.dir.path().join("mock-state"));
+
+    let mut b = Client::dial(&f.paths, "1.0", "");
+    b.init(false);
+    b.ok(
+        "session/load",
+        json!({ "sessionId": id, "cwd": f.ws, "mcpServers": [] }),
+    );
+    b.prompt(&id, "now");
+    assert_eq!(b.text(), format!("echo:now@{}", f.ws));
+    assert_eq!(list_ids(&mut b, &f.ws), [id]);
+}
+
+#[test]
+fn listener_close_twice_keeps_newer_host_socket() {
+    let f = Fixture::new();
+    let old = ipc::listen(&f.paths).expect("listen");
+    old.close();
+    let _r = Running::start(&f.paths, "1.0", f.mock_config(echo()), fast());
+    old.close(); // e.g. serve and its caller both closing
+    drop(old);
+    ipc::ping(&f.paths, Duration::from_secs(1)).expect("the newer Host's socket stays");
+}
+
+/// A session kept only for a reconnect is not in use: `host stop` after the
+/// editor quit was refused until the grace ran out (go_client_with_rust_host).
+#[test]
+fn local_host_stop_allowed_when_kept_sessions_are_unused() {
+    let f = Fixture::new();
+    let mut timers = fast();
+    timers.reconnect = Duration::from_secs(60);
+    timers.unload = Duration::from_secs(60);
+    let r = Running::start(&f.paths, "1.0", f.mock_config(echo()), timers);
+    let mut c = Client::dial(&f.paths, "1.0", "");
+    c.init(false);
+    let id = c.new_session(&f.ws);
+    c.prompt(&id, "hi");
+    c.hang_up();
+    wait_for("the client to leave", || r.host.busy_count() == 0);
+    assert_eq!(r.host.live_count(), 1, "kept for a reconnect");
+    ipc::stop(&f.paths).expect("stop");
+    wait_for("the Host to stop", || r.finished());
+}
