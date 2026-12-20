@@ -71,9 +71,10 @@ impl Screen {
         );
         mouse(&mut out, true)?;
         let batch = Batch::default();
-        let mut terminal = Terminal::new(CrosstermBackend::new(batch.clone()))?;
-        terminal.clear()?;
-        Ok(Self { terminal, batch })
+        let terminal = Terminal::new(CrosstermBackend::new(batch.clone()))?;
+        let mut screen = Self { terminal, batch };
+        screen.clear()?;
+        Ok(screen)
     }
 
     pub fn draw(&mut self, render: impl FnOnce(&mut ratatui::Frame<'_>)) -> io::Result<()> {
@@ -89,7 +90,10 @@ impl Screen {
 
     /// Repaints everything at the next draw.
     pub fn clear(&mut self) -> io::Result<()> {
-        self.terminal.clear()
+        // `Terminal::clear` asks the terminal where the cursor is and fails
+        // when no answer comes; resizing clears without asking.
+        let size = self.terminal.size()?;
+        self.terminal.resize(size.into())
     }
 }
 

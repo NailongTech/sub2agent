@@ -150,7 +150,9 @@ fn draw_queue(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .session
         .as_ref()
         .is_some_and(|session| session.queue_paused());
-    let mut note = if paused {
+    let mut note = if app.stage == Stage::Failed {
+        "    not sent · ↑ to edit".to_string()
+    } else if paused {
         "    not sent · enter to send · ↑ to edit".to_string()
     } else {
         "    queued · ↑ to edit".to_string()
