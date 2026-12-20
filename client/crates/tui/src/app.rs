@@ -14,6 +14,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use sub_core::{Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall};
+use sub_wire::config::ConfigError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
@@ -22,7 +23,7 @@ use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
-use crate::settings::Settings;
+use crate::page::{Page, Reply};
 use crate::theme;
 use crate::transcript::Transcript;
 
@@ -42,6 +43,8 @@ pub enum Task {
     /// New option values, if the agent sets its mode through an option.
     ModeSet(Result<Option<Vec<acp::SessionConfigOption>>, AcpError>),
     OptionSet(Change, Result<Vec<acp::SessionConfigOption>, AcpError>),
+    /// For the page with this number.
+    Page(u64, Reply),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +92,8 @@ pub struct Places {
     pub composer: Rect,
     pub composer_scroll: usize,
     pub menu: Rect,
-    /// The rows of the settings, with the setting in each.
-    pub settings: Vec<(u16, usize)>,
+    /// The rows of the open page, with the item in each.
+    pub page: Vec<(u16, usize)>,
 }
 
 pub struct App {
@@ -112,7 +115,8 @@ pub struct App {
     covered_auth: Option<Auth>,
     pub composer: Composer,
     pub menu: Menu,
-    pub settings: Option<Settings>,
+    pub page: Option<Page>,
+    pages: u64,
     pub transcript: Transcript,
     pub switch: Switch,
     pub hint: Option<Hint>,
@@ -149,7 +153,8 @@ impl App {
             covered_auth: None,
             composer: Composer::default(),
             menu: Menu::default(),
-            settings: None,
+            page: None,
+            pages: 0,
             transcript: Transcript::default(),
             switch: Switch::default(),
             hint: None,
@@ -296,6 +301,12 @@ impl App {
             }
             Task::Authenticated(result) => self.authenticated(result, now),
             Task::ModeSet(result) => self.mode_set(result, now),
+            Task::Page(id, answer) => {
+                if let Some(page) = self.page.as_mut().filter(|page| page.id == id) {
+                    page.answer(answer);
+                    self.page_work();
+                }
+            }
             Task::OptionSet(change, result) => self.option_set(&change, result, now),
         }
         self.sync_dialog(now);
@@ -728,13 +739,13 @@ impl App {
                 Some(open) if open.guard.open(now) => open.dialog.paste(&text),
                 Some(open) => {
                     open.guard.key(now);
-                    // It may be a key meant for the settings underneath.
-                    if self.settings.is_none() {
+                    // It may be a key meant for the page underneath.
+                    if self.page.is_none() {
                         self.composer.editor.insert(&text);
                     }
                 }
-                None => match &mut self.settings {
-                    Some(settings) => settings.paste(&text),
+                None => match &mut self.page {
+                    Some(page) => page.paste(&text),
                     None => self.composer.editor.insert(&text),
                 },
             },
@@ -749,11 +760,12 @@ impl App {
             MouseEventKind::ScrollDown => WHEEL_ROWS,
             MouseEventKind::Down(MouseButton::Left) => {
                 let (column, row) = (mouse.column, mouse.row);
-                if let Some(settings) = &mut self.settings
+                if let Some(page) = &mut self.page
                     && self.dialog.is_none()
                 {
-                    if let Some((_, at)) = self.places.settings.iter().find(|(y, _)| *y == row) {
-                        settings.click(*at);
+                    if let Some((_, at)) = self.places.page.iter().find(|(y, _)| *y == row) {
+                        page.click(*at);
+                        self.page_work();
                     }
                     return;
                 }
@@ -781,7 +793,7 @@ impl App {
             }
             _ => return,
         };
-        if self.settings.is_some() && self.dialog.is_none() {
+        if self.page.is_some() && self.dialog.is_none() {
             return self.scroll(rows);
         }
         // Over the conversation the wheel scrolls it, even under a dialog.
@@ -795,8 +807,8 @@ impl App {
     fn scroll(&mut self, rows: isize) {
         match &mut self.dialog {
             Some(open) => open.scroll = open.scroll.saturating_add_signed(rows),
-            None => match &mut self.settings {
-                Some(settings) => settings.step(rows > 0),
+            None => match &mut self.page {
+                Some(page) => page.wheel(rows),
                 None => self.transcript.scroll(rows),
             },
         }
@@ -809,7 +821,7 @@ impl App {
             KeyCode::Char('d')
                 if ctrl
                     && (self.composer.editor.is_empty() || self.dialog.is_some())
-                    && self.settings.is_none() =>
+                    && self.page.is_none() =>
             {
                 return self.quit_on_repeat('d', now);
             }
@@ -834,8 +846,9 @@ impl App {
         self.again = None;
         if self.dialog.is_some() {
             self.dialog_key(key, now);
-        } else if let Some(settings) = &mut self.settings {
-            settings.key(&key);
+        } else if let Some(page) = &mut self.page {
+            page.key(&key);
+            self.page_work();
         } else {
             self.composer_key(key, now);
         }
@@ -855,8 +868,8 @@ impl App {
         // Still typing the next message: it goes where it was meant to go.
         // A lone digit is rather an early answer, which must be repeated.
         let digit = matches!(key.code, KeyCode::Char('0'..='9'));
-        if self.settings.is_some() {
-            // It was typed for the settings, perhaps a password.
+        if self.page.is_some() {
+            // It was typed for the page, perhaps a password.
         } else if !digit || !self.composer.editor.is_empty() {
             composer::edit(&mut self.composer.editor, &key);
         }
@@ -904,6 +917,28 @@ impl App {
         }
     }
 
+    fn open_page(&mut self, open: fn(u64) -> Result<Page, ConfigError>, now: Instant) {
+        self.composer.submit();
+        self.pages += 1;
+        match open(self.pages) {
+            Ok(page) => {
+                self.page = Some(page);
+                self.page_work();
+            }
+            Err(error) => self.warn(error.to_string(), now),
+        }
+    }
+
+    fn page_work(&mut self) {
+        let Some(page) = &mut self.page else {
+            return;
+        };
+        let id = page.id;
+        for work in page.work() {
+            self.spawn(async move { Task::Page(id, work.await) });
+        }
+    }
+
     fn send(&mut self, now: Instant) {
         // These work without an agent, too.
         match self.composer.editor.text().trim() {
@@ -911,14 +946,8 @@ impl App {
                 self.quit = true;
                 return;
             }
-            "/settings" => {
-                self.composer.submit();
-                match Settings::open() {
-                    Ok(settings) => self.settings = Some(settings),
-                    Err(error) => self.warn(error.to_string(), now),
-                }
-                return;
-            }
+            "/settings" => return self.open_page(Page::settings, now),
+            "/account" => return self.open_page(Page::account, now),
             _ => {}
         }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {
@@ -1106,9 +1135,9 @@ impl App {
     fn escape(&mut self, now: Instant) {
         if self.dialog.is_some() {
             self.escape_dialog(now);
-        } else if let Some(settings) = &mut self.settings {
-            if !settings.cancel_edit() {
-                self.settings = None;
+        } else if let Some(page) = &mut self.page {
+            if page.escape() {
+                self.page = None;
             }
         } else if self.help {
             self.help = false;
@@ -1133,8 +1162,8 @@ impl App {
         }
         if self.dialog.is_some() {
             self.escape_dialog(now);
-        } else if self.settings.is_some() {
-            self.settings = None;
+        } else if self.page.is_some() {
+            self.page = None;
         } else if !self.composer.editor.is_empty() {
             self.composer.clear();
         } else if self.phase() == Phase::Running {

@@ -1,0 +1,253 @@
+//! What the server answers over plain HTTPS for an API key: the account, its
+//! usage and quota, and the transcript key.
+
+use std::error::Error as _;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use reqwest::header::CONTENT_TYPE;
+use reqwest::{Method, StatusCode, redirect};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sub_wire::Secret;
+use sub_wire::config::{self, ClientConfig};
+use sub_wire::crypto::KeyBox;
+use sub_wire::proto::{
+    ME_PATH, MeResponse, QUOTA_PATH, QUOTA_REFRESH_PATH, QuotaRefreshRequest, QuotaResponse,
+    USAGE_PATH, UsageResponse,
+};
+
+const SESSION_PATH: &str = "/v1/session";
+const TRANSCRIPT_KEY_PATH: &str = "/v1/transcript-key";
+const MAX_ANSWER: usize = 1 << 20;
+const READ: Duration = Duration::from_secs(10);
+/// The server derives the key slowly on purpose.
+const SIGN_IN: Duration = Duration::from_secs(60);
+/// Every account is read with its agent's own CLI.
+const REFRESH: Duration = Duration::from_secs(4 * 60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("no server is set")]
+    NoServer,
+    #[error("no API key is set")]
+    NoKey,
+    #[error("{0}")]
+    Address(String),
+    #[error("{0} is not https: the password would be sent in the clear")]
+    Clear(String),
+    #[error("{0}")]
+    Connect(String),
+    #[error("the server refused the API key")]
+    KeyRefused,
+    #[error("refused: {0}")]
+    Refused(String),
+    /// An older server, or one that keeps no such data.
+    #[error("this server does not offer it")]
+    NotOffered,
+    #[error("the server answered {0}")]
+    Status(String),
+    #[error("the server's answer makes no sense: {0}")]
+    Answer(String),
+}
+
+/// A server and the key to use there.
+#[derive(Debug, Clone)]
+pub struct Api {
+    /// Without a slash at the end.
+    base: String,
+    loopback: bool,
+    token: Secret,
+}
+
+impl Api {
+    pub fn new(config: &ClientConfig) -> Result<Self, ApiError> {
+        let server = config.server.trim();
+        if server.is_empty() {
+            return Err(ApiError::NoServer);
+        }
+        config::valid_server(server).map_err(|e| ApiError::Address(e.to_string()))?;
+        if config.token.is_empty() {
+            return Err(ApiError::NoKey);
+        }
+        let (scheme, rest) = server.split_once("://").unwrap_or_default();
+        let scheme = match scheme.to_ascii_lowercase().as_str() {
+            "https" | "wss" => "https",
+            _ => "http",
+        };
+        let rest = rest.trim_end_matches('/');
+        let rest = rest.strip_suffix(SESSION_PATH).unwrap_or(rest);
+        Ok(Self {
+            base: format!("{scheme}://{rest}"),
+            loopback: is_loopback(rest.split('/').next().unwrap_or_default()),
+            token: config.token.clone(),
+        })
+    }
+
+    /// Who the key belongs to, today's spending and the agents it may run.
+    pub async fn me(&self) -> Result<MeResponse, ApiError> {
+        self.call::<(), _>(Method::GET, ME_PATH, None, READ).await
+    }
+
+    pub async fn usage(&self, days: u32) -> Result<UsageResponse, ApiError> {
+        let path = format!("{USAGE_PATH}?days={days}");
+        self.call::<(), _>(Method::GET, &path, None, READ).await
+    }
+
+    /// The last quota reading of the accounts behind the key's agents.
+    pub async fn quota(&self) -> Result<QuotaResponse, ApiError> {
+        self.call::<(), _>(Method::GET, QUOTA_PATH, None, READ)
+            .await
+    }
+
+    /// Has the server read every account's quota now; for admins only.
+    pub async fn refresh_quota(&self) -> Result<QuotaResponse, ApiError> {
+        let all = QuotaRefreshRequest::default();
+        self.call(Method::POST, QUOTA_REFRESH_PATH, Some(&all), REFRESH)
+            .await
+    }
+
+    /// The key of the user's transcripts, for the password of the portal.
+    pub async fn transcript_key(&self, password: &Secret) -> Result<Secret, ApiError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            password: &'a Secret,
+        }
+        #[derive(Deserialize)]
+        struct Response {
+            key: Secret,
+        }
+        if !self.loopback && !self.base.starts_with("https://") {
+            return Err(ApiError::Clear(self.base.clone()));
+        }
+        let response: Response = self
+            .call(
+                Method::POST,
+                TRANSCRIPT_KEY_PATH,
+                Some(&Request { password }),
+                SIGN_IN,
+            )
+            .await?;
+        KeyBox::from_base64(&response.key)
+            .map_err(|_| ApiError::Answer("not a valid key".to_string()))?;
+        Ok(response.key)
+    }
+
+    async fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, ApiError> {
+        // A redirect could carry the key or the password somewhere else.
+        let mut builder = reqwest::Client::builder()
+            .redirect(redirect::Policy::none())
+            .timeout(timeout);
+        if self.loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(connect_error)?;
+        let mut request = client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(self.token.expose());
+        if let Some(body) = body {
+            let body = serde_json::to_vec(body).map_err(|e| ApiError::Answer(e.to_string()))?;
+            request = request.header(CONTENT_TYPE, "application/json").body(body);
+        }
+        let mut response = request.send().await.map_err(connect_error)?;
+        let status = response.status();
+        let mut answer = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(connect_error)? {
+            if answer.len() + chunk.len() > MAX_ANSWER {
+                return Err(ApiError::Answer("it is too long".to_string()));
+            }
+            answer.extend_from_slice(&chunk);
+        }
+        match status {
+            // The parser's message may quote the answer, which may be a key.
+            StatusCode::OK => serde_json::from_slice(&answer).map_err(|e| {
+                ApiError::Answer(format!(
+                    "not the expected JSON (line {}, column {})",
+                    e.line(),
+                    e.column()
+                ))
+            }),
+            StatusCode::UNAUTHORIZED => Err(ApiError::KeyRefused),
+            StatusCode::FORBIDDEN => Err(ApiError::Refused(first_line(&answer))),
+            StatusCode::NOT_FOUND => Err(ApiError::NotOffered),
+            _ => Err(ApiError::Status(
+                format!("{status}: {}", first_line(&answer))
+                    .trim_end_matches([':', ' '])
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+fn is_loopback(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn first_line(answer: &[u8]) -> String {
+    let text = String::from_utf8_lossy(answer);
+    let line = text.trim().lines().next().unwrap_or_default();
+    line.chars().take(200).collect()
+}
+
+/// The innermost cause says what went wrong: "Connection refused".
+fn connect_error(error: reqwest::Error) -> ApiError {
+    if error.is_timeout() {
+        return ApiError::Connect("the server did not answer in time".to_string());
+    }
+    let error = error.without_url();
+    let mut cause = error.source();
+    let mut text = error.to_string();
+    while let Some(inner) = cause {
+        text = inner.to_string();
+        cause = inner.source();
+    }
+    ApiError::Connect(format!("no connection to the server: {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(server: &str) -> Result<Api, ApiError> {
+        Api::new(&ClientConfig {
+            server: server.to_string(),
+            token: Secret::new("k"),
+            ..ClientConfig::default()
+        })
+    }
+
+    #[test]
+    fn requests_go_to_the_host_of_the_session_address() {
+        for (server, base) in [
+            ("wss://host", "https://host"),
+            ("https://host:8443/", "https://host:8443"),
+            ("WS://127.0.0.1:1/v1/session", "http://127.0.0.1:1"),
+            ("https://host/sub/v1/session", "https://host/sub"),
+        ] {
+            assert_eq!(api(server).unwrap().base, base);
+        }
+        assert!(matches!(api(" "), Err(ApiError::NoServer)));
+        assert!(matches!(api("ftp://host"), Err(ApiError::Address(_))));
+    }
+
+    #[test]
+    fn only_this_machine_is_loopback() {
+        for host in ["localhost:1", "127.0.0.1", "[::1]:8"] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["localhost.evil.com", "10.0.0.1", "127.0.0.1.evil.com"] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
+}

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use sub_api::{Api, ApiError};
 use sub_wire::Secret;
 use sub_wire::config::{self, ClientConfig, ConfigError};
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::choices::one_line;
 use crate::composer;
 use crate::editor::{self, Editor};
+use crate::page::{Panel, Reply, Work};
 use crate::theme;
 
 const LABEL_COLUMNS: u16 = 22;
@@ -29,7 +31,7 @@ enum Kind {
     List(fn(&mut ClientConfig) -> &mut Vec<String>),
     Switch(fn(&mut ClientConfig) -> &mut bool),
     Choice(&'static [&'static str], Get, Set),
-    /// Cloud sync: can only be turned off here.
+    /// Cloud sync: on with the password of the portal.
     Sync,
 }
 
@@ -214,7 +216,7 @@ const FIELDS: &[Field] = &[
     field(
         "Transcript",
         "cloud sync",
-        "turn on with `sub login`; x turns it off",
+        "keep transcripts encrypted on the server; enter signs in with the portal password",
         Kind::Sync,
     ),
 ];
@@ -250,7 +252,7 @@ impl Field {
                 Ok(())
             }
             Kind::Sync => {
-                config.transcript.key = Secret::default();
+                config.transcript.key = Secret::new(value);
                 Ok(())
             }
         }
@@ -279,17 +281,11 @@ pub struct Settings {
     at: usize,
     editor: Option<Editor>,
     note: Option<(String, Style)>,
-    pub scroll: usize,
-}
-
-pub struct Panel {
-    /// With the index of the setting a line belongs to.
-    pub lines: Vec<(Option<usize>, Line<'static>)>,
-    /// The line of the selected setting.
-    pub focus: usize,
-    /// The column of the cursor while a value is edited.
-    pub cursor: Option<u16>,
-    pub foot: Vec<Line<'static>>,
+    /// Counts the changes: an answer about an earlier one is dropped.
+    changes: u64,
+    /// The password is on its way to the server.
+    signing_in: bool,
+    pub work: Vec<Work>,
 }
 
 impl Settings {
@@ -302,7 +298,9 @@ impl Settings {
             at: 0,
             editor: None,
             note: None,
-            scroll: 0,
+            changes: 0,
+            signing_in: false,
+            work: Vec::new(),
         })
     }
 
@@ -316,7 +314,7 @@ impl Settings {
     }
 
     pub fn step(&mut self, down: bool) {
-        if self.editor.is_none() {
+        if self.editor.is_none() && !self.signing_in {
             let next = if down { 1 } else { FIELDS.len() - 1 };
             self.at = (self.at + next) % FIELDS.len();
             self.note = None;
@@ -325,7 +323,7 @@ impl Settings {
 
     /// A click selects; on the selected setting it is like Enter.
     pub fn click(&mut self, index: usize) {
-        if self.editor.is_some() {
+        if self.editor.is_some() || self.signing_in {
             return;
         }
         if self.at == index {
@@ -344,8 +342,19 @@ impl Settings {
     }
 
     pub fn key(&mut self, key: &KeyEvent) {
+        if self.signing_in {
+            return;
+        }
+        let sync = matches!(self.field().kind, Kind::Sync);
         if let Some(editor) = &mut self.editor {
             if key.code == KeyCode::Enter {
+                if sync {
+                    // A password may begin or end with a space.
+                    let password = Secret::new(editor.text());
+                    self.editor = None;
+                    self.sign_in(password);
+                    return;
+                }
                 let value = editor.text().trim().to_string();
                 if self.save(&value) {
                     self.editor = None;
@@ -386,7 +395,7 @@ impl Settings {
                 self.note = None;
             }
             // Starts empty: the old key is not shown.
-            Kind::Secret(..) => {
+            Kind::Secret(..) | Kind::Sync => {
                 self.editor = Some(Editor::default());
                 self.note = None;
             }
@@ -395,12 +404,6 @@ impl Settings {
                 self.save(on_off(!on));
             }
             Kind::Choice(..) => self.cycle(true),
-            Kind::Sync => {
-                self.note = Some((
-                    "Run `sub login` in a terminal to turn it on".to_string(),
-                    theme::DIM,
-                ));
-            }
         }
     }
 
@@ -415,6 +418,65 @@ impl Settings {
             None => 0,
         };
         self.save(choices[next]);
+    }
+
+    fn api(&self) -> Result<Api, String> {
+        // With the environment, which a session would use too.
+        let config = config::load_client(&self.path).map_err(|e| e.to_string())?;
+        Api::new(&config).map_err(|e| e.to_string())
+    }
+
+    fn sign_in(&mut self, password: Secret) {
+        if password.is_empty() {
+            return;
+        }
+        match self.api() {
+            Ok(api) => {
+                self.signing_in = true;
+                self.note = Some(("Signing in…".to_string(), theme::DIM));
+                self.work.push(Box::pin(async move {
+                    Reply::TranscriptKey(api.transcript_key(&password).await)
+                }));
+            }
+            Err(error) => self.note = Some((format!("Not signed in: {error}"), theme::ERROR)),
+        }
+    }
+
+    pub fn answer(&mut self, answer: Reply) {
+        match answer {
+            Reply::TranscriptKey(result) => {
+                self.signing_in = false;
+                match result {
+                    Ok(key) => {
+                        self.save(key.expose());
+                    }
+                    Err(error) => {
+                        let error = match error {
+                            ApiError::Refused(why) => format!("the password was refused: {why}"),
+                            error => error.to_string(),
+                        };
+                        self.note = Some((format!("Not signed in: {error}"), theme::ERROR));
+                    }
+                }
+            }
+            Reply::Checked(change, result) if change == self.changes && !self.signing_in => {
+                self.note = Some(match result {
+                    Ok(me) => (format!("Saved · signed in as {}", me.user), theme::OK),
+                    Err(error) => (format!("Saved, but {error}"), theme::WARN),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the server can be reached with the key, after a change.
+    fn check(&mut self) {
+        if let Ok(api) = self.api() {
+            let change = self.changes;
+            self.work.push(Box::pin(
+                async move { Reply::Checked(change, api.me().await) },
+            ));
+        }
     }
 
     /// Writes one setting; the others keep what the file holds now.
@@ -433,6 +495,10 @@ impl Settings {
         match saved {
             Ok(config) => {
                 self.config = config;
+                self.changes += 1;
+                if field.env.is_some() {
+                    self.check();
+                }
                 let shown = field.shown(&self.config);
                 self.note = Some(match overridden(field) {
                     Some(env) => (
@@ -456,7 +522,7 @@ impl Settings {
     pub fn panel(&mut self, width: u16) -> Panel {
         let room = width.saturating_sub(LABEL_COLUMNS + 3).max(1);
         let mut lines = Vec::new();
-        let mut focus = 0;
+        let mut focus = None;
         let mut cursor = None;
         let mut section = "";
         for (index, field) in FIELDS.iter().enumerate() {
@@ -466,7 +532,7 @@ impl Settings {
             }
             let selected = index == self.at;
             let (mark, style) = if selected {
-                focus = lines.len();
+                focus = Some(lines.len());
                 (" ❯ ", theme::SELECTED)
             } else {
                 ("   ", Style::new())
@@ -475,7 +541,7 @@ impl Settings {
             let mut spans = vec![Span::styled(label, style)];
             match &mut self.editor {
                 Some(editor) if selected => {
-                    let secret = matches!(field.kind, Kind::Secret(..));
+                    let secret = matches!(field.kind, Kind::Secret(..) | Kind::Sync);
                     let (text, column) = window(editor, secret, room);
                     cursor = Some(3 + LABEL_COLUMNS + column);
                     spans.push(Span::raw(text));
@@ -489,13 +555,14 @@ impl Settings {
         }
         let field = self.field();
         let keys = match (&self.editor, field.kind) {
+            (Some(_), Kind::Sync) => "password of the portal · enter sign in · esc cancel",
             (Some(_), _) => "enter save · esc cancel",
             (None, Kind::Text(..) | Kind::List(_) | Kind::Secret(..)) => {
                 "↑↓ move · enter edit · esc close"
             }
             (None, Kind::Switch(_)) => "↑↓ move · enter switch · esc close",
             (None, Kind::Choice(..)) => "↑↓ move · ←→ change · esc close",
-            (None, Kind::Sync) => "↑↓ move · x turn off · esc close",
+            (None, Kind::Sync) => "↑↓ move · enter sign in · x turn off · esc close",
         };
         let (note, style) = match &self.note {
             Some((note, style)) => (one_line(note), *style),

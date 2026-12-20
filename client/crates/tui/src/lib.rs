@@ -1,5 +1,6 @@
 //! The full-screen terminal interface. No network or security decisions here.
 
+mod account;
 mod app;
 mod blocks;
 mod browser;
@@ -10,6 +11,7 @@ mod editor;
 mod form;
 mod menu;
 mod modes;
+mod page;
 mod settings;
 mod signals;
 mod terminal;

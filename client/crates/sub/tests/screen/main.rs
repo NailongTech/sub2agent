@@ -6,6 +6,9 @@
 mod harness;
 mod speed;
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness::{App, assert_ends, cursor_row, signal};
@@ -499,8 +502,8 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     let mut app = App::mock(json!({"commands": commands, "config_options": [], "modes": null}));
     app.see("for shortcuts");
     app.keys("/");
-    app.see("number 06");
-    assert!(!app.text().contains("number 07"), "{}", app.text());
+    app.see("number 05");
+    assert!(!app.text().contains("number 06"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
     app.keys(UP);
@@ -536,8 +539,8 @@ fn settings_are_changed_and_written() {
     app.keys("\r\x15nowhere\r");
     app.see("Not saved");
     assert!(!file.exists());
-    app.keys("\x15https://sub.example.com\r");
-    app.see("Saved server = https://sub.example.com");
+    app.keys("\x15http://127.0.0.1:1\r");
+    app.see("Saved server = http://127.0.0.1:1");
     // The key is never on the screen.
     app.keys(DOWN);
     app.keys("\r");
@@ -545,13 +548,14 @@ fn settings_are_changed_and_written() {
     app.see("•••••••••••••••");
     app.keys("\r");
     app.see("sub_k_ve••••••");
+    app.see("Saved, but no connection to the server");
     assert!(!app.text().contains("secretkey"), "{}", app.text());
     app.keys(DOWN);
     app.keys("\x1b[C");
     app.see("✔ codex");
     let text = std::fs::read_to_string(&file).expect("config");
     for line in [
-        r#"server = "https://sub.example.com""#,
+        r#"server = "http://127.0.0.1:1""#,
         r#"token = "sub_k_verysecretkey""#,
         r#"default_agent = "codex""#,
     ] {
@@ -570,6 +574,159 @@ fn settings_are_changed_and_written() {
     assert!(!app.text().contains("default_agent"), "{}", app.text());
 }
 
+/// A server that answers by path; it keeps the requests.
+fn server(answers: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = format!("ws://{}", listener.local_addr().expect("address"));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("stream");
+            let (mut request, mut bytes) = (String::new(), [0; 4096]);
+            loop {
+                let count = stream.read(&mut bytes).expect("read");
+                request.push_str(&String::from_utf8_lossy(&bytes[..count]));
+                let Some((head, body)) = request.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(": ")?;
+                    let wanted = name.eq_ignore_ascii_case("content-length");
+                    wanted.then(|| value.parse().expect("length"))
+                });
+                if body.len() >= length.unwrap_or(0) {
+                    break;
+                }
+            }
+            let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+            let (status, body) = match answers.iter().find(|(p, _)| path.starts_with(p)) {
+                Some((_, Value::String(why))) => ("403 Forbidden", why.clone()),
+                Some((_, answer)) => ("200 OK", answer.to_string()),
+                None => ("404 Not Found", String::new()),
+            };
+            seen.lock().expect("lock").push(request);
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .expect("write");
+        }
+    });
+    (address, requests)
+}
+
+/// Writes the configuration the program is going to read.
+fn configure(app: &App, server: &str) -> std::path::PathBuf {
+    let dir = app.dir.path().join("config");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("config.toml");
+    let text = format!("server = \"{server}\"\ntoken = \"sub_k_test\"\n");
+    std::fs::write(&file, text).expect("config");
+    file
+}
+
+#[test]
+fn the_account_shows_agents_quota_and_usage() {
+    let days: Vec<_> = (1..=7)
+        .map(|n| json!({"date": format!("2026-12-{n:02}"), "turns": n, "cost_usd": n}))
+        .collect();
+    let quota = |percent: i64| {
+        json!({"accounts": [{"agent": "claude", "account": "main", "read_at": 1,
+            "windows": [{"name": "weekly", "used_percent": percent}]}]})
+    };
+    let (address, requests) = server(vec![
+        (
+            "/v1/me",
+            json!({"user": "ann", "admin": true, "spent_today_usd": 1.5,
+            "daily_budget_usd": 10, "agents": [
+                {"name": "claude", "allowed": true, "ready": true},
+                {"name": "codex", "allowed": true},
+                {"name": "pi"}]}),
+        ),
+        ("/v1/quota/refresh", quota(77)),
+        ("/v1/quota", quota(42)),
+        (
+            "/v1/usage",
+            json!({"days": days, "models": [
+            {"agent": "claude", "model": "opus", "turns": 28, "input_tokens": 1_200_000,
+             "cost_usd": 28}]}),
+        ),
+    ]);
+    let mut app = App::sized(Value::Null, 100, 50);
+    configure(&app, &address);
+    app.send("/account");
+    app.see("ann (admin)");
+    app.see("$1.50 of $10.00");
+    app.see("no account ready");
+    app.see("not allowed");
+    app.see(" 42%");
+    app.see("claude / opus");
+    app.see("$28.00 · 28 turns");
+    app.see("1.2M");
+    app.keys("u");
+    app.see(" 77%");
+    app.keys("\x1b[C");
+    app.see("Last 30 days");
+    app.keys(ESC);
+    app.see("for shortcuts");
+    let requests = requests.lock().expect("lock").join("\n");
+    assert!(requests.contains("GET /v1/usage?days=7 "), "{requests}");
+    assert!(requests.contains("POST /v1/quota/refresh "), "{requests}");
+}
+
+#[test]
+fn the_account_says_what_is_missing() {
+    let mut app = App::mock(Value::Null);
+    app.send("/account");
+    app.see("no API key is set");
+    app.keys(ESC);
+    app.see("for shortcuts");
+    configure(&app, "ws://127.0.0.1:1");
+    app.send("/account");
+    app.see("no connection to the server");
+}
+
+#[test]
+fn cloud_sync_is_turned_on_with_the_password_and_off_again() {
+    let key = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=";
+    let (address, requests) = server(vec![("/v1/transcript-key", json!({"key": key}))]);
+    let mut app = App::mock(Value::Null);
+    let file = configure(&app, &address);
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(UP);
+    app.see("enter sign in");
+    app.keys("\rhunter2");
+    app.see("•••••••");
+    assert!(!app.text().contains("hunter2"), "{}", app.text());
+    app.keys("\r");
+    app.see("Saved cloud sync = on");
+    let read = || std::fs::read_to_string(&file).expect("config");
+    assert!(read().contains(key), "{}", read());
+    assert!(!app.text().contains(&key[..8]), "{}", app.text());
+    assert!(requests.lock().expect("lock")[0].ends_with(r#"{"password":"hunter2"}"#));
+    app.keys("x");
+    app.see("Saved cloud sync = off");
+    assert!(!read().contains(key), "{}", read());
+}
+
+#[test]
+fn a_refused_password_changes_nothing() {
+    let (address, _) = server(vec![("/v1/transcript-key", json!("wrong password"))]);
+    let mut app = App::mock(Value::Null);
+    let file = configure(&app, &address);
+    let before = std::fs::read_to_string(&file).expect("config");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(UP);
+    app.see("enter sign in");
+    app.keys("\rnope\r");
+    app.see("the password was refused: wrong password");
+    assert_eq!(std::fs::read_to_string(&file).expect("config"), before);
+}
+
 #[test]
 fn settings_open_without_an_agent_and_scroll() {
     let dir = tempfile::tempdir().expect("dir");
@@ -580,7 +737,7 @@ fn settings_open_without_an_agent_and_scroll() {
     app.see("default_agent");
     app.keys(UP);
     app.see("cloud sync");
-    app.see("sub login");
+    app.see("enter sign in");
     app.keys(UP);
     app.keys("\r");
     app.see("Saved rewrite_tool_names = off");

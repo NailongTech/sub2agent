@@ -8,8 +8,9 @@ use crate::choices::one_line;
 use crate::modes::{Modes, Source, values};
 
 /// Commands of this program; an agent's own of the same name are hidden.
-const OWN: [(&str, &str); 2] = [
+const OWN: [(&str, &str); 3] = [
     ("settings", "sub2agent: server, key, policy, sync"),
+    ("account", "sub2agent: agents, quota and usage"),
     ("exit", "Quit"),
 ];
 
@@ -260,8 +261,9 @@ fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
         .iter()
         .map(|setting| entry(&setting.command, setting.about.clone(), Then::Value))
         .collect();
-    let [settings, exit] = OWN.map(|(name, about)| entry(name, about.to_string(), Then::Nothing));
-    all.push(settings);
+    let [settings, account, exit] =
+        OWN.map(|(name, about)| entry(name, about.to_string(), Then::Nothing));
+    all.extend([settings, account]);
     for command in session.map(Session::commands).unwrap_or_default() {
         let new = entry(
             &command.name,
@@ -486,7 +488,7 @@ mod tests {
             &["ok", "ok", "two words", "a\u{1b}[31mb", "", "exit"],
             vec![],
         );
-        assert_eq!(labels(&s, "/"), ["/settings", "/ok", "/exit"]);
+        assert_eq!(labels(&s, "/"), ["/settings", "/account", "/ok", "/exit"]);
     }
 
     #[test]
@@ -531,7 +533,10 @@ mod tests {
                 select("persona", None, "on", &values),
             ],
         );
-        assert_eq!(labels(&s, "/"), ["/persona", "/settings", "/fast", "/exit"]);
+        assert_eq!(
+            labels(&s, "/"),
+            ["/persona", "/settings", "/account", "/fast", "/exit"]
+        );
         assert_eq!(labels(&s, "/persona "), ["on", "off"]);
         assert!(labels(&s, "/fast ").is_empty());
     }

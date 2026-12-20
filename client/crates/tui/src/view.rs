@@ -29,8 +29,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     let mut rest = screen;
     if app.dialog.is_some() {
         draw_dialog(app, frame, &mut rest, now);
-    } else if app.settings.is_some() {
-        draw_settings(app, frame, &mut rest);
+    } else if app.page.is_some() {
+        draw_page(app, frame, &mut rest);
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
@@ -66,7 +66,7 @@ fn rule(width: u16) -> String {
 }
 
 /// `text` cut to `width` columns, with an ellipsis if something is missing.
-fn cut(text: &str, width: u16) -> String {
+pub fn cut(text: &str, width: u16) -> String {
     if editor::columns(text) <= width {
         return text.to_string();
     }
@@ -397,11 +397,11 @@ fn settings(app: &App) -> Vec<String> {
     parts
 }
 
-fn draw_settings(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
-    let Some(settings) = &mut app.settings else {
+fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let Some(page) = &mut app.page else {
         return;
     };
-    let mut panel = settings.panel(rest.width);
+    let mut panel = page.panel(rest.width);
     if let Some(hint) = &app.hint {
         panel.foot[0] = Line::styled(format!(" {}", one_line(&hint.text)), hint.style);
     }
@@ -415,20 +415,23 @@ fn draw_settings(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         return;
     }
     let rows = usize::from(area.height);
-    // The heading above the first setting of a section comes along.
-    let lead = panel.focus.saturating_sub(1);
-    settings.scroll = settings
-        .scroll
-        .min(panel.lines.len() - rows)
-        .min(if rows > 1 { lead } else { panel.focus })
-        .max((panel.focus + 1).saturating_sub(rows));
-    let visible = panel.lines.iter().skip(settings.scroll).take(rows);
+    page.scroll = page.scroll.min(panel.lines.len() - rows);
+    if let Some(focus) = panel.focus {
+        // The heading above the first item of a section comes along.
+        let lead = if rows > 1 {
+            focus.saturating_sub(1)
+        } else {
+            focus
+        };
+        page.scroll = page.scroll.min(lead).max((focus + 1).saturating_sub(rows));
+    }
+    let visible = panel.lines.iter().skip(page.scroll).take(rows);
     for (y, (index, line)) in (area.y..).zip(visible) {
         frame.buffer_mut().set_line(area.x, y, line, area.width);
-        app.places.settings.extend(index.map(|index| (y, index)));
+        app.places.page.extend(index.map(|index| (y, index)));
     }
-    if let Some(column) = panel.cursor {
-        let y = area.y + u16::try_from(panel.focus - settings.scroll).unwrap_or(0);
+    if let (Some(column), Some(focus)) = (panel.cursor, panel.focus) {
+        let y = area.y + u16::try_from(focus - page.scroll).unwrap_or(0);
         let x = (area.x + column).min(area.right() - 1);
         frame.set_cursor_position(Position { x, y });
     }
