@@ -2,6 +2,7 @@
 //! slow work runs in tasks that report back as [`Task`] events.
 
 mod sessions;
+mod viewing;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use acp_client::{
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use sub_core::{Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall};
@@ -28,10 +30,12 @@ use crate::form::Form;
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
 use crate::page::{Action, Page, Reply};
+use crate::select::Selection;
 use crate::sessions::Start;
 use crate::theme;
 use crate::transcript::Transcript;
 use sessions::Previous;
+pub use viewing::Reading;
 
 /// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
 const AGAIN: Duration = Duration::from_secs(2);
@@ -104,6 +108,8 @@ pub struct Places {
     pub menu: Rect,
     /// The rows of the open page, with the item in each.
     pub page: Vec<(u16, usize)>,
+    /// Rows of a question's answers, with the digit that picks each.
+    pub answers: Vec<(u16, char)>,
 }
 
 pub struct App {
@@ -144,6 +150,14 @@ pub struct App {
     /// Repaint every cell, in case something else wrote on the screen.
     pub redraw: bool,
     pub composer_scroll: usize,
+    pub selection: Selection,
+    /// The last frame, for what the mouse selects.
+    pub screen: Buffer,
+    /// Text for the clipboard, sent before the next frame.
+    pub copy: Option<String>,
+    pub reading: Option<Reading>,
+    /// The checklist above the composer (Ctrl+T).
+    pub show_plan: bool,
 }
 
 impl App {
@@ -185,6 +199,11 @@ impl App {
             quit: false,
             redraw: false,
             composer_scroll: 0,
+            selection: Selection::default(),
+            screen: Buffer::empty(Rect::ZERO),
+            copy: None,
+            reading: None,
+            show_plan: false,
         }
     }
 
@@ -777,7 +796,14 @@ impl App {
         let rows = match mouse.kind {
             MouseEventKind::ScrollUp => -WHEEL_ROWS,
             MouseEventKind::ScrollDown => WHEEL_ROWS,
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.selection
+                    .drag(ratatui::layout::Position::new(mouse.column, mouse.row));
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => return self.release(&mouse, now),
             MouseEventKind::Down(MouseButton::Left) => {
+                self.selection.clear();
                 let (column, row) = (mouse.column, mouse.row);
                 if let Some(page) = &mut self.page
                     && self.dialog.is_none()
@@ -797,21 +823,12 @@ impl App {
                     }
                     return;
                 }
-                let blocks = self.session.as_ref().unwrap_or(&self.lobby).blocks();
-                let area = self.places.composer;
-                if !self.transcript.click(column, row, blocks)
-                    && area.contains((column, row).into())
-                {
-                    self.composer.editor.click(
-                        area.width,
-                        usize::from(row - area.y) + self.places.composer_scroll,
-                        column - area.x,
-                    );
-                }
-                return;
+                return self.press(&mouse, now);
             }
             _ => return,
         };
+        // What was selected moves away.
+        self.selection.clear();
         if self.page.is_some() && self.dialog.is_none() {
             return self.scroll(rows);
         }
@@ -835,6 +852,14 @@ impl App {
 
     fn key(&mut self, key: KeyEvent, now: Instant) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        self.selection.clear();
+        if self.reading.is_some()
+            && self.dialog.is_none()
+            && self.page.is_none()
+            && !(ctrl && key.code == KeyCode::Char('c'))
+        {
+            return self.reading_key(key);
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             KeyCode::Char('d')
@@ -923,8 +948,9 @@ impl App {
                 }
             }
             KeyCode::BackTab => self.cycle_mode(now),
-            KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
-                self.transcript.toggle_all();
+            KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => self.start_reading(),
+            KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+                self.show_plan = !self.show_plan;
             }
             KeyCode::Char('?') if empty => self.help = true,
             KeyCode::End if empty => self.transcript.follow(),
@@ -982,6 +1008,14 @@ impl App {
                 self.begin(Start::Reopen(session), now);
             }
             Action::Delete(id) => self.delete_session(id),
+            Action::Copy(text) => {
+                self.page = None;
+                self.copied(text, now);
+            }
+            Action::Save(name, text) => {
+                self.page = None;
+                self.save(&name, &text, now);
+            }
         }
     }
 
@@ -1001,6 +1035,8 @@ impl App {
                 self.quit = true;
                 return;
             }
+            Run::Copy => return self.copy_reply(input, now),
+            Run::Export => return self.export(input, now),
             Run::Clear | Run::Resume => {}
         }
         if self.connection.is_none() || self.agent_gone() {

@@ -527,7 +527,15 @@ mod tests {
         );
         assert_eq!(
             labels(&s, "/"),
-            ["/settings", "/account", "/ok", "/clear", "/exit"]
+            [
+                "/settings",
+                "/account",
+                "/ok",
+                "/clear",
+                "/copy",
+                "/export",
+                "/exit"
+            ]
         );
     }
 
@@ -579,8 +587,10 @@ mod tests {
                 "/persona",
                 "/settings",
                 "/account",
-                "/clear",
                 "/fast",
+                "/clear",
+                "/copy",
+                "/export",
                 "/exit"
             ]
         );

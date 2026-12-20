@@ -103,14 +103,15 @@ impl Drop for Screen {
     }
 }
 
-/// Buttons and wheel only: motion reports would wake us for nothing.
+/// Buttons, wheel and moves with a button down, to select text; plain
+/// motion reports would wake us for nothing.
 fn mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
         out.write_all(if on {
-            b"\x1b[?1000h\x1b[?1006h"
+            b"\x1b[?1002h\x1b[?1006h"
         } else {
-            b"\x1b[?1006l\x1b[?1000l"
+            b"\x1b[?1006l\x1b[?1002l"
         })?;
         out.flush()
     }

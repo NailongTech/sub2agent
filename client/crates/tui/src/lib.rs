@@ -5,15 +5,18 @@ mod app;
 mod blocks;
 mod browser;
 mod choices;
+mod clipboard;
 mod commands;
 mod composer;
 mod dialog;
 mod editor;
+mod export;
 mod form;
 mod menu;
 mod modes;
 mod page;
 mod picker;
+mod select;
 mod sessions;
 mod settings;
 mod signals;
@@ -106,6 +109,9 @@ async fn event_loop(
     app.connect();
 
     while !app.quit {
+        if let Some(text) = app.copy.take() {
+            clipboard::copy(&text);
+        }
         let now = Instant::now();
         if dirty && now >= last + FRAME {
             app.expire(now);

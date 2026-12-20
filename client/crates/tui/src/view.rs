@@ -5,6 +5,7 @@ use std::time::Instant;
 use acp_client::schema as acp;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use sub_core::{Phase, Session};
 
@@ -31,17 +32,78 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         draw_dialog(app, frame, &mut rest, now);
     } else if app.page.is_some() {
         draw_page(app, frame, &mut rest);
+    } else if app.reading.is_some() {
+        draw_reading(app, frame, &mut rest);
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
         draw_menu(app, frame, &mut rest);
         draw_queue(app, frame, &mut rest);
+        draw_plan(app, frame, &mut rest);
         draw_status(app, frame, &mut rest, now);
     }
     let header = header(app);
     let blocks = app.session.as_ref().unwrap_or(&app.lobby).blocks();
     app.transcript
         .draw(rest, frame.buffer_mut(), &header, blocks);
+    app.screen.clone_from(frame.buffer_mut());
+    app.selection.paint(frame.buffer_mut());
+}
+
+/// The footer of the transcript mode.
+fn draw_reading(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let Some(reading) = &app.reading else {
+        return;
+    };
+    let area = take(rest, 1);
+    let mark = one_line(&app.transcript.mark);
+    let (text, style) = match (&reading.typing, reading.found) {
+        (Some(query), _) => {
+            let text = format!("/{}", one_line(query));
+            let x = area.x + editor::columns(&text).min(area.width.saturating_sub(1));
+            frame.set_cursor_position(Position { x, y: area.y });
+            (text, Style::new())
+        }
+        (None, Some(false)) => (
+            format!("Not found: \"{mark}\" · / search · q to go back"),
+            theme::WARN,
+        ),
+        (None, Some(true)) => (
+            format!("\"{mark}\" · n next · N previous · / search · q to go back"),
+            theme::DIM,
+        ),
+        (None, None) => (
+            "Transcript · / search · j/k scroll · g/G top/end · q to go back".to_string(),
+            theme::DIM,
+        ),
+    };
+    put(frame, area, &[Line::styled(cut(&text, area.width), style)]);
+}
+
+/// The newest checklist of the agent, while Ctrl+T shows it.
+fn draw_plan(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    if !app.show_plan || rest.height < 8 {
+        return;
+    }
+    let plan = app
+        .blocks()
+        .iter()
+        .rev()
+        .find(|block| matches!(block.kind, sub_core::BlockKind::Plan(_)));
+    let lines = match plan {
+        Some(block) => crate::blocks::render(&block.kind, rest.width, true),
+        None => vec![Line::styled(
+            "  No checklist yet (ctrl+t hides this)",
+            theme::DIM,
+        )],
+    };
+    let rows = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .min(rest.height / 3);
+    let area = take(rest, rows);
+    // The unfinished part matters most when it does not all fit.
+    let skip = lines.len().saturating_sub(usize::from(rows));
+    put(frame, area, &lines[skip..]);
 }
 
 /// Cuts `rows` off the bottom of `rest`.
@@ -318,15 +380,16 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-const SHORTCUTS: [(&str, &str); 15] = [
+const SHORTCUTS: [(&str, &str); 17] = [
     ("enter", "send, or queue while the agent works"),
     ("shift+enter, ctrl+j, \\ enter", "new line"),
     ("/", "commands; ↑ / ↓ and enter choose, tab completes"),
     ("esc", "stop the agent; twice: clear the text"),
     ("↑ / ↓", "take back a queued message; history"),
     ("shift+tab", "change the mode"),
-    ("ctrl+o", "fold or unfold all; click for one"),
-    ("pgup / pgdn, wheel", "scroll"),
+    ("ctrl+o", "transcript: all details, / to search"),
+    ("ctrl+t", "show or hide the checklist"),
+    ("pgup / pgdn, wheel", "scroll; click a block to fold it"),
     ("ctrl+home / ctrl+end", "top / newest output"),
     ("ctrl+z / alt+z", "undo / redo"),
     (
@@ -335,7 +398,11 @@ const SHORTCUTS: [(&str, &str); 15] = [
     ),
     ("ctrl+y", "insert what was deleted"),
     ("ctrl+l", "redraw"),
-    ("shift+mouse", "select text"),
+    (
+        "drag, double click",
+        "select and copy; shift+drag: the terminal's own",
+    ),
+    ("ctrl+click", "open a link"),
     ("ctrl+c or ctrl+d twice", "quit"),
 ];
 
@@ -528,6 +595,24 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
 
     let area = take(rest, u16::try_from(lines.len()).unwrap_or(u16::MAX));
     put(frame, area, &lines);
+    // Rows that answer when clicked; a long answer's wrapped rows too.
+    let mut digit = None;
+    for (y, line) in (area.y..)
+        .zip(&lines)
+        .skip(answers_top)
+        .take(answers_height)
+    {
+        let text = crate::transcript::text_of(line);
+        let mut chars = text
+            .trim_start()
+            .trim_start_matches('❯')
+            .trim_start()
+            .chars();
+        if let (Some(c @ '1'..='9'), Some('.')) = (chars.next(), chars.next()) {
+            digit = Some(c);
+        }
+        app.places.answers.extend(digit.map(|digit| (y, digit)));
+    }
     if let Some((row, column)) = panel.cursor
         && (first..first + answers_height).contains(&row)
     {

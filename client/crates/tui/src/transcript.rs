@@ -53,6 +53,14 @@ pub struct Transcript {
     /// Newest content when the user scrolled away.
     seen: Option<(usize, u64)>,
     new_output: bool,
+    /// Blocks that came since the user scrolled away.
+    new_blocks: usize,
+    /// The prompt shown in the first row while reading further down.
+    sticky: Option<usize>,
+    /// Text found by a search, shown wherever it is on the screen.
+    pub mark: String,
+    /// The last match: query, item and row.
+    hit: Option<(String, usize, usize)>,
 }
 
 impl Default for Transcript {
@@ -71,6 +79,10 @@ impl Default for Transcript {
             area: Rect::ZERO,
             seen: None,
             new_output: false,
+            new_blocks: 0,
+            sticky: None,
+            mark: String::new(),
+            hit: None,
         }
     }
 }
@@ -80,9 +92,88 @@ impl Transcript {
         self.pending = self.pending.saturating_add(rows);
     }
 
+    /// Half a screen, so that the eye keeps its place.
     pub fn page(&mut self, direction: isize) {
+        let page = isize::try_from((self.height / 2).max(1)).unwrap_or(1);
+        self.scroll(direction * page);
+    }
+
+    pub fn full_page(&mut self, direction: isize) {
         let page = isize::try_from(self.height.saturating_sub(2).max(1)).unwrap_or(1);
         self.scroll(direction * page);
+    }
+
+    /// Unfolds all blocks or folds them as before; returns the old state.
+    pub fn expand(&mut self, all: bool) -> bool {
+        let before = self.expand_all;
+        self.expand_all = all;
+        self.flipped.clear();
+        self.hit = None;
+        before
+    }
+
+    /// Moves to the next row that contains `query`, ignoring case; false if
+    /// there is none in that direction.
+    pub fn find(&mut self, query: &str, forward: bool, all: &[Block]) -> bool {
+        let query = query.to_lowercase();
+        if query.is_empty() || self.width == 0 {
+            return false;
+        }
+        let found = |t: &mut Self, item: usize| -> Vec<usize> {
+            let Some(block) = item.checked_sub(1).and_then(|index| all.get(index)) else {
+                return Vec::new();
+            };
+            t.layout(block);
+            let lines = t.cache.get(&block.id).map_or(&[][..], |e| &e.lines);
+            let rows = lines.iter().enumerate();
+            rows.filter(|(_, line)| text_of(line).to_lowercase().contains(&query))
+                .map(|(row, _)| row)
+                .collect()
+        };
+        // Past the end it goes on from the other end.
+        let mut hit = None;
+        // n and N go on from the last match, not from one row above it.
+        let start = match &self.hit {
+            Some((last, item, row)) if *last == query => (*item, *row),
+            _ => self.top,
+        };
+        for (top_item, top_row) in [start, if forward { (0, 0) } else { (all.len() + 1, 0) }] {
+            if forward {
+                for item in top_item.max(1)..=all.len() {
+                    let rows = found(self, item);
+                    hit = rows
+                        .into_iter()
+                        .find(|row| (item, *row) > (top_item, top_row))
+                        .map(|row| (item, row));
+                    if hit.is_some() {
+                        break;
+                    }
+                }
+            } else {
+                for item in (1..=top_item.min(all.len())).rev() {
+                    let rows = found(self, item);
+                    hit = rows
+                        .into_iter()
+                        .rev()
+                        .find(|row| (item, *row) < (top_item, top_row))
+                        .map(|row| (item, row));
+                    if hit.is_some() {
+                        break;
+                    }
+                }
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        let Some((item, row)) = hit else {
+            return false;
+        };
+        self.position = Position::At { item, row };
+        self.hit = Some((query, item, row));
+        // The first row may show the prompt above.
+        self.pending = -1;
+        true
     }
 
     pub fn show_top(&mut self) {
@@ -93,11 +184,6 @@ impl Transcript {
     pub fn follow(&mut self) {
         self.pending = 0;
         self.position = Position::Follow;
-    }
-
-    pub fn toggle_all(&mut self) {
-        self.expand_all = !self.expand_all;
-        self.flipped.clear();
     }
 
     pub fn covers(&self, column: u16, row: u16) -> bool {
@@ -111,6 +197,11 @@ impl Transcript {
         }
         if self.position != Position::Follow && row + 1 == self.area.bottom() {
             self.follow();
+            return true;
+        }
+        if let Some(item) = self.sticky.filter(|_| row == self.area.y) {
+            self.pending = 0;
+            self.position = Position::At { item, row: 0 };
             return true;
         }
         let Some(Some(id)) = self.rows.get(usize::from(row - self.area.y)).copied() else {
@@ -148,6 +239,7 @@ impl Transcript {
             Position::At { item, row } if self.below(item, row, screen, header, all) => {
                 let seen = *self.seen.get_or_insert(newest);
                 self.new_output = seen != newest;
+                self.new_blocks = newest.0.saturating_sub(seen.0);
                 (item, row)
             }
             _ => {
@@ -159,7 +251,9 @@ impl Transcript {
         };
         self.top = start;
         self.paint(start, area, buf, header, all);
+        self.sticky = None;
         if self.position != Position::Follow {
+            self.paint_sticky(start, area, buf, all);
             self.paint_hint(area, buf);
         }
         if self.cache.len() > CACHE_LIMIT {
@@ -194,6 +288,9 @@ impl Transcript {
                 }
                 if let Some(line) = lines.get(row) {
                     buf.set_line(area.x, y, line, area.width);
+                    if !self.mark.is_empty() {
+                        mark(buf, area, y, &text_of(line), &self.mark);
+                    }
                 }
                 self.rows
                     .push(block.filter(|_| row < lines.len()).map(|block| block.id));
@@ -204,24 +301,58 @@ impl Transcript {
         }
     }
 
+    /// The prompt that the rows on the screen answer, if it is above them.
+    fn paint_sticky(
+        &mut self,
+        (item, row): (usize, usize),
+        area: Rect,
+        buf: &mut Buffer,
+        all: &[Block],
+    ) {
+        if area.height < 4 {
+            return;
+        }
+        let before = item.saturating_sub(usize::from(row == 0));
+        let Some((index, text)) = all[..before.min(all.len())]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, block)| match &block.kind {
+                BlockKind::User(text) => Some((index, text)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.sticky = Some(index + 1);
+        let line = crate::view::cut(
+            &crate::choices::one_line(text),
+            area.width.saturating_sub(2),
+        );
+        clear_row(buf, area, area.y);
+        buf.set_stringn(area.x, area.y, "❯ ", 2, theme::ACCENT);
+        buf.set_stringn(
+            area.x + 2,
+            area.y,
+            line,
+            usize::from(area.width),
+            theme::DIM,
+        );
+    }
+
     fn paint_hint(&self, area: Rect, buf: &mut Buffer) {
-        let (text, style) = if self.new_output {
-            (" ↓ New output (ctrl+end) ", theme::SELECTED)
-        } else {
-            (" ↓ Jump to the end (ctrl+end) ", theme::DIM)
+        let count;
+        let (text, style) = match self.new_blocks {
+            0 if self.new_output => (" ↓ New output (ctrl+end) ", theme::SELECTED),
+            0 => (" ↓ Jump to the end (ctrl+end) ", theme::DIM),
+            new => {
+                let plural = if new == 1 { "" } else { "s" };
+                count = format!(" ↓ {new} new message{plural} (ctrl+end) ");
+                (count.as_str(), theme::SELECTED)
+            }
         };
         let y = area.bottom() - 1;
-        buf.set_style(
-            Rect {
-                y,
-                height: 1,
-                ..area
-            },
-            ratatui::style::Style::reset(),
-        );
-        for x in area.x..area.right() {
-            buf[(x, y)].set_symbol(" ");
-        }
+        clear_row(buf, area, y);
         let width = u16::try_from(text.chars().count()).unwrap_or(0);
         let x = area.x + area.width.saturating_sub(width) / 2;
         buf.set_stringn(x, y, text, usize::from(area.width), style);
@@ -365,6 +496,37 @@ impl Transcript {
     }
 }
 
+fn clear_row(buf: &mut Buffer, area: Rect, y: u16) {
+    let row = Rect {
+        y,
+        height: 1,
+        ..area
+    };
+    buf.set_style(row, ratatui::style::Style::reset());
+    for x in area.x..area.right() {
+        buf[(x, y)].set_symbol(" ");
+    }
+}
+
+pub fn text_of(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// Shows where `query` is in a drawn row.
+fn mark(buf: &mut Buffer, area: Rect, y: u16, text: &str, query: &str) {
+    // ASCII case folding keeps byte positions where they are.
+    let (text_folded, query) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
+    for (at, _) in text_folded.match_indices(&query) {
+        let x = area.x + crate::editor::columns(&text[..at]);
+        let width = crate::editor::columns(&text[at..at + query.len()]);
+        let found = Rect::new(x, y, width, 1).intersection(area);
+        buf.set_style(found, theme::FOUND);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,7 +571,7 @@ mod tests {
         all.push(block(20, "message 20"));
         let rows = screen(&mut t, 40, 4, &all);
         assert_eq!(rows[2], "❯ message 18", "reading position moved");
-        assert!(rows[3].contains("New output"), "{rows:?}");
+        assert!(rows[3].contains("1 new message "), "{rows:?}");
         t.scroll(100);
         assert_eq!(screen(&mut t, 40, 4, &all)[2], "❯ message 20");
     }
@@ -449,5 +611,27 @@ mod tests {
         }
         assert!(t.cache.len() <= CACHE_LIMIT + 40, "{}", t.cache.len());
         assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn the_prompt_of_what_is_read_stays_on_top() {
+        let mut all = many(3);
+        all.push(Block {
+            id: BlockId(9),
+            rev: 1,
+            kind: BlockKind::Agent {
+                text: (0..30).map(|n| format!("line {n}\n\n")).collect(),
+                open: false,
+            },
+        });
+        let mut t = Transcript::default();
+        screen(&mut t, 40, 10, &all);
+        t.scroll(-10);
+        let rows = screen(&mut t, 40, 10, &all);
+        assert_eq!(rows[0], "❯ message 2");
+        assert!(t.find("message 1", false, &all));
+        assert_eq!(screen(&mut t, 40, 10, &all)[1], "❯ message 1");
+        assert!(!t.find("nowhere", true, &all));
+        assert!(t.find("message 1", true, &all), "from the top again");
     }
 }

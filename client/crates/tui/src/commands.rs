@@ -15,6 +15,8 @@ pub struct Known<'a> {
 pub enum Run {
     Clear,
     Resume,
+    Copy,
+    Export,
     Settings,
     Account,
     Exit,
@@ -77,6 +79,20 @@ pub const OWN: &[Own] = &[
         aliases: &["new"],
         about: "Start a new conversation",
         run: Run::Clear,
+        ..PLAIN
+    },
+    Own {
+        name: "copy",
+        about: "Copy a reply or its code (1 is the newest)",
+        input: Some("[N]"),
+        run: Run::Copy,
+        ..PLAIN
+    },
+    Own {
+        name: "export",
+        about: "Copy or save the conversation as Markdown",
+        input: Some("[file]"),
+        run: Run::Export,
         ..PLAIN
     },
     Own {

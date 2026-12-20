@@ -37,6 +37,9 @@ pub enum Reply {
 pub enum Action {
     Reopen(Box<acp::SessionInfo>),
     Delete(acp::SessionId),
+    Copy(String),
+    /// A new file in the working folder, and its text.
+    Save(String, String),
 }
 
 pub struct Page {

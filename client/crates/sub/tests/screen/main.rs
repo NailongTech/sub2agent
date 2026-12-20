@@ -6,6 +6,7 @@
 mod harness;
 mod sessions;
 mod speed;
+mod viewing;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -232,7 +233,7 @@ fn tools_fold_and_unfold() {
         .lines()
         .position(|line| line.contains("Run it"))
         .expect("title");
-    app.keys(&format!("\x1b[<0;4;{}M", row + 1));
+    app.keys(&format!("\x1b[<0;4;{0}M\x1b[<0;4;{0}m", row + 1));
     app.see("out 12");
 }
 
