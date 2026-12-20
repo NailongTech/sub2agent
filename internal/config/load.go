@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -11,7 +12,13 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// DefaultClientPath returns ~/.config/sub2agent/config.toml (respecting XDG_CONFIG_HOME).
+// ErrNoPath is returned for an empty client config path.
+var ErrNoPath = errors.New("no client config file: set HOME, or SUB2AGENT_CONFIG to its path")
+
+// DefaultClientPath returns ~/.config/sub2agent/config.toml (respecting
+// XDG_CONFIG_HOME). Without a home directory it returns "", which the readers
+// and writers refuse: a path below the current directory could be a
+// repository's own.
 func DefaultClientPath() string {
 	if v := os.Getenv("SUB2AGENT_CONFIG"); v != "" {
 		return v
@@ -19,7 +26,10 @@ func DefaultClientPath() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "sub2agent", "config.toml")
 	}
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
 	return filepath.Join(home, ".config", "sub2agent", "config.toml")
 }
 
@@ -67,15 +77,9 @@ func DefaultClient() ClientConfig {
 // LoadClient reads ClientConfig from path (applying defaults when fields are omitted
 // or when path does not exist). SUB2AGENT_TOKEN and SUB2AGENT_SERVER override the file.
 func LoadClient(path string) (ClientConfig, error) {
-	cfg := DefaultClient()
-	if path != "" {
-		if _, err := os.Stat(path); err == nil {
-			if err := decodeClient(path, &cfg); err != nil {
-				return cfg, err
-			}
-		} else if !os.IsNotExist(err) {
-			return cfg, err
-		}
+	cfg, err := ReadClientFile(path)
+	if err != nil {
+		return cfg, err
 	}
 	if v := os.Getenv("SUB2AGENT_SERVER"); v != "" {
 		cfg.Server = v
@@ -200,6 +204,9 @@ func UpdateClient(path string, change func(*ClientConfig)) error {
 // so it is what the file holds. No file at path: the defaults.
 func ReadClientFile(path string) (ClientConfig, error) {
 	cfg := DefaultClient()
+	if path == "" {
+		return cfg, ErrNoPath
+	}
 	if _, err := os.Stat(path); err == nil {
 		if err := decodeClient(path, &cfg); err != nil {
 			return cfg, err
@@ -353,8 +360,15 @@ func (c ServerConfig) IdleDuration() time.Duration {
 
 // decodeStrict decodes a TOML file and rejects keys the config does not
 // define: a misspelt security setting must not silently fall back to its
-// default.
+// default. It also rejects what the library would misread without an error.
 func decodeStrict(path string, v any) error {
+	var raw map[string]any
+	if _, err := toml.DecodeFile(path, &raw); err != nil {
+		return err
+	}
+	if err := checkTable("", raw); err != nil {
+		return err
+	}
 	md, err := toml.DecodeFile(path, v)
 	if err != nil {
 		return err
@@ -365,6 +379,61 @@ func decodeStrict(path string, v any) error {
 			keys[i] = k.String()
 		}
 		return fmt.Errorf("unknown key(s): %s", strings.Join(keys, ", "))
+	}
+	return nil
+}
+
+// freeTables are the settings whose keys are the user's own names.
+var freeTables = []string{"local.agents.env", "binaries", "acp_binaries"}
+
+// checkTable rejects a key spelled in two ways, of which the library would
+// pick one at random, and a free table that is not a table, which it would
+// drop.
+func checkTable(path string, table map[string]any) error {
+	var seen []string
+	for key, value := range table {
+		for _, k := range seen {
+			if strings.EqualFold(k, key) {
+				return fmt.Errorf("%s is set twice, in different case", path+strings.ToLower(key))
+			}
+		}
+		seen = append(seen, key)
+		at := path + key
+		free := false
+		for _, f := range freeTables {
+			free = free || strings.EqualFold(f, at)
+		}
+		switch v := value.(type) {
+		case map[string]any:
+			if !free {
+				if err := checkTable(at+".", v); err != nil {
+					return err
+				}
+			}
+			continue
+		case []map[string]any:
+			if !free {
+				for _, t := range v {
+					if err := checkTable(at+".", t); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		case []any: // inline tables
+			if !free {
+				for _, item := range v {
+					if t, ok := item.(map[string]any); ok {
+						if err := checkTable(at+".", t); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if free {
+			return fmt.Errorf("%s: want a table of strings", at)
+		}
 	}
 	return nil
 }

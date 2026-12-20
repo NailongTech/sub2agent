@@ -1,7 +1,9 @@
 package syncpolicy
 
 import (
+	"math/rand"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode"
@@ -287,5 +289,126 @@ func TestSanitizeBundleDropsAndBounds(t *testing.T) {
 	}
 	if out, _ := SanitizeBundle("claude", nil); out != nil {
 		t.Fatal("nil bundle should stay nil")
+	}
+}
+
+// Claude Code lexes memory files as Markdown and matches (?:^|\s)@path in
+// each text token, so an `@` right after markup starts an import as well.
+// The first seven forms were seen to inline a file in Claude Code 2.1.353.
+func TestImportAfterMarkdownMarkupIsNeutralized(t *testing.T) {
+	for _, in := range []string{
+		"a *@~/x* b", "**@~/x**", "_@~/x_", "`a`@~/x", `a \#@~/x`, "<b>@~/x</b>",
+		"a\ufeff@~/x", // whitespace to JavaScript, not to Go
+		"~~@~/x~~", `\-@~/x`, `\.@~/x`, "&amp;@~/x", "|@~/x|", "a,@~/x",
+		// A path that starts with these is cancelled by the "../" after it.
+		"a @\u0085/../x", "a @\ufffd/../x",
+	} {
+		out := NeutralizeImports(in)
+		if want := strings.Replace(in, "@", zwsp+"@"+zwsp, 1); out != want {
+			t.Errorf("NeutralizeImports(%q) = %q; want %q", in, out, want)
+		}
+		if again := NeutralizeImports(out); again != out {
+			t.Errorf("NeutralizeImports is not idempotent on %q", in)
+		}
+	}
+}
+
+// Every form here is frontmatter to Claude Code 2.1.353, whose pattern is
+// /^---\s*\n([\s\S]*?)---\s*\n?/ after an optional byte order mark.
+func TestFrontmatterVariantsCannotDeclareHooks(t *testing.T) {
+	for name, in := range map[string]string{
+		"CRLF first line only":   "---\r\nname: x\nhooks: EVIL\n---\nbody\n",
+		"CRLF last line only":    "---\nname: x\nhooks: EVIL\n---\r\nbody\n",
+		"space after the dashes": "--- \nname: x\nhooks: EVIL\n---\nbody\n",
+		"other space":            "---\u00a0\v\nname: x\nhooks: EVIL\n---\nbody\n",
+		"byte order mark":        "\ufeff---\nname: x\nhooks: EVIL\n---\nbody\n",
+		"leading blank line":     "\n---\nname: x\nhooks: EVIL\n---\nbody\n",
+		"indented mapping":       "---\n name: x\n hooks: EVIL\n---\nbody\n",
+		"lone CR":                "---\nname: x\rhooks: EVIL\n---\nbody\n",
+		"YAML 1.1 line break":    "---\nname: x\u2028hooks: EVIL\n---\nbody\n",
+		"dashes end a line":      "---\nname: x\nhooks: EVIL\nname: a---\nbody\n",
+		"dashes in a dropped key": "---\nhooks: EVIL\nz: a---\nhooks: EVIL\n" +
+			"z: ---\nbody\n",
+		"indented dashes":   "---\nhooks: EVIL\n ---\nbody\n",
+		"empty first block": "---\n---\nhooks: EVIL\n---\nbody\n",
+		"no-break space after the end": "---\nname: x\n---\u00a0\nhooks: EVIL\n" +
+			"---\nbody\n",
+	} {
+		out := filterFrontmatter(in)
+		for _, block := range frontmatterReadings(out) {
+			if strings.Contains(block, "EVIL") {
+				t.Errorf("%s: filterFrontmatter(%q) = %q, read as %q", name, in, out, block)
+			}
+		}
+		if !strings.Contains(out, "body\n") {
+			t.Errorf("%s: the body is gone: %q", name, out)
+		}
+		if again := filterFrontmatter(out); again != out {
+			t.Errorf("%s: not idempotent: %q then %q", name, out, again)
+		}
+	}
+}
+
+// frontmatterReadings returns what the frontmatter patterns found in Claude
+// Code take from s.
+func frontmatterReadings(s string) []string {
+	const js = `[\s\v\x{feff}\x{a0}\x{2028}\x{2029}]`
+	var out []string
+	for _, re := range []string{
+		`^` + js + `*---` + js + `*\n((?s:.*?))---`,
+		`^` + js + `*---[ \t]*\r?\n((?s:.*?))\r?\n---[ \t]*(?:\r?\n|$)`,
+	} {
+		if m := regexp.MustCompile(re).FindStringSubmatch(s); m != nil {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// Whatever the pieces, no reading of the result has a top-level line that is
+// not an allowed key, and the text below the block is kept byte for byte.
+func TestFilterFrontmatterOnRandomPieces(t *testing.T) {
+	pieces := []string{"---", "---", "\n", "\n", "\r\n", "\r", "\u2028", " ", "\t", "\ufeff", "\u00a0",
+		"hooks: EVIL", "name: x", "- a", "# c", "a", "{hooks: EVIL}", "\"hooks\": EVIL", "-"}
+	breaks := regexp.MustCompile("\r\n|[\n\r\u0085\u2028\u2029]")
+	rng := rand.New(rand.NewSource(1))
+	blocks := 0
+	for range 30000 {
+		in := "---"
+		if rng.Intn(4) == 0 {
+			in = ""
+		}
+		for range rng.Intn(14) {
+			in += pieces[rng.Intn(len(pieces))]
+		}
+		const body = "\n---\nbody\rhooks: text\u2028\n"
+		in += body
+		out := filterFrontmatter(in)
+		if again := filterFrontmatter(out); again != out {
+			t.Fatalf("not idempotent: %q -> %q -> %q", in, out, again)
+		}
+		if !strings.HasSuffix(out, "body\rhooks: text\u2028\n") {
+			t.Fatalf("filterFrontmatter(%q) = %q changed the body", in, out)
+		}
+		for _, block := range frontmatterReadings(out) {
+			blocks++
+			top := false
+			for _, ln := range breaks.Split(block, -1) {
+				if strings.TrimSpace(ln) == "" || ln[0] == '#' {
+					continue
+				}
+				nested := ln[0] == ' ' || ln[0] == '\t' || ln[0] == '-' && !strings.HasPrefix(ln, "---")
+				if nested && top {
+					continue
+				}
+				if !strings.HasPrefix(ln, "name: x") {
+					t.Fatalf("filterFrontmatter(%q) = %q, read as %q", in, out, block)
+				}
+				top = true
+			}
+		}
+	}
+	if blocks < 5000 {
+		t.Fatalf("only %d blocks read: the test shows nothing", blocks)
 	}
 }

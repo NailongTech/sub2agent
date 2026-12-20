@@ -20,7 +20,10 @@ const MaxFileBytes = 512 << 10
 
 // zwsp is inserted after a trigger character so the CLI no longer parses the
 // construct, while the model still reads the text.
-const zwsp = "​"
+const (
+	zwsp     = "​"
+	zwspRune = '\u200b'
+)
 
 // promptDirs are the only places a synced workflow file may land, with the
 // extension each accepts. Settings files, MCP configs, hooks, plugins and
@@ -110,19 +113,21 @@ func SkillDirAllowed(dir string) (string, bool) {
 	return "", false
 }
 
-// importOpeners are the characters after which an `@` starts a file
-// reference (Claude Code and Gemini CLI memory imports, command mentions).
-const importOpeners = "([{<\"'"
+// isSpace reports whether r is whitespace to Go or to JavaScript, whose \s
+// also matches the byte order mark.
+func isSpace(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' }
 
 // NeutralizeImports defuses `@path` file references so a CLI never inlines a
 // harness file (for example the account credential) into the model context.
-// An `@` that starts a word and is followed by text becomes ZWSP @ ZWSP:
-// Claude Code only imports an `@` preceded by whitespace or a line start,
-// and the trailing ZWSP breaks parsers that look at the path alone. A ZWSP
-// after the `@` alone is not enough: "​.." is an ordinary directory name
-// that a following "../" cancels, so a relative path would still escape.
-// E-mail addresses and scoped package names inside words are left alone, and
-// applying the function twice changes nothing more.
+// An `@` that has text after it and no letter or digit before it becomes
+// ZWSP @ ZWSP. Claude Code only imports an `@` after whitespace or at the
+// start of a Markdown text token, and a token may start after any markup
+// (`**@x**`, a code span, an escape), so listing the characters that may
+// come before it would miss some. The trailing ZWSP breaks parsers that look
+// at the path alone. A ZWSP after the `@` alone is not enough: "​.." is an
+// ordinary directory name that a following "../" cancels, so a relative path
+// would still escape. E-mail addresses and versions (pkg@1.2) are left alone,
+// and applying the function twice changes nothing more.
 func NeutralizeImports(s string) string {
 	if !strings.Contains(s, "@") {
 		return s
@@ -131,8 +136,12 @@ func NeutralizeImports(s string) string {
 	b.Grow(len(s) + 32)
 	prev := rune(-1)
 	for i, r := range s {
-		if r == '@' && (prev == -1 || unicode.IsSpace(prev) || strings.ContainsRune(importOpeners, prev)) {
-			if next, _ := utf8.DecodeRuneInString(s[i+1:]); next != utf8.RuneError && !unicode.IsSpace(next) {
+		if r == '@' && !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
+			rest := s[i+1:]
+			next, size := utf8.DecodeRuneInString(rest)
+			// U+0085 is whitespace to Go but part of a path to JavaScript.
+			hasPath := size > 0 && (!isSpace(next) || next == '\u0085')
+			if hasPath && !(prev == zwspRune && strings.HasPrefix(rest, zwsp)) {
 				b.WriteString(zwsp + "@" + zwsp)
 				prev = r
 				continue
@@ -166,50 +175,93 @@ var frontmatterKeys = map[string]bool{
 
 var fmKeyRe = regexp.MustCompile(`^["']?([A-Za-z0-9_-]+)["']?\s*:`)
 
+// lineBreakRe matches what ends a line to some YAML parser.
+var lineBreakRe = regexp.MustCompile("\r\n|[\n\r\u0085\u2028\u2029]")
+
+// splitLines cuts s into lines that keep their ending.
+func splitLines(s string) []string {
+	var out []string
+	from := 0
+	for _, m := range lineBreakRe.FindAllStringIndex(s, -1) {
+		out = append(out, s[from:m[1]])
+		from = m[1]
+	}
+	return append(out, s[from:])
+}
+
+// plainEnding replaces a line ending only some parsers know with "\n".
+func plainEnding(ln string) string {
+	m := lineBreakRe.FindStringIndex(ln)
+	if m == nil || ln[m[0]:] == "\r\n" {
+		return ln
+	}
+	return ln[:m[0]] + "\n"
+}
+
 // filterFrontmatter drops disallowed top-level keys (and their nested lines)
 // from a leading `---` YAML block. Content without frontmatter is unchanged.
+//
+// CLIs disagree on what a block is. Claude Code alone has several patterns,
+// the loosest being /^---\s*\n([\s\S]*?)---\s*\n?/ after a byte order mark.
+// So anything some parser might take for a block is filtered, and the result
+// has an end every parser sees.
 func filterFrontmatter(s string) string {
-	nl := "\n"
-	if strings.HasPrefix(s, "---\r\n") {
-		nl = "\r\n"
-	} else if !strings.HasPrefix(s, "---\n") {
+	lead := len(s) - len(strings.TrimLeftFunc(s, isSpace))
+	if !strings.HasPrefix(s[lead:], "---") {
 		return s
 	}
-	lines := strings.Split(s, nl)
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			end = i
+	lines := splitLines(s[lead:])
+	if strings.TrimFunc(lines[0], isSpace) != "---" {
+		return s
+	}
+	isEnd := func(ln string) bool { return strings.TrimRight(plainEnding(ln), " \t\r\n") == "---" }
+	end, dashes := -1, -1
+	for i, ln := range lines[1:] {
+		if isEnd(ln) {
+			end = i + 1
 			break
 		}
+		if dashes < 0 && strings.Contains(ln, "---") {
+			dashes = i + 1
+		}
 	}
+	tail := ""
 	if end < 0 {
-		return s
+		if dashes < 0 {
+			return s // no parser finds an end
+		}
+		// Only the loosest pattern finds one, and in the middle of a line.
+		end, tail = dashes, "---\n"
 	}
-	out := []string{lines[0]}
-	dropping := false
+
+	var kept strings.Builder
+	// Until the first allowed key, indented lines may be the top level.
+	dropping := true
 	for _, ln := range lines[1:end] {
-		if ln == "" {
-			if !dropping {
-				out = append(out, ln)
-			}
-			continue
+		ln = plainEnding(ln)
+		switch {
+		case strings.HasPrefix(ln, "---"):
+			dropping = true // a new YAML document
+		case strings.ContainsRune(" \t-#\r\n", rune(ln[0])):
+			// Blank, indented, list and comment lines go with the key before.
+		default:
+			m := fmKeyRe.FindStringSubmatch(ln)
+			dropping = m == nil || !frontmatterKeys[m[1]]
 		}
-		continuation := ln[0] == ' ' || ln[0] == '\t' || ln[0] == '-' || ln[0] == '#'
-		if continuation {
-			if !dropping {
-				out = append(out, ln)
-			}
-			continue
-		}
-		m := fmKeyRe.FindStringSubmatch(ln)
-		dropping = m == nil || !frontmatterKeys[m[1]]
 		if !dropping {
-			out = append(out, ln)
+			kept.WriteString(ln)
 		}
 	}
-	out = append(out, lines[end:]...)
-	return strings.Join(out, nl)
+	if kept.Len() == 0 {
+		// Some patterns want a line between the two `---`, and would
+		// otherwise go on to the next `---` in the body.
+		kept.WriteString("\n")
+	}
+	if tail == "" {
+		tail = plainEnding(lines[end])
+		end++
+	}
+	return s[:lead] + plainEnding(lines[0]) + kept.String() + tail + strings.Join(lines[end:], "")
 }
 
 // SanitizePromptFile prepares a synced command, agent, rule or skill file for
