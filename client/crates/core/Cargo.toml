@@ -11,3 +11,9 @@ workspace = true
 [dependencies]
 acp-client = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

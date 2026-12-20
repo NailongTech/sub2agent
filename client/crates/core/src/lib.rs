@@ -3,8 +3,24 @@
 //! The UI feeds every [`AgentEvent`] and user action in, executes the
 //! returned [`Effect`]s on the connection, and draws [`Session::blocks`].
 //! No terminal, clock or I/O here: equal inputs give equal states.
+//!
+//! Calling order the UI must keep:
+//! - execute the effects of one call before making the next one;
+//! - report [`Session::prompt_sent`] or [`Session::prompt_failed`] before
+//!   applying another event, as the finish of an unreported prompt is ignored;
+//! - for `session/load`, call [`Session::load_started`] before applying the
+//!   replayed events.
+//!
+//! Text is kept exactly as the agent sent it; making it safe for a terminal
+//! is the renderer's job.
 
-use acp_client::{AgentEvent, PendingRequestId, PromptId, schema as acp};
+mod content;
+mod session;
+mod tools;
+
+use acp_client::{PendingRequestId, schema as acp};
+
+pub use session::Session;
 
 /// Stable for the life of the session; the UI keys its layout cache on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -108,102 +124,4 @@ pub enum Effect {
         id: PendingRequestId,
         response: acp::CreateElicitationResponse,
     },
-}
-
-#[derive(Debug)]
-pub struct Session {
-    session_id: acp::SessionId,
-    blocks: Vec<Block>,
-    phase: Phase,
-    interactions: Vec<Interaction>,
-    queue: Vec<String>,
-}
-
-impl Session {
-    pub fn new(session_id: acp::SessionId) -> Self {
-        Self {
-            session_id,
-            blocks: Vec::new(),
-            phase: Phase::Idle,
-            interactions: Vec::new(),
-            queue: Vec::new(),
-        }
-    }
-
-    pub fn session_id(&self) -> &acp::SessionId {
-        &self.session_id
-    }
-
-    pub fn blocks(&self) -> &[Block] {
-        &self.blocks
-    }
-
-    pub fn phase(&self) -> Phase {
-        self.phase
-    }
-
-    /// The question to show now; the next one follows once it is answered.
-    pub fn interaction(&self) -> Option<&Interaction> {
-        self.interactions.first()
-    }
-
-    /// Messages waiting for the running turn to end.
-    pub fn queue(&self) -> &[String] {
-        &self.queue
-    }
-
-    /// Takes the newest queued message back for editing.
-    pub fn unqueue(&mut self) -> Option<String> {
-        self.queue.pop()
-    }
-
-    /// Applies one agent event. Events of other sessions change nothing.
-    #[must_use]
-    pub fn apply(&mut self, event: AgentEvent) -> Vec<Effect> {
-        let _ = event;
-        Vec::new()
-    }
-
-    /// Sends `text`, or queues it while a turn runs.
-    #[must_use]
-    pub fn submit(&mut self, text: String) -> Vec<Effect> {
-        let _ = text;
-        Vec::new()
-    }
-
-    pub fn prompt_sent(&mut self, id: PromptId) {
-        let _ = id;
-    }
-
-    pub fn prompt_failed(&mut self, message: &str) {
-        let _ = message;
-    }
-
-    /// Cancels the running turn; a second call changes nothing.
-    #[must_use]
-    pub fn cancel(&mut self) -> Vec<Effect> {
-        Vec::new()
-    }
-
-    /// Answers the permission request `id`; `None` cancels it. An option the
-    /// agent did not offer, or a request already gone, sends nothing.
-    #[must_use]
-    pub fn answer_permission(
-        &mut self,
-        id: PendingRequestId,
-        option: Option<&acp::PermissionOptionId>,
-    ) -> Vec<Effect> {
-        let _ = (id, option);
-        Vec::new()
-    }
-
-    #[must_use]
-    pub fn answer_elicitation(
-        &mut self,
-        id: PendingRequestId,
-        response: acp::CreateElicitationResponse,
-    ) -> Vec<Effect> {
-        let _ = (id, response);
-        Vec::new()
-    }
 }
