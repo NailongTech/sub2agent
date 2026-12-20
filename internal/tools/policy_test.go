@@ -31,3 +31,23 @@ func TestInsideDirAndSensitivePath(t *testing.T) {
 		t.Fatal("expected normal project file not to be sensitive")
 	}
 }
+
+// TestWindowsPathSpellingsThatEvadeTheGate pins names Windows opens as
+// another path than the one the gate compares. It is a pure check, so it runs
+// everywhere.
+func TestWindowsPathSpellingsThatEvadeTheGate(t *testing.T) {
+	for _, p := range []string{
+		`\\?\C:\Users\u\.ssh\id_rsa`, `\\.\C:\Users\u\x`, `\\evil\share\x`, `//evil/share`,
+		`C:\Users\u\.ssh.\id_rsa`, `C:\Users\u\.ssh \id_rsa`, `C:\Users\u\.ssh::$INDEX_ALLOCATION\id_rsa`,
+		`C:\a\id_rsa:stream`, `C:rel`, `\rooted`,
+	} {
+		if !oddWindowsPath(p) {
+			t.Errorf("%s passes", p)
+		}
+	}
+	for _, p := range []string{`C:\Users\u\proj\main.go`, `C:\a\.env`, `C:\`, `D:/x/y`} {
+		if oddWindowsPath(p) {
+			t.Errorf("%s is refused", p)
+		}
+	}
+}

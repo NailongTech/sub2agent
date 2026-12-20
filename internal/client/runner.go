@@ -97,7 +97,7 @@ func Run(ctx context.Context, cfg config.ClientConfig, opts RunOptions) (int, er
 	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, cfg.Policy)
 	defer rt.KillBackgroundJobs()
 
-	syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project)
+	syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project, rt.Denied)
 
 	var cols, rows uint16 = 120, 40
 	var ttyFD int

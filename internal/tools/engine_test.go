@@ -83,7 +83,7 @@ func TestCollectProjectSyncAndTranscriptMirror(t *testing.T) {
 
 	bundle, err := CollectProjectSync(ws, "claude", config.ProjectConfig{
 		SyncInstructions: true, SyncSkills: true, SyncSafeSettings: true,
-	})
+	}, nothingDenied)
 	if err != nil {
 		t.Fatalf("CollectProjectSync: %v", err)
 	}

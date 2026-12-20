@@ -40,7 +40,7 @@ func TestSyncSkipsSymlinkedSecrets(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, ".claude", "skills", "ok", "SKILL.md"), []byte("---\nname: ok\n---\nbody"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	b, err := CollectProjectSync(ws, "claude", config.ProjectConfig{SyncInstructions: true, SyncSkills: true, SyncSafeSettings: true})
+	b, err := CollectProjectSync(ws, "claude", config.ProjectConfig{SyncInstructions: true, SyncSkills: true, SyncSafeSettings: true}, nothingDenied)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestSyncSendsOnlyWhatTheServerAccepts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	b, err := CollectProjectSync(ws, "claude", config.ProjectConfig{SyncInstructions: true, SyncSkills: true, SyncSafeSettings: true})
+	b, err := CollectProjectSync(ws, "claude", config.ProjectConfig{SyncInstructions: true, SyncSkills: true, SyncSafeSettings: true}, nothingDenied)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,3 +112,5 @@ func TestSyncSendsOnlyWhatTheServerAccepts(t *testing.T) {
 		t.Errorf("safe settings lost: %v", b.SafeSettings)
 	}
 }
+
+func nothingDenied(string) bool { return false }

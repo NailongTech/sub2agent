@@ -17,8 +17,9 @@ import (
 
 // CollectProjectSync gathers project-level instructions, skills (SKILL.md +
 // sibling file index), commands/agents/rules, allowlisted behavioral settings,
-// and git status to push to the remote ephemeral shadow workspace.
-func CollectProjectSync(cwd, agent string, cfg config.ProjectConfig) (*proto.SyncBundlePayload, error) {
+// and git status to push to the remote ephemeral shadow workspace. Files for
+// which denied is true (the gate's Runtime.Denied) stay here.
+func CollectProjectSync(cwd, agent string, cfg config.ProjectConfig, denied func(path string) bool) (*proto.SyncBundlePayload, error) {
 	absCwd, err := filepath.Abs(cwd)
 	if err != nil {
 		return nil, err
@@ -26,24 +27,24 @@ func CollectProjectSync(cwd, agent string, cfg config.ProjectConfig) (*proto.Syn
 	bundle := &proto.SyncBundlePayload{}
 
 	if cfg.SyncInstructions {
-		bundle.Instructions = collectInstructions(absCwd)
-		bundle.ExtraFiles = collectExtraWorkflowFiles(absCwd)
+		bundle.Instructions = collectInstructions(absCwd, denied)
+		bundle.ExtraFiles = collectExtraWorkflowFiles(absCwd, denied)
 	}
 	if cfg.SyncSkills {
-		bundle.Skills = collectSkills(absCwd)
+		bundle.Skills = collectSkills(absCwd, denied)
 	}
 	if cfg.SyncSafeSettings {
-		bundle.SafeSettings = collectSafeSettings(absCwd, agent)
+		bundle.SafeSettings = collectSafeSettings(absCwd, agent, denied)
 	}
 	bundle.GitStatus = collectGitStatus(absCwd)
 	return bundle, nil
 }
 
-func collectInstructions(cwd string) []proto.SyncFile {
+func collectInstructions(cwd string, denied func(string) bool) []proto.SyncFile {
 	seen := map[string]bool{}
 	var out []proto.SyncFile
 	for _, rel := range syncpolicy.InstructionNames() {
-		raw, err := readBounded(cwd, filepath.Join(cwd, filepath.FromSlash(rel)))
+		raw, err := readBounded(cwd, denied, filepath.Join(cwd, filepath.FromSlash(rel)))
 		if err != nil || strings.TrimSpace(raw) == "" || seen[raw] {
 			continue
 		}
@@ -56,7 +57,7 @@ func collectInstructions(cwd string) []proto.SyncFile {
 	return out
 }
 
-func collectExtraWorkflowFiles(cwd string) []proto.SyncFile {
+func collectExtraWorkflowFiles(cwd string, denied func(string) bool) []proto.SyncFile {
 	var out []proto.SyncFile
 	for _, r := range syncpolicy.ExtraFileDirs() {
 		_ = filepath.WalkDir(filepath.Join(cwd, filepath.FromSlash(r)), func(p string, d fs.DirEntry, err error) error {
@@ -74,7 +75,7 @@ func collectExtraWorkflowFiles(cwd string) []proto.SyncFile {
 			if !ok {
 				return nil
 			}
-			if raw, err := readBounded(cwd, p); err == nil {
+			if raw, err := readBounded(cwd, denied, p); err == nil {
 				out = append(out, proto.SyncFile{RelPath: clean, Content: raw})
 			}
 			return nil
@@ -83,7 +84,7 @@ func collectExtraWorkflowFiles(cwd string) []proto.SyncFile {
 	return out
 }
 
-func collectSkills(cwd string) []proto.SyncSkill {
+func collectSkills(cwd string, denied func(string) bool) []proto.SyncSkill {
 	var out []proto.SyncSkill
 	for _, r := range syncpolicy.SkillRoots() {
 		absRoot := filepath.Join(cwd, filepath.FromSlash(r))
@@ -103,7 +104,7 @@ func collectSkills(cwd string) []proto.SyncSkill {
 				continue
 			}
 			skillDir := filepath.Join(absRoot, e.Name())
-			md, err := readBounded(cwd, filepath.Join(skillDir, "SKILL.md"))
+			md, err := readBounded(cwd, denied, filepath.Join(skillDir, "SKILL.md"))
 			if err != nil {
 				continue
 			}
@@ -114,6 +115,12 @@ func collectSkills(cwd string) []proto.SyncSkill {
 				}
 				if d.IsDir() && d.Name() == ".git" {
 					return filepath.SkipDir
+				}
+				if denied(p) {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
 				}
 				if !d.IsDir() {
 					if rel, err := filepath.Rel(skillDir, p); err == nil {
@@ -134,12 +141,12 @@ func collectSkills(cwd string) []proto.SyncSkill {
 
 // collectSafeSettings reads the project's own settings file and keeps only
 // the keys the shared sync policy allows for the agent.
-func collectSafeSettings(cwd, agent string) map[string]any {
+func collectSafeSettings(cwd, agent string, denied func(string) bool) map[string]any {
 	raw := map[string]any{}
 	switch agent {
 	case "claude":
 		for _, rel := range []string{".claude/settings.json", ".claude/settings.local.json"} {
-			data, err := readBounded(cwd, filepath.Join(cwd, filepath.FromSlash(rel)))
+			data, err := readBounded(cwd, denied, filepath.Join(cwd, filepath.FromSlash(rel)))
 			if err != nil {
 				continue
 			}
@@ -152,7 +159,7 @@ func collectSafeSettings(cwd, agent string) map[string]any {
 			}
 		}
 	case "codex":
-		if data, err := readBounded(cwd, filepath.Join(cwd, ".codex", "config.toml")); err == nil {
+		if data, err := readBounded(cwd, denied, filepath.Join(cwd, ".codex", "config.toml")); err == nil {
 			_ = toml.Unmarshal([]byte(data), &raw)
 		}
 	}
@@ -181,14 +188,14 @@ func collectGitStatus(cwd string) string {
 }
 
 // readBounded returns the content of path if it is a regular file (not a
-// symlink) within the size bound whose real location is inside root.
+// symlink) within the size bound whose real location is inside root and not denied.
 // Following links would upload whatever they point at, such as an SSH key.
-func readBounded(root, path string) (string, error) {
+func readBounded(root string, denied func(string) bool, path string) (string, error) {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > syncpolicy.MaxFileBytes {
 		return "", os.ErrNotExist
 	}
-	if !realDirInside(root, filepath.Dir(path)) {
+	if denied(path) || !realDirInside(root, filepath.Dir(path)) {
 		return "", os.ErrNotExist
 	}
 	b, err := os.ReadFile(path)
