@@ -270,15 +270,42 @@ fn sanitize_bundle_drops_and_bounds() {
     assert_eq!(dropped.len(), 6, "{dropped:?}");
 }
 
-/// These get past the sanitizer in Go as well, and the two must agree: the
-/// server, which has the last word, has to be fixed first.
+/// Claude Code really inlined the file for each of these.
 #[test]
-fn known_gaps_shared_with_go() {
-    // Claude Code ends a line at either kind of newline.
-    let mixed = "---\r\nname: x\nhooks: y\n---\n";
-    assert_eq!(sanitize_instructions(mixed), mixed);
-    let mixed = "---\nname: x\nhooks: y\n---\r\n";
-    assert_eq!(sanitize_prompt_file("a.md", mixed), mixed);
-    // A byte order mark is whitespace to JavaScript, not to Go or Rust.
-    assert_eq!(neutralize_imports("\u{feff}@~/x"), "\u{feff}@~/x");
+fn import_after_markdown_markup_is_neutralized() {
+    for text in [
+        "**@x.md**",
+        "*@x.md*",
+        "_@x.md_",
+        "`code`@x.md",
+        "\\#@x.md",
+        "<b>@x.md</b>",
+        "\u{feff}@x.md",
+        "[@x.md](y)",
+        "@\u{85}x.md",
+        "@\u{fffd}x.md",
+    ] {
+        let out = neutralize_imports(text);
+        assert!(out.contains("\u{200b}@\u{200b}"), "{text:?} -> {out:?}");
+        assert_eq!(neutralize_imports(&out), out, "not idempotent");
+    }
+}
+
+/// Claude Code read `hooks` from each of these.
+#[test]
+fn frontmatter_variants_cannot_declare_hooks() {
+    for text in [
+        "---\r\nname: x\nhooks: y\n---\n",
+        "---\nname: x\nhooks: y\n---\r\n",
+        "--- \nname: x\nhooks: y\n---\n",
+        "\u{feff}---\nname: x\nhooks: y\n---\n",
+        "---\rname: x\rhooks: y\r---\r",
+        "---\n  name: x\n  hooks: y\n---\n",
+        "---\n{hooks: y}\n---\n",
+        "---\nhooks: y\nname: a---\n",
+    ] {
+        let out = sanitize_prompt_file("a.md", text);
+        let block = out.split("---").nth(1).unwrap();
+        assert!(!block.contains("hooks"), "{text:?} -> {out:?}");
+    }
 }

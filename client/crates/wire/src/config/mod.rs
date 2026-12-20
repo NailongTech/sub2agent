@@ -1,9 +1,8 @@
 //! The client's `config.toml` (mode 0600), shared with the Go client: both
 //! read and write the same file.
 //!
-//! Stricter than Go on files it would misread: a key given twice in different
-//! case (`shell` and `Shell`; Go picks one at random) and an `env` that is
-//! not a table (Go drops it) are errors.
+//! Both refuse a key given twice in different case (`shell` and `Shell`) and an
+//! `env` that is not a table.
 
 mod duration;
 mod error;

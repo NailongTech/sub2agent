@@ -8,7 +8,7 @@ use crate::secret::Secret;
 
 /// `SUB2AGENT_CONFIG`, or `sub2agent/config.toml` in `XDG_CONFIG_HOME` or
 /// `~/.config`, on every platform. Without a home directory this is an error,
-/// where Go takes a path below the current directory, which a repository
+/// since a path below the current directory is one a repository
 /// could supply.
 pub fn default_client_path() -> Result<PathBuf, ConfigError> {
     client_path(|name| std::env::var_os(name), std::env::home_dir())

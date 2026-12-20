@@ -294,35 +294,19 @@ fn random_files_load_the_same() {
     assert!((500..2900).contains(&loaded), "{loaded}");
 }
 
-/// Files Go reads wrongly and Rust refuses; see `config/mod.rs`.
+/// Files the TOML library of Go alone would misread: both must refuse them.
 #[test]
-fn known_config_differences() {
+fn files_go_once_misread_are_refused() {
     let Some(mut go) = go::start() else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("in.toml");
-    let out = dir.path().join("out.toml");
-    let mut go_loads = |text: &str| {
-        fs::write(&path, text).unwrap();
-        assert!(load_client(&path).is_err(), "{text}");
-        go.ask(&Request {
-            op: "config",
-            path: path.to_str().unwrap(),
-            out: out.to_str().unwrap(),
-            ..Request::default()
-        })
-        .unwrap();
-        fs::read_to_string(&out).unwrap()
-    };
-    // Go drops an env that is not a table.
-    let text = "[[local.agents]]\nid = \"a\"\ncommand = [\"x\"]\nenv = \"A=1\"\n";
-    assert!(!go_loads(text).contains("env"));
-    // With a key in two cases, Go takes either: both answers turn up.
-    let text = "[policy]\nshell = \"deny\"\nShell = \"allow\"\n";
-    let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..200 {
-        seen.insert(go_loads(text).contains("shell = \"deny\""));
+    for text in [
+        "[[local.agents]]\nid = \"a\"\ncommand = [\"x\"]\nenv = \"A=1\"\n",
+        "[policy]\nshell = \"deny\"\nShell = \"allow\"\n",
+        "[policy]\nshell = \"deny\"\n[Policy]\nshell = \"allow\"\n",
+    ] {
+        let loaded = check(&mut go, dir.path(), text.as_bytes(), &BTreeMap::new());
+        assert!(!loaded, "{text}");
     }
-    assert_eq!(seen.len(), 2);
 }
