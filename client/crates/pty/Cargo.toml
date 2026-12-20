@@ -1,0 +1,30 @@
+[package]
+name = "sub-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sub-gate = { workspace = true }
+sub-wire = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "pipe", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process", "signal"] }
+
+# The tests hold a real terminal, which only Unix has.
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = { workspace = true }

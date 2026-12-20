@@ -2963,6 +2963,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sub-pty"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "crossterm_winapi",
+ "portable-pty",
+ "rustix",
+ "serde_json",
+ "sub-gate",
+ "sub-wire",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "sub-render"
 version = "0.0.0"
 dependencies = [
