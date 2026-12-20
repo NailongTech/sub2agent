@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
 mod harness;
+mod input;
 mod speed;
 
 use std::io::{Read, Write};

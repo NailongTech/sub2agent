@@ -2,6 +2,7 @@
 
 mod account;
 mod app;
+mod attach;
 mod blocks;
 mod browser;
 mod choices;
@@ -9,10 +10,13 @@ mod composer;
 mod dialog;
 mod editor;
 mod form;
+mod history;
 mod menu;
 mod modes;
+mod outside;
 mod page;
 mod settings;
+mod shell;
 mod signals;
 mod terminal;
 mod theme;
@@ -82,6 +86,16 @@ async fn event_loop(
     app.connect();
 
     while !app.quit {
+        if let Some(outside) = app.outside.take() {
+            // Its own reader would take keys from the other program.
+            drop(input);
+            screen.leave();
+            let back = outside::run(outside, signals).await;
+            screen.come_back()?;
+            input = EventStream::new();
+            app.came_back(back, Instant::now());
+            dirty = true;
+        }
         let now = Instant::now();
         if dirty && now >= last + FRAME {
             app.expire(now);

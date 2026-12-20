@@ -53,7 +53,28 @@ impl App {
     }
 
     pub fn sized(scenario: Value, columns: u16, rows: u16) -> Self {
-        let dir = tempfile::tempdir().expect("dir");
+        Self::mock_sized(
+            tempfile::tempdir().expect("dir"),
+            scenario,
+            columns,
+            rows,
+            &[],
+        )
+    }
+
+    /// The mock agent in `dir`, which may hold what an earlier run left,
+    /// with more environment variables.
+    pub fn mock_in(dir: tempfile::TempDir, scenario: Value, env: &[(&str, String)]) -> Self {
+        Self::mock_sized(dir, scenario, 80, 30, env)
+    }
+
+    fn mock_sized(
+        dir: tempfile::TempDir,
+        scenario: Value,
+        columns: u16,
+        rows: u16,
+        env: &[(&str, String)],
+    ) -> Self {
         let mut agent = vec![mock_agent().display().to_string()];
         if !scenario.is_null() {
             let path = dir.path().join("scenario.json");
@@ -64,25 +85,65 @@ impl App {
         let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
         let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
         command.extend(agent);
-        Self::start(dir, &command, columns, rows)
+        Self::start_with(dir, &command, columns, rows, env)
     }
 
     pub fn start(dir: tempfile::TempDir, agent: &[String], columns: u16, rows: u16) -> Self {
+        Self::start_with(dir, agent, columns, rows, &[])
+    }
+
+    fn start_with(
+        dir: tempfile::TempDir,
+        agent: &[String],
+        columns: u16,
+        rows: u16,
+        env: &[(&str, String)],
+    ) -> Self {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
+        command.args(["run", "--"]);
+        command.args(agent);
+        Self::spawn(dir, command, columns, rows, env)
+    }
+
+    /// An interactive shell with job control, in which `sub-next` is typed.
+    pub fn in_shell() -> Self {
+        let mut command = CommandBuilder::new("bash");
+        command.args(["--norc", "--noprofile", "-i"]);
+        command.env("PS1", "shell$ ");
+        let dir = tempfile::tempdir().expect("dir");
+        let mut app = Self::spawn(dir, command, 80, 30, &[]);
+        app.see("shell$");
+        let line = format!(
+            "'{}' run -- '{}'\r",
+            env!("CARGO_BIN_EXE_sub-next"),
+            mock_agent().display(),
+        );
+        app.keys(&line);
+        app
+    }
+
+    fn spawn(
+        dir: tempfile::TempDir,
+        mut command: CommandBuilder,
+        columns: u16,
+        rows: u16,
+        env: &[(&str, String)],
+    ) -> Self {
         let size = PtySize {
             rows,
             cols: columns,
             ..PtySize::default()
         };
         let pty = native_pty_system().openpty(size).expect("pty");
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
-        command.args(["run", "--"]);
-        command.args(agent);
         command.cwd(dir.path());
         command.env("TERM", "xterm-256color");
         // Never the settings of whoever runs the tests.
         command.env("SUB2AGENT_CONFIG", dir.path().join("config/config.toml"));
         command.env_remove("SUB2AGENT_SERVER");
         command.env_remove("SUB2AGENT_TOKEN");
+        for (name, value) in env {
+            command.env(name, value);
+        }
         let mut output = pty.master.try_clone_reader().expect("reader");
         let settings = settings(&*pty.master);
         let input = pty.master.take_writer().expect("writer");
@@ -115,6 +176,11 @@ impl App {
             started,
             settings,
         }
+    }
+
+    /// Takes the folder, to start again in it.
+    pub fn take_dir(&mut self) -> tempfile::TempDir {
+        std::mem::replace(&mut self.dir, tempfile::tempdir().expect("dir"))
     }
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {

@@ -28,7 +28,7 @@ use ratatui::text::Line;
 
 pub use ansi::ansi_rows;
 pub use diff::diff_rows;
-pub use escape::sanitize;
+pub use escape::{count_hidden, sanitize};
 pub use highlight::preload as preload_highlighting;
 pub use row::{Join, Row, copy_range, copy_text, into_lines};
 pub use stream::MarkdownStream;

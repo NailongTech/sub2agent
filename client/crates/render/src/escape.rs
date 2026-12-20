@@ -195,6 +195,13 @@ impl Scanner {
     }
 }
 
+/// How many characters [`sanitize`] drops although nobody could see them.
+pub fn count_hidden(text: &str) -> usize {
+    text.chars()
+        .filter(|c| !c.is_control() && visible(*c).is_none())
+        .count()
+}
+
 /// `None` for characters that must never reach the terminal: controls (but
 /// not tab), and invisible ones that reorder text or hide content in it.
 pub(crate) fn visible(c: char) -> Option<char> {

@@ -27,6 +27,22 @@ impl Signals {
             _ = self.int.recv() => {}
         }
     }
+
+    /// Ends without Ctrl+C, which belongs to a program that has the
+    /// terminal for a while.
+    pub async fn recv_end(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.hup.recv() => {}
+        }
+    }
+
+    /// Forgets Ctrl+C pressed while another program had the terminal.
+    pub fn forget_interrupts(&mut self) -> io::Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        self.int = signal(SignalKind::interrupt())?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -53,5 +69,17 @@ impl Signals {
             _ = self.shutdown.recv() => {}
             _ = self.interrupt.recv() => {}
         }
+    }
+
+    pub async fn recv_end(&mut self) {
+        tokio::select! {
+            _ = self.close.recv() => {}
+            _ = self.shutdown.recv() => {}
+        }
+    }
+
+    pub fn forget_interrupts(&mut self) -> io::Result<()> {
+        self.interrupt = tokio::signal::windows::ctrl_break()?;
+        Ok(())
     }
 }

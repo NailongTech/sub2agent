@@ -14,7 +14,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use sub_core::{
-    Block, BlockKind, Effect, Interaction, Message, NoticeLevel, Phase, Queued, Session, ToolCall,
+    Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Queued, Session, ToolCall,
 };
 use sub_wire::config::ConfigError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -25,12 +25,18 @@ use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
+use crate::outside::Outside;
 use crate::page::{Page, Reply};
+use crate::shell::Running;
 use crate::theme;
 use crate::transcript::Transcript;
 
-/// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
+mod input;
+pub use input::InputTask;
+
+/// How long a second Ctrl+C or Esc counts as "again".
 const AGAIN: Duration = Duration::from_secs(2);
+const CTRL_D_AGAIN: Duration = Duration::from_millis(800);
 const HINT_TIME: Duration = Duration::from_secs(6);
 const SPINNER_STEP: Duration = Duration::from_millis(120);
 const WHEEL_ROWS: isize = 3;
@@ -47,6 +53,7 @@ pub enum Task {
     OptionSet(Change, Result<Vec<acp::SessionConfigOption>, AcpError>),
     /// For the page with this number.
     Page(u64, Reply),
+    Input(input::InputTask),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +139,15 @@ pub struct App {
     /// Repaint every cell, in case something else wrote on the screen.
     pub redraw: bool,
     pub composer_scroll: usize,
+    /// The user's command that runs, and how many were started.
+    shell: Option<Running>,
+    shells: u64,
+    /// Another program wants the terminal for a while.
+    pub outside: Option<Outside>,
+    /// Ctrl+X was pressed; a second key follows.
+    chord: bool,
+    /// The draft that Alt+P put aside for the list of models.
+    model_draft: Option<String>,
 }
 
 impl App {
@@ -141,7 +157,9 @@ impl App {
         tasks: UnboundedSender<Task>,
         now: Instant,
     ) -> Self {
+        let history = crate::history::state_dir().map(|dir| dir.join("history.jsonl"));
         Self {
+            composer: Composer::new(cwd.clone(), history),
             cwd,
             command,
             stage: Stage::Connecting,
@@ -153,7 +171,6 @@ impl App {
             waiting: Vec::new(),
             dialog: None,
             covered_auth: None,
-            composer: Composer::default(),
             menu: Menu::default(),
             page: None,
             pages: 0,
@@ -169,6 +186,11 @@ impl App {
             quit: false,
             redraw: false,
             composer_scroll: 0,
+            shell: None,
+            shells: 0,
+            outside: None,
+            chord: false,
+            model_draft: None,
         }
     }
 
@@ -183,6 +205,7 @@ impl App {
     }
 
     pub fn connect(&mut self) {
+        self.load_history();
         let command = self.command.clone();
         let options = ClientOptions {
             name: "sub".to_string(),
@@ -239,6 +262,7 @@ impl App {
     /// Whether something moves on the screen without events.
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Connecting | Stage::Opening)
+            || self.shell.is_some()
             || matches!(self.phase(), Phase::Running | Phase::Cancelling)
     }
 
@@ -310,6 +334,7 @@ impl App {
                 }
             }
             Task::OptionSet(change, result) => self.option_set(&change, result, now),
+            Task::Input(task) => self.input_task(task, now),
         }
         self.sync_dialog(now);
         events
@@ -520,6 +545,7 @@ impl App {
             return;
         };
         let mut answers = Vec::new();
+        let mut commands = Vec::new();
         for effect in effects {
             match effect {
                 Effect::Prompt(message) => {
@@ -539,10 +565,14 @@ impl App {
                         );
                     }
                 }
+                Effect::Shell(command) => commands.push(command),
                 answer => answers.push(answer),
             }
         }
         self.answer(answers);
+        for command in commands {
+            self.run_shell(&command, now);
+        }
     }
 
     fn answer(&self, effects: Vec<Effect>) {
@@ -746,7 +776,7 @@ impl App {
                 }
                 None => match &mut self.page {
                     Some(page) => page.paste(&text),
-                    None => self.composer.editor.insert(&text),
+                    None => self.paste(&text, now),
                 },
             },
             Event::Mouse(mouse) => self.mouse(mouse, now),
@@ -889,6 +919,10 @@ impl App {
                 return;
             }
         }
+        if self.input_key(&key, now) {
+            self.restore_model_draft();
+            return;
+        }
         if self.menu_key(&key) {
             return;
         }
@@ -907,7 +941,7 @@ impl App {
             KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
                 self.transcript.toggle_all();
             }
-            KeyCode::Char('?') if empty => self.help = true,
+            KeyCode::Char('?') if empty && !self.composer.shell => self.help = true,
             KeyCode::End if empty => self.transcript.follow(),
             KeyCode::Up if !self.queued().is_empty() => {
                 if !self.composer.editor.up(width) {
@@ -919,10 +953,11 @@ impl App {
                 composer::edit(&mut self.composer.editor, &key);
             }
         }
+        self.restore_model_draft();
     }
 
     fn open_page(&mut self, open: fn(u64) -> Result<Page, ConfigError>, now: Instant) {
-        self.composer.submit();
+        let _ = self.composer.submit();
         self.pages += 1;
         match open(self.pages) {
             Ok(page) => {
@@ -945,7 +980,12 @@ impl App {
 
     fn send(&mut self, now: Instant) {
         // These work without an agent, too.
-        match self.composer.editor.text().trim() {
+        let command = if self.composer.shell {
+            ""
+        } else {
+            self.composer.editor.text().trim()
+        };
+        match command {
             "/exit" | "/quit" => {
                 self.quit = true;
                 return;
@@ -959,6 +999,9 @@ impl App {
             return;
         }
         if self.composer.editor.text().trim().is_empty() {
+            if self.composer.shell || self.send_reports(now) {
+                return;
+            }
             // Enter lets a queue go on that an interruption has paused.
             if let Some(session) = &mut self.session {
                 let effects = session.resume_queue();
@@ -966,7 +1009,12 @@ impl App {
             }
             return;
         }
-        match menu::typed(self.session.as_ref(), self.composer.editor.text()) {
+        let typed = if self.composer.shell {
+            Typed::Text
+        } else {
+            menu::typed(self.session.as_ref(), self.composer.editor.text())
+        };
+        match typed {
             Typed::Text => {}
             Typed::Incomplete => {
                 let text = format!("{} ", self.composer.editor.text().trim());
@@ -974,7 +1022,7 @@ impl App {
                 return;
             }
             Typed::Change(change) => {
-                self.composer.submit();
+                let _ = self.composer.submit();
                 self.change(change);
                 return;
             }
@@ -983,9 +1031,12 @@ impl App {
                 return;
             }
         }
-        let text = self.composer.submit();
+        let (entry, error) = self.composer.submit();
         self.transcript.follow();
-        self.submit(Queued::Message(Message::from(text)), now);
+        self.submit(entry, now);
+        if let Some(error) = error {
+            self.warn(error, now);
+        }
     }
 
     // ---- the list above the composer -------------------------------------
@@ -1058,7 +1109,7 @@ impl App {
             Pick::Change(change) => {
                 let text = format!("/{} {}", change.command, change.value);
                 self.composer.editor.set_text(&text);
-                self.composer.submit();
+                let _ = self.composer.submit();
                 self.change(change);
             }
         }
@@ -1128,7 +1179,7 @@ impl App {
             None => std::mem::take(&mut self.waiting),
         };
         let texts: Vec<_> = entries.iter().map(Queued::typed).collect();
-        self.composer.take_back(&texts.join("\n"));
+        self.composer.take_back(&texts);
     }
 
     fn cancel_turn(&mut self, now: Instant) {
@@ -1149,8 +1200,15 @@ impl App {
             self.help = false;
         } else if self.menu_entries().is_some() {
             self.menu.close();
+            if self.model_draft.is_some() {
+                self.composer.editor.set_text("");
+                self.restore_model_draft();
+            }
+        } else if self.stop_shell() {
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
+        } else if self.composer.editor.is_empty() && self.composer.shell {
+            self.composer.shell = false;
         } else if !self.composer.editor.is_empty() {
             if self.repeated(Repeat::ClearInput, now) {
                 self.composer.clear();
@@ -1170,8 +1228,9 @@ impl App {
             self.escape_dialog(now);
         } else if self.page.is_some() {
             self.page = None;
-        } else if !self.composer.editor.is_empty() {
+        } else if !self.composer.editor.is_empty() || self.composer.shell {
             self.composer.clear();
+        } else if self.stop_shell() {
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
         }
@@ -1193,8 +1252,13 @@ impl App {
     }
 
     fn again_is(&self, what: Repeat, now: Instant) -> bool {
+        let window = if what == Repeat::Quit('d') {
+            CTRL_D_AGAIN
+        } else {
+            AGAIN
+        };
         self.again
-            .is_some_and(|(last, at)| last == what && now.duration_since(at) < AGAIN)
+            .is_some_and(|(last, at)| last == what && now.duration_since(at) < window)
     }
 
     /// True for the second of two equal presses.

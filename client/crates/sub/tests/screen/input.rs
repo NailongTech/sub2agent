@@ -1,0 +1,281 @@
+//! What the user types beyond plain text: shell mode, history, pastes,
+//! images, the stash, the editor and the keys around them.
+
+use std::os::unix::fs::PermissionsExt;
+
+use serde_json::{Value, json};
+
+use crate::harness::{App, assert_ends, cursor_row};
+
+const ESC: &str = "\x1b";
+const UP: &str = "\x1b[A";
+const CTRL_C: &str = "\x03";
+const CTRL_S: &str = "\x13";
+const CTRL_U: &str = "\x15";
+const CTRL_W: &str = "\x17";
+const CTRL_Y: &str = "\x19";
+const ALT_Y: &str = "\x1by";
+
+fn paste(text: &str) -> String {
+    format!("\x1b[200~{text}\x1b[201~")
+}
+
+#[test]
+fn a_command_runs_here_and_its_output_goes_with_the_next_message() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("!");
+    app.see("Run a command in this folder");
+    // The output's colours and title are never executed.
+    app.keys("printf 'in \\033]0;title\\007%s\\033[31m\\n' \"$(basename \"$PWD\")\"\r");
+    let folder = app
+        .dir
+        .path()
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .to_string();
+    app.see(&format!("in {folder}"));
+    app.see("enter sends it now");
+    assert!(!app.text().contains("You said"));
+    app.send("what was it");
+    app.see("You said: I ran this command myself");
+    app.see("what was it");
+    app.until("the shell mode is left", |s| cursor_row(s).starts_with("❯"));
+}
+
+#[test]
+fn escape_stops_a_command_with_its_children() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("!sh -c 'sleep 100 & echo $! > child.pid; wait'\r");
+    app.see("Running command…");
+    let pid = app.dir.path().join("child.pid");
+    app.until("the child", |_| pid.exists());
+    let child: u32 = std::fs::read_to_string(&pid)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("number");
+    app.keys(ESC);
+    app.see("Stopped");
+    assert_ends(child);
+    app.gone("Running command…");
+}
+
+#[test]
+fn backspace_on_an_empty_command_leaves_shell_mode() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("!");
+    app.see("Run a command in this folder");
+    app.keys("\x7f");
+    app.gone("Run a command in this folder");
+    app.keys(&paste("!echo pasted"));
+    app.see("! echo pasted");
+}
+
+#[test]
+fn the_history_survives_a_restart_and_only_its_owner_reads_it() {
+    let mut app = App::mock(Value::Null);
+    app.send("first message");
+    app.see("You said: first message");
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+    let dir = app.take_dir();
+    let file = dir.path().join("config/tui/history.jsonl");
+    let mode = std::fs::metadata(&file)
+        .expect("history")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let mut app = App::mock_in(dir, Value::Null, &[]);
+    app.see("for shortcuts");
+    app.keys(UP);
+    app.until("the earlier message", |s| {
+        cursor_row(s) == "❯ first message"
+    });
+}
+
+#[test]
+fn a_long_paste_is_a_placeholder_and_goes_out_whole() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("see ");
+    app.keys(&paste("one\ntwo\nthree\nfour\nfive"));
+    app.see("❯ see [Pasted text #1 +4 lines]");
+    // Deleting into it deletes it whole.
+    app.keys("\x7f");
+    app.until("no placeholder", |s| cursor_row(s) == "❯ see");
+    app.keys(&paste("one\ntwo\nthree\nfour\nfive"));
+    app.keys("\r");
+    app.see("You said: see one");
+    app.see("five");
+}
+
+#[test]
+fn invisible_characters_are_removed_with_a_note() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys(&paste("a\u{200b}b\u{202e}c"));
+    app.see("Removed 2 invisible characters");
+    app.until("the clean text", |s| cursor_row(s) == "❯ abc");
+}
+
+#[test]
+fn the_stash_keeps_a_draft_until_the_next_message_is_sent() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("half a thought");
+    app.keys(CTRL_S);
+    app.see("Stashed");
+    app.until("an empty prompt", |s| !cursor_row(s).contains("half"));
+    app.keys("quick question\r");
+    app.see("You said: quick question");
+    app.until("the stash back", |s| cursor_row(s) == "❯ half a thought");
+}
+
+#[test]
+fn the_editor_changes_the_draft_and_gives_the_screen_back() {
+    let dir = tempfile::tempdir().expect("dir");
+    let editor = "sed -i s/draft/edited/".to_string();
+    let mut app = App::mock_in(dir, Value::Null, &[("VISUAL", editor)]);
+    app.see("for shortcuts");
+    app.keys("my draft");
+    app.keys("\x07");
+    app.until("the edited draft", |s| cursor_row(s) == "❯ my edited");
+    app.until("the full screen", |s| {
+        s.alternate_screen() && s.bracketed_paste()
+    });
+    app.keys("\r");
+    app.see("You said: my edited");
+}
+
+#[test]
+fn ctrl_z_suspends_and_fg_comes_back() {
+    let mut app = App::in_shell();
+    app.see("for shortcuts");
+    app.keys("kept draft");
+    app.keys("\x1a");
+    app.see("Stopped");
+    app.until("the shell", |s| !s.alternate_screen());
+    app.keys("fg\r");
+    app.until("the draft", |s| {
+        s.alternate_screen() && cursor_row(s) == "❯ kept draft"
+    });
+    app.keys("\r");
+    app.see("You said: kept draft");
+}
+
+#[test]
+fn kills_join_and_alt_y_goes_back_through_them() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("alpha beta");
+    app.keys(CTRL_W);
+    app.until("one word", |s| cursor_row(s) == "❯ alpha");
+    app.keys("x\x7f");
+    app.keys(CTRL_U);
+    app.until("nothing", |s| !cursor_row(s).contains("alpha"));
+    app.keys(CTRL_Y);
+    app.until("the newest kill", |s| cursor_row(s) == "❯ alpha");
+    app.keys(ALT_Y);
+    app.until("the older kill", |s| cursor_row(s) == "❯ beta");
+}
+
+#[test]
+fn ctrl_d_deletes_forward_and_quits_only_when_pressed_twice_on_nothing() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("ab\x1b[D\x04");
+    app.until("one letter", |s| cursor_row(s) == "❯ a");
+    app.keys(CTRL_U);
+    app.keys("\x04");
+    app.see("again to exit");
+    app.keys("\x04");
+    assert!(app.ended());
+}
+
+#[test]
+fn alt_p_chooses_a_model_without_losing_the_draft() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("my draft");
+    app.keys("\x1bp");
+    app.see("mock-smart");
+    app.keys(ESC);
+    app.until("the draft", |s| cursor_row(s) == "❯ my draft");
+}
+
+#[test]
+fn send_now_interrupts_the_turn_with_the_queue_and_the_draft() {
+    let mut app = App::mock(Value::Null);
+    app.send("slow");
+    app.see("Working…");
+    app.keys("queued one\r");
+    app.see("queued");
+    app.keys("right now");
+    app.keys("\x18\x13");
+    app.see("Interrupted.");
+    app.see("You said: queued one");
+    app.see("right now");
+}
+
+/// A fake clipboard tool that hands out a tiny PNG.
+fn clipboard(dir: &std::path::Path) -> String {
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let tool = bin.join("wl-paste");
+    std::fs::write(&tool, "#!/bin/sh\nprintf '\\211PNG\\r\\n\\032\\n0000'\n").expect("tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[test]
+fn a_pasted_image_goes_out_as_an_image() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = clipboard(dir.path());
+    std::fs::write(dir.path().join("shot.png"), b"\x89PNG\r\n\x1a\n0000").expect("png");
+    let env = [("PATH", path), ("WAYLAND_DISPLAY", "test".to_string())];
+    let mut app = App::mock_in(dir, Value::Null, &env);
+    app.see("for shortcuts");
+    app.keys("look ");
+    // Images wait for the agent's capabilities.
+    app.see("Mock Fast");
+    app.keys("\x16");
+    app.see("❯ look [Image #1]");
+    app.keys(&paste("shot.png"));
+    app.see("[Image #2]");
+    app.keys("\r");
+    app.see("You said: look [Image #1] [Image #2]");
+    app.see("[image/png image]");
+}
+
+#[test]
+fn an_agent_without_images_says_so() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = clipboard(dir.path());
+    let env = [("PATH", path), ("WAYLAND_DISPLAY", "test".to_string())];
+    let scenario = json!({"capabilities": {"image": false}});
+    let mut app = App::mock_in(dir, scenario, &env);
+    app.see("Mock Fast");
+    app.keys("\x16");
+    app.see("does not take images");
+}
+
+#[test]
+fn an_image_pasted_while_the_agent_starts_is_not_refused_as_unsupported() {
+    let agent = crate::harness::mock_agent().display().to_string();
+    let command = ["sh", "-c", r#"sleep 3; exec "$0""#, &agent].map(str::to_string);
+    let mut app = App::start(tempfile::tempdir().expect("dir"), &command, 80, 24);
+    app.see("for shortcuts");
+    app.keys("\x16");
+    app.see("once the agent has started");
+    assert!(!app.text().contains("does not take images"));
+}

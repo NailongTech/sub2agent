@@ -116,6 +116,10 @@ fn draw_status(app: &App, frame: &mut Frame<'_>, rest: &mut Rect, now: Instant) 
         format!("{}m {}s", seconds / 60, seconds % 60)
     };
     let (text, note) = match (app.stage, app.phase()) {
+        _ if app.shell_running() => (
+            "Running command…".to_string(),
+            format!("{time} · esc to stop"),
+        ),
         (Stage::Connecting, _) => {
             let name = cut(&one_line(&app.agent_name()), 40);
             (format!("Starting {name}…"), time)
@@ -218,16 +222,26 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .cloned()
         .collect();
     let text = app.composer.editor.text();
-    let known = menu::highlight(app.session.as_ref(), text);
+    let shell = app.composer.shell;
+    let (mark, mark_style) = if shell {
+        ("! ", theme::SHELL)
+    } else {
+        ("❯ ", theme::ACCENT)
+    };
+    let known = if shell {
+        None
+    } else {
+        menu::highlight(app.session.as_ref(), text)
+    };
     let name = known.as_ref().map_or(0, |(length, _)| *length);
     let mut lines: Vec<_> = ranges
         .into_iter()
         .enumerate()
         .map(|(index, range)| {
-            let lead = if scroll + index == 0 { "❯ " } else { "  " };
+            let lead = if scroll + index == 0 { mark } else { "  " };
             let split = name.clamp(range.start, range.end);
             Line::from(vec![
-                Span::styled(lead, theme::ACCENT),
+                Span::styled(lead, mark_style),
                 Span::styled(text[range.start..split].to_string(), theme::ASK),
                 Span::raw(text[split..range.end].to_string()),
             ])
@@ -241,7 +255,12 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         let room = area.width.saturating_sub(used);
         line.push_span(Span::styled(cut(&one_line(&hint), room), theme::DIM));
     }
-    if text.is_empty() && app.blocks().is_empty() && app.stage != Stage::Failed {
+    if text.is_empty() && shell {
+        lines = vec![Line::from(vec![
+            Span::styled(mark, mark_style),
+            Span::styled("Run a command in this folder", theme::DIM),
+        ])];
+    } else if text.is_empty() && app.blocks().is_empty() && app.stage != Stage::Failed {
         lines = vec![Line::from(vec![
             Span::styled("❯ ", theme::ACCENT),
             Span::styled("Type a message and press enter", theme::DIM),
@@ -316,22 +335,32 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-const SHORTCUTS: [(&str, &str); 15] = [
+const SHORTCUTS: [(&str, &str); 22] = [
     ("enter", "send, or queue while the agent works"),
+    (
+        "ctrl+enter, ctrl+x ctrl+s",
+        "send now, interrupting the agent",
+    ),
     ("shift+enter, ctrl+j, \\ enter", "new line"),
     ("/", "commands; ↑ / ↓ and enter choose, tab completes"),
+    ("!", "shell mode: run a command here"),
     ("esc", "stop the agent; twice: clear the text"),
-    ("↑ / ↓", "take back a queued message; history"),
+    ("↑ / ↓", "take back queued messages; history"),
+    ("ctrl+s", "stash the prompt, or bring it back"),
+    ("ctrl+g, ctrl+x ctrl+e", "edit the prompt in $EDITOR"),
+    ("ctrl+v", "paste an image"),
+    ("alt+p", "choose a model, keeping the prompt"),
     ("shift+tab", "change the mode"),
     ("ctrl+o", "fold or unfold all; click for one"),
     ("pgup / pgdn, wheel", "scroll"),
     ("ctrl+home / ctrl+end", "top / newest output"),
-    ("ctrl+z / alt+z", "undo / redo"),
+    ("ctrl+_ / alt+z", "undo / redo"),
+    ("ctrl+z", "suspend; fg comes back"),
     (
         "ctrl+w / ctrl+u / ctrl+k",
         "delete word / to start / to end",
     ),
-    ("ctrl+y", "insert what was deleted"),
+    ("ctrl+y, alt+y", "insert what was deleted; older"),
     ("ctrl+l", "redraw"),
     ("shift+mouse", "select text"),
     ("ctrl+c or ctrl+d twice", "quit"),
@@ -364,6 +393,8 @@ fn draw_footer(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
             ),
             theme::DIM,
         )
+    } else if app.composer.shell {
+        Span::styled("! for shell mode · esc to leave", theme::SHELL)
     } else {
         Span::styled("? for shortcuts", theme::DIM)
     };

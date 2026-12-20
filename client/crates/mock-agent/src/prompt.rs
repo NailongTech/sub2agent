@@ -130,12 +130,14 @@ fn auto_approve(session: &Session) -> bool {
     option_on || mode_on
 }
 
-/// The prompt's text blocks, joined by newlines.
+/// The prompt's text blocks, joined by newlines; an image shows as its
+/// type, so tests can see that it came.
 pub fn prompt_text(prompt: &[acp::ContentBlock]) -> String {
     prompt
         .iter()
         .filter_map(|block| match block {
-            acp::ContentBlock::Text(text) => Some(text.text.as_str()),
+            acp::ContentBlock::Text(text) => Some(text.text.clone()),
+            acp::ContentBlock::Image(image) => Some(format!("[{} image]", image.mime_type)),
             _ => None,
         })
         .collect::<Vec<_>>()
