@@ -1,0 +1,257 @@
+//! The client's `config.toml` (mode 0600), shared with the Go client: both
+//! read and write the same file.
+//!
+//! Stricter than Go on files it would misread: a key given twice in different
+//! case (`shell` and `Shell`; Go picks one at random) and an `env` that is
+//! not a table (Go drops it) are errors.
+
+mod duration;
+mod error;
+mod file;
+mod read;
+mod write;
+
+pub use error::ConfigError;
+pub use file::{
+    default_client_path, load_client, load_client_with, read_client_file, update_client,
+    write_client,
+};
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use crate::secret::Secret;
+
+/// The client configuration. Unset keys have the values of `default()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConfig {
+    pub server: String,
+    /// `SUB2AGENT_TOKEN` overrides it.
+    pub token: Secret,
+    pub default_agent: String,
+    /// "pty" or "acp"; not checked, as in Go.
+    pub default_mode: String,
+    pub policy: PolicyConfig,
+    pub tools: ToolsConfig,
+    pub project: ProjectConfig,
+    pub transcript: TranscriptConfig,
+    pub terminal: TerminalConfig,
+    /// The agents Local Host runs on this machine.
+    pub local: LocalConfig,
+    /// How often to ping the server, as a Go duration; see
+    /// [`ClientConfig::keepalive_interval`].
+    pub keepalive: String,
+}
+
+/// The client's local gate. It asks nobody: the harness asks before a tool
+/// runs, and these rules hold whatever the server sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub shell: ShellPolicy,
+    pub deny_paths: Vec<String>,
+    pub add_dirs: Vec<String>,
+}
+
+/// A setting with a fixed set of words. Another word is an error, never read
+/// as a default.
+macro_rules! word_enum {
+    ($(#[$meta:meta])* $name:ident, $what:literal, { $($(#[$vmeta:meta])* $variant:ident = $text:literal),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &[Self] = &[$(Self::$variant),*];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)*
+                }
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = ConfigError;
+
+            fn from_str(text: &str) -> Result<Self, ConfigError> {
+                Self::ALL.iter().copied().find(|v| v.as_str() == text).ok_or_else(|| {
+                    let want: Vec<_> = Self::ALL.iter().map(|v| v.as_str()).collect();
+                    ConfigError::Invalid(format!("{} = {text:?}: want one of {want:?}", $what))
+                })
+            }
+        }
+    };
+}
+
+word_enum! {
+    ShellPolicy, "policy.shell", {
+        Allow = "allow",
+        /// Refuses every shell command the agent sends.
+        Deny = "deny",
+    }
+}
+
+word_enum! {
+    /// Local echo prediction.
+    Predict, "terminal.predict", {
+        /// Only while the echo round trip is slow.
+        Adaptive = "adaptive",
+        Always = "always",
+        /// The remote PTY passes through untouched.
+        Never = "never",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolsConfig {
+    /// "auto", "claude", "codex", "gemini", "pi" or "generic".
+    pub profile: String,
+    pub bridge_local_mcp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub sync_instructions: bool,
+    pub sync_skills: bool,
+    pub sync_safe_settings: bool,
+    pub run_local_hooks: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptConfig {
+    pub mirror_local: bool,
+    pub rewrite_tool_names: bool,
+    /// The base64 transcript key `sub login` derives from the portal
+    /// password; empty: no cloud sync.
+    pub key: Secret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalConfig {
+    pub predict: Predict,
+}
+
+/// Local agents. An entry whose id names a built-in agent replaces it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalConfig {
+    pub agents: Vec<LocalAgent>,
+}
+
+/// An ACP agent Local Host starts with the user's own login.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalAgent {
+    pub id: String,
+    pub name: String,
+    /// The program and its arguments. It speaks ACP on stdio, or codex's
+    /// app-server protocol when `translate` is "codex".
+    pub command: Vec<String>,
+    /// Secret because API keys are passed this way.
+    pub env: BTreeMap<String, Secret>,
+    pub translate: String,
+    /// Prompt content accepted beyond text: "image", "audio",
+    /// "embedded_context".
+    pub prompt: Vec<String>,
+    pub disabled: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            server: "ws://127.0.0.1:8443/v1/session".into(),
+            token: Secret::default(),
+            default_agent: "claude".into(),
+            default_mode: "pty".into(),
+            policy: PolicyConfig {
+                shell: ShellPolicy::Allow,
+                deny_paths: ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/sub2agent"]
+                    .map(String::from)
+                    .into(),
+                add_dirs: Vec::new(),
+            },
+            tools: ToolsConfig {
+                profile: "auto".into(),
+                bridge_local_mcp: true,
+            },
+            project: ProjectConfig {
+                sync_instructions: true,
+                sync_skills: true,
+                sync_safe_settings: true,
+                run_local_hooks: true,
+            },
+            transcript: TranscriptConfig {
+                mirror_local: true,
+                rewrite_tool_names: true,
+                key: Secret::default(),
+            },
+            terminal: TerminalConfig {
+                predict: Predict::Adaptive,
+            },
+            local: LocalConfig::default(),
+            keepalive: String::new(),
+        }
+    }
+}
+
+impl ClientConfig {
+    /// Checks what the types do not. Loading and every writer use it, so a
+    /// value that would not load is never written.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut seen = BTreeSet::new();
+        for (i, agent) in self.local.agents.iter().enumerate() {
+            let id = &agent.id;
+            let bad = |why: String| Err(ConfigError::Invalid(format!("[[local.agents]] {why}")));
+            if !valid_agent_id(id) {
+                return bad(format!(
+                    "#{}: id {id:?}: want letters, digits, '-' or '_'",
+                    i + 1
+                ));
+            }
+            if !seen.insert(id) {
+                return bad(format!("id {id:?} appears twice"));
+            }
+            if !agent.disabled && agent.command.is_empty() {
+                return bad(format!("{id}: command is empty"));
+            }
+            if !matches!(agent.translate.as_str(), "" | "codex") {
+                return bad(format!(
+                    "{id}: translate = {:?}: want \"\" or \"codex\"",
+                    agent.translate
+                ));
+            }
+            for p in &agent.prompt {
+                if !matches!(p.as_str(), "image" | "audio" | "embedded_context") {
+                    return bad(format!(
+                        "{id}: prompt {p:?}: want image, audio or embedded_context"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The ping interval: `keepalive`, or 20s when it is empty or not a
+    /// positive duration. A connection silent for three of them is dead.
+    pub fn keepalive_interval(&self) -> Duration {
+        duration::parse_positive(&self.keepalive).unwrap_or(Duration::from_secs(20))
+    }
+}
+
+fn valid_agent_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Checks a keepalive setting before it is written: empty (the default) or a
+/// positive Go duration such as "20s".
+pub fn valid_keepalive(text: &str) -> Result<(), ConfigError> {
+    if text.is_empty() || duration::parse_positive(text).is_some() {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(format!(
+        "keepalive = {text:?}: want a positive duration such as \"20s\""
+    )))
+}
