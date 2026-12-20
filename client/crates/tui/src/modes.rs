@@ -3,6 +3,15 @@
 use acp_client::schema as acp;
 use sub_core::Session;
 
+/// Modes of known agents that run everything without asking. Shift+Tab must
+/// not switch one on in passing, with a turn running.
+const WITHOUT_APPROVALS: &[&str] = &[
+    "bypassPermissions",
+    "full-access",
+    "agent-full-access",
+    "yolo",
+];
+
 /// How the agent wants its mode to be set.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
@@ -68,8 +77,13 @@ impl Switch {
     pub fn cycle(&mut self, modes: &Modes) {
         let shown = self.wanted.as_ref().unwrap_or(&modes.current);
         let at = modes.options.iter().position(|(id, _)| id == shown);
-        let next = at.map_or(0, |at| (at + 1) % modes.options.len());
-        self.wanted = modes.options.get(next).map(|(id, _)| id.clone());
+        let (before, after) = modes.options.split_at(at.map_or(0, |at| at + 1));
+        self.wanted = after
+            .iter()
+            .chain(before)
+            .map(|(id, _)| id)
+            .find(|id| !WITHOUT_APPROVALS.contains(&id.as_str()))
+            .cloned();
     }
 
     /// The change to ask the agent for now. One at a time, so that quick
@@ -158,6 +172,34 @@ mod tests {
         s.answered(true);
         assert_eq!(s.shown(&modes("c")), Some(("C", true)));
         assert_eq!(s.request(&modes("c")), None);
+    }
+
+    #[test]
+    fn cycling_never_passes_a_mode_without_approvals() {
+        for id in [
+            "bypassPermissions",
+            "full-access",
+            "agent-full-access",
+            "yolo",
+        ] {
+            let mut modes = modes("a");
+            modes.options[1].0 = id.to_string();
+            let mut s = Switch::default();
+            s.cycle(&modes);
+            assert_eq!(s.request(&modes).as_deref(), Some("c"), "{id}");
+            // An agent already in such a mode can be taken out of it.
+            modes.current = id.to_string();
+            let mut s = Switch::default();
+            s.cycle(&modes);
+            assert_eq!(s.request(&modes).as_deref(), Some("c"), "{id}");
+        }
+        // Nothing else to go to.
+        let mut modes = modes("a");
+        modes.options.truncate(2);
+        modes.options[1].0 = "yolo".to_string();
+        let mut s = Switch::default();
+        s.cycle(&modes);
+        assert_eq!(s.request(&modes), None);
     }
 
     #[test]

@@ -313,3 +313,17 @@ fn plain_keeps_lines() {
     );
     assert!(plain_rows("", 80, &Theme::dark()).is_empty());
 }
+
+/// Edit tools send fragments, whose last line has no line end.
+#[test]
+fn text_after_a_last_line_without_line_end_leaves_that_line_unchanged() {
+    for (old, new) in [("a", "a\nb"), ("a", "a\nb\n"), ("a\n", "a\nb")] {
+        let rows: Vec<String> = sub_render::diff("x", Some(old), new, 40)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_string())
+            .collect();
+        assert_eq!(rows, ["1   a", "2 + b"], "{old:?} -> {new:?}");
+    }
+    // Where it is the only change, it shows.
+    assert_eq!(sub_render::diff("x", Some("a"), "a\n", 80).len(), 2);
+}

@@ -23,7 +23,18 @@ const MAX_WORDS: usize = 400;
 /// Renders a file change with line numbers; `old` is `None` for a new file.
 /// `path` only selects the highlighting; it is not shown.
 pub fn diff_rows(path: &str, old: Option<&str>, new: &str, width: u16, theme: &Theme) -> Vec<Row> {
-    let old: Vec<&str> = old.unwrap_or("").split_inclusive('\n').collect();
+    let old = old.unwrap_or("");
+    let ended = |text: &str| text.is_empty() || text.ends_with('\n');
+    let full = |text: &str| format!("{text}{}", if ended(text) { "" } else { "\n" });
+    let (full_old, full_new) = (full(old), full(new));
+    // Agents send fragments without a last line end. It says nothing about
+    // that line, unless it is all that changed.
+    let (old, new) = if full_old == full_new {
+        (old, new)
+    } else {
+        (full_old.as_str(), full_new.as_str())
+    };
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
     let new: Vec<&str> = new.split_inclusive('\n').collect();
     // The raw lines are compared, so a change that only touches line ends or
     // invisible characters still shows up.
