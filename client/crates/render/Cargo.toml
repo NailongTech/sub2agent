@@ -1,0 +1,17 @@
+[package]
+name = "sub-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pulldown-cmark = { workspace = true }
+ratatui = { workspace = true }
+similar = { workspace = true }
+syntect = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }

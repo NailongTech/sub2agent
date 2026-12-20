@@ -1,0 +1,21 @@
+[package]
+name = "sub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+acp-client = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+sub-tui = { workspace = true }
+tokio = { workspace = true }
+
+# Installed as sub-next until it replaces the Go client (dev-docs/plan-tui.md §7 T5).
+[[bin]]
+name = "sub-next"
+path = "src/main.rs"
