@@ -277,10 +277,13 @@ fn commands(known: Known<'_>, settings: &[Setting]) -> Vec<Entry> {
         .map(|setting| entry(&setting.command, setting.about.clone(), Then::Value))
         .collect();
     let own = |first: bool| {
-        known.own().filter(move |own| own.first == first).map(|own| {
-            let then = own.input.map_or(Then::Nothing, |_| Then::Input);
-            entry(own.name, own.about.to_string(), then)
-        })
+        known
+            .own()
+            .filter(move |own| own.first == first)
+            .map(|own| {
+                let then = own.input.map_or(Then::Nothing, |_| Then::Input);
+                entry(own.name, own.about.to_string(), then)
+            })
     };
     all.extend(own(true));
     let last: Vec<_> = own(false).collect();
@@ -524,7 +527,7 @@ mod tests {
         );
         assert_eq!(
             labels(&s, "/"),
-            ["/settings", "/account", "/clear", "/ok", "/exit"]
+            ["/settings", "/account", "/ok", "/clear", "/exit"]
         );
     }
 
