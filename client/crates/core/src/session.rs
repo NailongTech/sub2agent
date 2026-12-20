@@ -1,0 +1,825 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use acp_client::{
+    AcpError, AgentEvent, LoadId, MaybeUndefined, PendingRequestId, PromptId, schema as acp,
+};
+
+use crate::content::{block_text, can_show, elicitation_session, error_text, exit_text};
+use crate::tools::{self, ToolSlot};
+use crate::{Block, BlockId, BlockKind, Effect, Interaction, NoticeLevel, Phase, ToolCall};
+
+/// The state of one conversation. See the crate documentation for the order
+/// in which the UI must call it.
+#[derive(Debug, PartialEq)]
+pub struct Session {
+    session_id: acp::SessionId,
+    blocks: Vec<Block>,
+    phase: Phase,
+    interactions: Vec<Interaction>,
+    queue: Vec<String>,
+
+    /// The running prompt, once the UI reported its id.
+    prompt: Option<PromptId>,
+    /// The running history load.
+    loading: Option<LoadId>,
+    /// Text stream in the last block; `None` if the last block is no text.
+    stream: Option<Stream>,
+    /// The message sent in this turn, which the agent may send back.
+    echo: Option<Echo>,
+    /// First block of the current turn.
+    turn_start: usize,
+    /// The current turn's plan.
+    plan: Option<usize>,
+    tools: HashMap<acp::ToolCallId, ToolSlot>,
+    /// Compactions shown, by id: block index and whether it still runs.
+    compactions: BTreeMap<String, (usize, bool)>,
+    /// Requests that were answered or withdrawn. A withdrawal can overtake
+    /// its request, so ids are kept even if the request was never seen.
+    settled: BTreeSet<PendingRequestId>,
+    /// Links the user agreed to open whose completion is not reported yet.
+    opened_links: BTreeSet<String>,
+
+    title: Option<String>,
+    updated_at: Option<String>,
+    usage: Option<acp::UsageUpdate>,
+    modes: Vec<acp::SessionMode>,
+    current_mode: Option<acp::SessionModeId>,
+    config_options: Vec<acp::SessionConfigOption>,
+    commands: Vec<acp::AvailableCommand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Voice {
+    User,
+    Agent,
+    Thought,
+}
+
+#[derive(Debug, PartialEq)]
+struct Stream {
+    voice: Voice,
+    message_id: Option<acp::MessageId>,
+    open: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Echo {
+    text: String,
+    /// How many bytes of `text` the agent has sent back.
+    seen: usize,
+}
+
+impl Session {
+    pub fn new(session_id: acp::SessionId) -> Self {
+        Self {
+            session_id,
+            blocks: Vec::new(),
+            phase: Phase::Idle,
+            interactions: Vec::new(),
+            queue: Vec::new(),
+            prompt: None,
+            loading: None,
+            stream: None,
+            echo: None,
+            turn_start: 0,
+            plan: None,
+            tools: HashMap::new(),
+            compactions: BTreeMap::new(),
+            settled: BTreeSet::new(),
+            opened_links: BTreeSet::new(),
+            title: None,
+            updated_at: None,
+            usage: None,
+            modes: Vec::new(),
+            current_mode: None,
+            config_options: Vec::new(),
+            commands: Vec::new(),
+        }
+    }
+
+    pub fn session_id(&self) -> &acp::SessionId {
+        &self.session_id
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The question to show now; the next one follows once it is answered.
+    pub fn interaction(&self) -> Option<&Interaction> {
+        self.interactions.first()
+    }
+
+    /// Every open question, oldest first.
+    pub fn interactions(&self) -> &[Interaction] {
+        &self.interactions
+    }
+
+    /// Messages waiting for the running turn (or history load) to end. After
+    /// the agent exited they stay here so that the text is not lost.
+    pub fn queue(&self) -> &[String] {
+        &self.queue
+    }
+
+    /// Queued messages wait for the user, because the last turn did not end
+    /// normally. [`Session::resume_queue`] continues.
+    pub fn queue_paused(&self) -> bool {
+        self.phase == Phase::Idle && self.loading.is_none() && !self.queue.is_empty()
+    }
+
+    /// Whether `session/load` still replays the history. Messages submitted
+    /// meanwhile are queued.
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// ISO 8601 time of the last activity, as the agent reported it.
+    pub fn updated_at(&self) -> Option<&str> {
+        self.updated_at.as_deref()
+    }
+
+    /// Context use and cost; `None` until the agent reports them.
+    pub fn usage(&self) -> Option<&acp::UsageUpdate> {
+        self.usage.as_ref()
+    }
+
+    pub fn modes(&self) -> &[acp::SessionMode] {
+        &self.modes
+    }
+
+    pub fn current_mode(&self) -> Option<&acp::SessionModeId> {
+        self.current_mode.as_ref()
+    }
+
+    pub fn config_options(&self) -> &[acp::SessionConfigOption] {
+        &self.config_options
+    }
+
+    pub fn commands(&self) -> &[acp::AvailableCommand] {
+        &self.commands
+    }
+
+    /// Takes over the modes from a `session/new` or `session/resume` response.
+    pub fn set_modes(&mut self, modes: acp::SessionModeState) {
+        self.modes = modes.available_modes;
+        self.current_mode = Some(modes.current_mode_id);
+    }
+
+    /// Records a successful `session/set_mode`.
+    pub fn set_current_mode(&mut self, mode: acp::SessionModeId) {
+        self.current_mode = Some(mode);
+    }
+
+    /// Takes over the options from a `session/new`, `session/resume` or
+    /// `session/set_config_option` response.
+    pub fn set_config_options(&mut self, options: Vec<acp::SessionConfigOption>) {
+        self.config_options = options;
+    }
+
+    /// Shows a message of the client itself.
+    pub fn notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        self.push(BlockKind::Notice {
+            level,
+            text: text.into(),
+        });
+    }
+
+    /// Takes the newest queued message back for editing.
+    pub fn unqueue(&mut self) -> Option<String> {
+        self.queue.pop()
+    }
+
+    /// Sends the oldest queued message of a paused queue; the others follow
+    /// as turns end.
+    #[must_use]
+    pub fn resume_queue(&mut self) -> Vec<Effect> {
+        if self.queue_paused() {
+            let text = self.queue.remove(0);
+            self.send(text)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Sends `text`, or queues it while a turn or history load runs. With a
+    /// paused queue, `text` goes first and the queue follows after it.
+    #[must_use]
+    pub fn submit(&mut self, text: String) -> Vec<Effect> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        if self.phase == Phase::Idle && self.loading.is_none() {
+            self.send(text)
+        } else {
+            self.queue.push(text);
+            Vec::new()
+        }
+    }
+
+    pub fn prompt_sent(&mut self, id: PromptId) {
+        if self.awaits_prompt_id() {
+            self.prompt = Some(id);
+        }
+    }
+
+    pub fn prompt_failed(&mut self, message: &str) {
+        if self.awaits_prompt_id() {
+            self.end_turn(true);
+            self.notice(
+                NoticeLevel::Error,
+                format!("The message could not be sent: {message}"),
+            );
+        }
+    }
+
+    /// Reports the `session/load` call whose replay follows.
+    pub fn load_started(&mut self, id: LoadId) {
+        if self.phase == Phase::Idle {
+            self.loading = Some(id);
+        }
+    }
+
+    /// Cancels the running turn; a second call changes nothing.
+    ///
+    /// Its open questions disappear: the connection answers them as cancelled.
+    #[must_use]
+    pub fn cancel(&mut self) -> Vec<Effect> {
+        if self.phase != Phase::Running {
+            return Vec::new();
+        }
+        self.phase = Phase::Cancelling;
+        let settled = &mut self.settled;
+        self.interactions.retain(|interaction| {
+            // Questions about another request outlive the turn.
+            let keep = matches!(interaction, Interaction::Elicitation { request, .. }
+                if elicitation_session(request).is_none());
+            if !keep {
+                settled.insert(interaction_id(interaction));
+            }
+            keep
+        });
+        vec![Effect::Cancel]
+    }
+
+    /// Answers the permission request `id`; `None` cancels it. An option the
+    /// agent did not offer, or a request already gone, sends nothing.
+    #[must_use]
+    pub fn answer_permission(
+        &mut self,
+        id: PendingRequestId,
+        option: Option<&acp::PermissionOptionId>,
+    ) -> Vec<Effect> {
+        let Some(index) = self.interactions.iter().position(|interaction| {
+            matches!(interaction, Interaction::Permission { id: open, request }
+            if *open == id && option.is_none_or(|option| {
+                request.options.iter().any(|offered| offered.option_id == *option)
+            }))
+        }) else {
+            return Vec::new();
+        };
+        self.interactions.remove(index);
+        self.settled.insert(id);
+        let outcome = match option {
+            Some(option) => acp::RequestPermissionOutcome::Selected(
+                acp::SelectedPermissionOutcome::new(option.clone()),
+            ),
+            None => acp::RequestPermissionOutcome::Cancelled,
+        };
+        vec![Effect::AnswerPermission { id, outcome }]
+    }
+
+    /// Answers the question `id`; one already gone sends nothing.
+    #[must_use]
+    pub fn answer_elicitation(
+        &mut self,
+        id: PendingRequestId,
+        response: acp::CreateElicitationResponse,
+    ) -> Vec<Effect> {
+        let Some(index) = self.interactions.iter().position(
+            |interaction| matches!(interaction, Interaction::Elicitation { id: open, .. } if *open == id),
+        ) else {
+            return Vec::new();
+        };
+        let interaction = self.interactions.remove(index);
+        self.settled.insert(id);
+        if let Interaction::Elicitation { request, .. } = interaction
+            && let acp::ElicitationMode::Url(url) = request.mode
+            && matches!(response.action, acp::ElicitationAction::Accept(_))
+        {
+            self.opened_links.insert(url.elicitation_id.0.to_string());
+        }
+        vec![Effect::AnswerElicitation { id, response }]
+    }
+
+    /// Applies one agent event. Events of other sessions change nothing.
+    #[must_use]
+    pub fn apply(&mut self, event: AgentEvent) -> Vec<Effect> {
+        if self.phase == Phase::Exited {
+            return Vec::new();
+        }
+        match event {
+            AgentEvent::SessionUpdate(notification) => {
+                if notification.session_id == self.session_id {
+                    self.update(notification.update);
+                }
+                Vec::new()
+            }
+            AgentEvent::PermissionRequested { id, request } => self.permission(id, request),
+            AgentEvent::ElicitationRequested { id, request } => self.elicitation(id, request),
+            AgentEvent::ElicitationCompleted(done) => {
+                if self.opened_links.remove(done.elicitation_id.0.as_ref()) {
+                    self.notice(NoticeLevel::Info, "The step in the browser is complete.");
+                }
+                Vec::new()
+            }
+            AgentEvent::PendingRequestResolved { id } => {
+                self.settled.insert(id);
+                self.interactions
+                    .retain(|interaction| interaction_id(interaction) != id);
+                Vec::new()
+            }
+            AgentEvent::PromptFinished {
+                session_id,
+                prompt_id,
+                result,
+            } => {
+                if session_id == self.session_id && self.prompt == Some(prompt_id) {
+                    self.prompt_finished(result.map(|response| response.stop_reason))
+                } else {
+                    Vec::new()
+                }
+            }
+            AgentEvent::LoadFinished {
+                session_id,
+                load_id,
+                result,
+            } => {
+                if session_id == self.session_id && self.loading == Some(load_id) {
+                    self.load_finished(result)
+                } else {
+                    Vec::new()
+                }
+            }
+            AgentEvent::Exited { reason, stderr } => {
+                self.end_turn(true);
+                self.phase = Phase::Exited;
+                self.loading = None;
+                self.interactions.clear();
+                self.notice(NoticeLevel::Error, exit_text(&reason, &stderr));
+                Vec::new()
+            }
+        }
+    }
+
+    fn send(&mut self, text: String) -> Vec<Effect> {
+        self.turn_start = self.push(BlockKind::User(text.clone()));
+        self.plan = None;
+        self.phase = Phase::Running;
+        self.prompt = None;
+        self.echo = Some(Echo {
+            text: text.clone(),
+            seen: 0,
+        });
+        vec![Effect::Prompt(text)]
+    }
+
+    fn turn_active(&self) -> bool {
+        matches!(self.phase, Phase::Running | Phase::Cancelling)
+    }
+
+    fn awaits_prompt_id(&self) -> bool {
+        self.turn_active() && self.prompt.is_none()
+    }
+
+    fn prompt_finished(&mut self, result: Result<acp::StopReason, AcpError>) -> Vec<Effect> {
+        let cancelling = self.phase == Phase::Cancelling;
+        let notice = match &result {
+            Ok(acp::StopReason::EndTurn) => None,
+            Ok(acp::StopReason::Cancelled) => Some((NoticeLevel::Info, "Interrupted.".into())),
+            Ok(acp::StopReason::MaxTokens) => Some((
+                NoticeLevel::Warning,
+                "The agent stopped: the token limit was reached.".into(),
+            )),
+            Ok(acp::StopReason::MaxTurnRequests) => Some((
+                NoticeLevel::Warning,
+                "The agent stopped: the limit of requests per turn was reached.".into(),
+            )),
+            Ok(acp::StopReason::Refusal) => Some((
+                NoticeLevel::Warning,
+                "The agent refused to continue.".into(),
+            )),
+            Ok(_) => Some((
+                NoticeLevel::Warning,
+                "The agent stopped for an unknown reason.".into(),
+            )),
+            Err(err) if cancelling && err.code == AcpError::REQUEST_CANCELLED => {
+                Some((NoticeLevel::Info, "Interrupted.".into()))
+            }
+            Err(err) => Some((NoticeLevel::Error, error_text(err))),
+        };
+        self.end_turn(cancelling || matches!(result, Err(_) | Ok(acp::StopReason::Cancelled)));
+        if let Some((level, text)) = notice {
+            self.notice(level, text);
+        }
+        // Anything but a normal end may change what the user wants to say next.
+        if !cancelling && matches!(result, Ok(acp::StopReason::EndTurn)) {
+            self.resume_queue()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Back to idle. An `aborted` turn also stops what it left running.
+    fn end_turn(&mut self, aborted: bool) {
+        self.close_stream();
+        if aborted {
+            for block in &mut self.blocks[self.turn_start..] {
+                if let BlockKind::Tool(tool) = &mut block.kind
+                    && !tools::is_finished(tool.status)
+                {
+                    // The protocol has no status for "cancelled".
+                    tool.status = acp::ToolCallStatus::Failed;
+                    block.rev += 1;
+                }
+            }
+            for (index, running) in self.compactions.values_mut() {
+                if std::mem::take(running) {
+                    set_notice(
+                        &mut self.blocks[*index],
+                        NoticeLevel::Info,
+                        COMPACTION_CANCELLED.into(),
+                    );
+                }
+            }
+        }
+        self.phase = Phase::Idle;
+        self.prompt = None;
+        self.echo = None;
+    }
+
+    fn load_finished(&mut self, result: Result<acp::LoadSessionResponse, AcpError>) -> Vec<Effect> {
+        self.loading = None;
+        self.close_stream();
+        match result {
+            Ok(response) => {
+                if let Some(modes) = response.modes {
+                    self.set_modes(modes);
+                }
+                if let Some(options) = response.config_options {
+                    self.set_config_options(options);
+                }
+                self.resume_queue()
+            }
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("The history could not be loaded: {}", error_text(&err)),
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn update(&mut self, update: acp::SessionUpdate) {
+        match update {
+            acp::SessionUpdate::UserMessageChunk(chunk) => self.user_chunk(chunk),
+            acp::SessionUpdate::AgentMessageChunk(chunk) => {
+                self.append(Voice::Agent, chunk.message_id, block_text(chunk.content));
+            }
+            acp::SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.append(Voice::Thought, chunk.message_id, block_text(chunk.content));
+            }
+            acp::SessionUpdate::ToolCall(call) => self.tool_call(call),
+            acp::SessionUpdate::ToolCallUpdate(update) => self.tool_update(update),
+            acp::SessionUpdate::Plan(plan) => self.plan(plan.entries),
+            acp::SessionUpdate::Notice(notice) => {
+                let level = match notice.severity {
+                    acp::NoticeSeverity::Warning => NoticeLevel::Warning,
+                    acp::NoticeSeverity::Error => NoticeLevel::Error,
+                    _ => NoticeLevel::Info,
+                };
+                let text = match notice.description {
+                    Some(description) => format!("{}\n{description}", notice.title),
+                    None => notice.title,
+                };
+                self.notice(level, text);
+            }
+            acp::SessionUpdate::CompactionUpdate(update) => self.compaction(update),
+            // The rest is state around the conversation. It may arrive in the
+            // middle of a message, which must not be split by it.
+            acp::SessionUpdate::AvailableCommandsUpdate(update) => {
+                self.commands = update.available_commands;
+            }
+            acp::SessionUpdate::CurrentModeUpdate(update) => {
+                self.current_mode = Some(update.current_mode_id);
+            }
+            acp::SessionUpdate::ConfigOptionUpdate(update) => {
+                self.config_options = update.config_options;
+            }
+            acp::SessionUpdate::SessionInfoUpdate(update) => {
+                patch(&mut self.title, update.title);
+                patch(&mut self.updated_at, update.updated_at);
+            }
+            acp::SessionUpdate::UsageUpdate(mut update) => {
+                // Not mentioning the cost does not make it unknown again.
+                if update.cost.is_none() {
+                    update.cost = self.usage.take().and_then(|usage| usage.cost);
+                }
+                self.usage = Some(update);
+            }
+            // CompactionSummaryChunk: the summary is the agent's working
+            // context, not part of the conversation. Others: unknown kinds.
+            _ => {}
+        }
+    }
+
+    /// Shows a user message, unless it is this turn's own one coming back.
+    fn user_chunk(&mut self, chunk: acp::ContentChunk) {
+        let mut text = block_text(chunk.content);
+        if let Some(echo) = &mut self.echo {
+            let rest = &echo.text[echo.seen..];
+            if rest.starts_with(&text) {
+                echo.seen += text.len();
+                // Starting over also covers an echo that is sent twice.
+                if echo.seen == echo.text.len() {
+                    echo.seen = 0;
+                }
+                return;
+            }
+            if text.trim() == rest.trim() {
+                echo.seen = 0;
+                return;
+            }
+            // A different message after all: show the part held back too.
+            text.insert_str(0, &echo.text[..echo.seen]);
+            echo.seen = 0;
+        }
+        self.append(Voice::User, chunk.message_id, text);
+    }
+
+    /// Appends to the open text block, or opens a new one.
+    fn append(&mut self, voice: Voice, message_id: Option<acp::MessageId>, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(stream) = &mut self.stream
+            && stream.voice == voice
+            && let Some(block) = self.blocks.last_mut()
+        {
+            let continues = match (&stream.message_id, &message_id) {
+                // Also after an earlier block changed in between.
+                (Some(current), Some(new)) => current == new,
+                _ => stream.open,
+            };
+            if continues {
+                match &mut block.kind {
+                    BlockKind::User(old) => old.push_str(&text),
+                    BlockKind::Agent { text: old, open }
+                    | BlockKind::Thought { text: old, open } => {
+                        old.push_str(&text);
+                        *open = true;
+                    }
+                    BlockKind::Tool(_) | BlockKind::Plan(_) | BlockKind::Notice { .. } => {}
+                }
+                block.rev += 1;
+                stream.open = true;
+                if stream.message_id.is_none() {
+                    stream.message_id = message_id;
+                }
+                return;
+            }
+        }
+        let index = self.push(match voice {
+            Voice::User => BlockKind::User(text),
+            Voice::Agent => BlockKind::Agent { text, open: true },
+            Voice::Thought => BlockKind::Thought { text, open: true },
+        });
+        // In a replayed history, user messages are what separates the turns.
+        if voice == Voice::User && !self.turn_active() {
+            self.turn_start = index;
+            self.plan = None;
+        }
+        self.stream = Some(Stream {
+            voice,
+            message_id,
+            open: true,
+        });
+    }
+
+    fn close_stream(&mut self) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        if std::mem::take(&mut stream.open)
+            && let Some(block) = self.blocks.last_mut()
+            && let BlockKind::Agent { open, .. } | BlockKind::Thought { open, .. } = &mut block.kind
+        {
+            *open = false;
+            block.rev += 1;
+        }
+    }
+
+    /// Adds a block, which ends the text before it. Returns its index.
+    fn push(&mut self, kind: BlockKind) -> usize {
+        self.close_stream();
+        self.stream = None;
+        let index = self.blocks.len();
+        self.blocks.push(Block {
+            id: BlockId(index as u64),
+            rev: 0,
+            kind,
+        });
+        index
+    }
+
+    fn tool_call(&mut self, call: acp::ToolCall) {
+        self.close_stream();
+        let id = call.tool_call_id.clone();
+        let mut slot = match self.tools.remove(&id) {
+            Some(slot) if !self.is_reused(&slot) => slot,
+            _ => self.new_tool(&id),
+        };
+        self.change_tool(slot.index, |tool| tools::merge_call(tool, &mut slot, call));
+        self.tools.insert(id, slot);
+    }
+
+    fn tool_update(&mut self, update: acp::ToolCallUpdate) {
+        self.close_stream();
+        let id = update.tool_call_id;
+        let mut slot = match self.tools.remove(&id) {
+            Some(slot) => slot,
+            None => self.new_tool(&id),
+        };
+        self.change_tool(slot.index, |tool| {
+            tools::merge_update(tool, &mut slot.titled, update.fields)
+        });
+        self.tools.insert(id, slot);
+    }
+
+    /// Some agents count tool calls from one in every turn. A finished call
+    /// of an earlier turn is history that a new call must not overwrite.
+    fn is_reused(&self, slot: &ToolSlot) -> bool {
+        slot.index < self.turn_start
+            && matches!(&self.blocks[slot.index].kind,
+                BlockKind::Tool(tool) if tools::is_finished(tool.status))
+    }
+
+    fn new_tool(&mut self, id: &acp::ToolCallId) -> ToolSlot {
+        ToolSlot {
+            index: self.push(BlockKind::Tool(Box::new(tools::unknown(id)))),
+            announced: false,
+            titled: false,
+        }
+    }
+
+    fn change_tool(&mut self, index: usize, change: impl FnOnce(&mut ToolCall) -> bool) {
+        let block = &mut self.blocks[index];
+        if let BlockKind::Tool(tool) = &mut block.kind
+            && change(tool)
+        {
+            block.rev += 1;
+        }
+    }
+
+    fn plan(&mut self, entries: Vec<acp::PlanEntry>) {
+        self.close_stream();
+        match self.plan {
+            Some(index) => {
+                let block = &mut self.blocks[index];
+                let kind = BlockKind::Plan(entries);
+                if block.kind != kind {
+                    block.kind = kind;
+                    block.rev += 1;
+                }
+            }
+            None if entries.is_empty() => {}
+            None => self.plan = Some(self.push(BlockKind::Plan(entries))),
+        }
+    }
+
+    fn compaction(&mut self, update: acp::CompactionUpdate) {
+        self.close_stream();
+        let running = update.status == acp::CompactionStatus::InProgress;
+        let (level, text) = match update.status {
+            acp::CompactionStatus::InProgress => (
+                NoticeLevel::Info,
+                "Compacting the conversation…".to_string(),
+            ),
+            acp::CompactionStatus::Completed => (
+                NoticeLevel::Info,
+                "The conversation was compacted.".to_string(),
+            ),
+            acp::CompactionStatus::Cancelled => (NoticeLevel::Info, COMPACTION_CANCELLED.into()),
+            acp::CompactionStatus::Failed => (
+                NoticeLevel::Warning,
+                match update.error {
+                    MaybeUndefined::Value(error) => format!("Compaction failed: {error}"),
+                    _ => "Compaction failed.".to_string(),
+                },
+            ),
+            // A status of a newer protocol: keep what is shown.
+            _ => return,
+        };
+        let id = update.compaction_id.0.to_string();
+        let index = match self.compactions.get(&id) {
+            Some((index, _)) => {
+                set_notice(&mut self.blocks[*index], level, text);
+                *index
+            }
+            None => self.push(BlockKind::Notice { level, text }),
+        };
+        self.compactions.insert(id, (index, running));
+    }
+
+    fn permission(
+        &mut self,
+        id: PendingRequestId,
+        request: acp::RequestPermissionRequest,
+    ) -> Vec<Effect> {
+        if request.session_id != self.session_id || !self.is_new_request(id) {
+            return Vec::new();
+        }
+        // The request may be the first to describe the call.
+        self.tool_update(request.tool_call.clone());
+        if self.phase == Phase::Cancelling {
+            self.settled.insert(id);
+            let outcome = acp::RequestPermissionOutcome::Cancelled;
+            return vec![Effect::AnswerPermission { id, outcome }];
+        }
+        self.interactions
+            .push(Interaction::Permission { id, request });
+        Vec::new()
+    }
+
+    fn elicitation(
+        &mut self,
+        id: PendingRequestId,
+        request: acp::CreateElicitationRequest,
+    ) -> Vec<Effect> {
+        let session = elicitation_session(&request);
+        if session.is_some_and(|session| *session != self.session_id) || !self.is_new_request(id) {
+            return Vec::new();
+        }
+        let refusal = if !can_show(&request) {
+            self.notice(
+                NoticeLevel::Warning,
+                format!(
+                    "A question of a type this client does not know was declined: {}",
+                    request.message
+                ),
+            );
+            acp::ElicitationAction::Decline
+        } else if session.is_some() && self.phase == Phase::Cancelling {
+            acp::ElicitationAction::Cancel
+        } else {
+            self.interactions
+                .push(Interaction::Elicitation { id, request });
+            return Vec::new();
+        };
+        self.settled.insert(id);
+        vec![Effect::AnswerElicitation {
+            id,
+            response: acp::CreateElicitationResponse::new(refusal),
+        }]
+    }
+
+    fn is_new_request(&self, id: PendingRequestId) -> bool {
+        !self.settled.contains(&id)
+            && !self
+                .interactions
+                .iter()
+                .any(|interaction| interaction_id(interaction) == id)
+    }
+}
+
+const COMPACTION_CANCELLED: &str = "Compaction was cancelled.";
+
+fn interaction_id(interaction: &Interaction) -> PendingRequestId {
+    match interaction {
+        Interaction::Permission { id, .. } | Interaction::Elicitation { id, .. } => *id,
+    }
+}
+
+fn set_notice(block: &mut Block, level: NoticeLevel, text: String) {
+    let kind = BlockKind::Notice { level, text };
+    if block.kind != kind {
+        block.kind = kind;
+        block.rev += 1;
+    }
+}
+
+fn patch(slot: &mut Option<String>, change: MaybeUndefined<String>) {
+    match change {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => *slot = None,
+        MaybeUndefined::Value(value) => *slot = Some(value),
+    }
+}
