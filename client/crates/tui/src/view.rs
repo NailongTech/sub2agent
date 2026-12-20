@@ -298,11 +298,10 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         return;
     }
     let rows = usize::from(area.height);
-    let scroll = app
-        .menu
-        .scroll
-        .min(entries.len() - rows)
-        .clamp((at + 1).saturating_sub(rows), at);
+    let scroll = app.menu.scroll.min(entries.len() - rows).clamp(
+        (at.min(entries.len() - 1) + 1).saturating_sub(rows),
+        at.min(entries.len() - 1),
+    );
     app.menu.scroll = scroll;
     app.places.menu = area;
 

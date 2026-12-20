@@ -89,10 +89,6 @@ impl Editor {
     }
 
     /// The byte offset of the cursor.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by completion and search, which come next")
-    )]
     pub fn position(&self) -> usize {
         self.cursor
     }

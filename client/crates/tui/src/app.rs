@@ -31,6 +31,7 @@ use crate::shell::Running;
 use crate::theme;
 use crate::transcript::Transcript;
 
+mod complete;
 mod input;
 pub use input::InputTask;
 
@@ -148,6 +149,8 @@ pub struct App {
     chord: bool,
     /// The draft that Alt+P put aside for the list of models.
     model_draft: Option<String>,
+    /// Files for `@` and the entries last found.
+    files: complete::Files,
 }
 
 impl App {
@@ -191,6 +194,7 @@ impl App {
             outside: None,
             chord: false,
             model_draft: None,
+            files: complete::Files::default(),
         }
     }
 
@@ -931,7 +935,9 @@ impl App {
             KeyCode::Enter if pasting => self.composer.editor.insert("\n"),
             KeyCode::Enter => {
                 if self.composer.editor.backslash_newline() {
-                } else if let Some((mut entries, at)) = self.menu_entries() {
+                } else if let Some((mut entries, at)) = self.menu_entries()
+                    && at < entries.len()
+                {
                     self.pick(entries.swap_remove(at), now);
                 } else {
                     self.send(now);
@@ -1047,8 +1053,13 @@ impl App {
         if self.composer.recalled() {
             return None;
         }
+        let text = self.composer.editor.text();
+        if self.composer.shell {
+            return self.completion();
+        }
         self.menu
-            .open(self.session.as_ref(), self.composer.editor.text())
+            .open(self.session.as_ref(), text)
+            .or_else(|| self.completion())
     }
 
     /// Moving and completing; true if the key was for the list.
@@ -1070,6 +1081,8 @@ impl App {
             Some(down) => {
                 let last = entries.len() - 1;
                 let next = match (down, at) {
+                    (true, menu::NONE) => 0,
+                    (false, menu::NONE) => last,
                     (true, at) if at == last => 0,
                     (true, at) => at + 1,
                     (false, 0) => last,
@@ -1078,9 +1091,14 @@ impl App {
                 self.menu.select(&entries[next]);
             }
             None => {
-                let text = match &entries[at].pick {
+                let text = match &entries[at.min(entries.len() - 1)].pick {
                     Pick::Command { name, .. } => format!("/{name} "),
                     Pick::Change(change) => format!("/{} {}", change.command, change.value),
+                    Pick::Insert { range, text, drill } => {
+                        let text = drill.clone().unwrap_or_else(|| format!("{text} "));
+                        self.composer.editor.replace(range.clone(), &text);
+                        return true;
+                    }
                 };
                 self.composer.editor.set_text(&text);
             }
@@ -1111,6 +1129,9 @@ impl App {
                 self.composer.editor.set_text(&text);
                 let _ = self.composer.submit();
                 self.change(change);
+            }
+            Pick::Insert { range, text, .. } => {
+                self.composer.editor.replace(range, &format!("{text} "));
             }
         }
     }

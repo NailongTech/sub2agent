@@ -279,3 +279,73 @@ fn an_image_pasted_while_the_agent_starts_is_not_refused_as_unsupported() {
     app.see("once the agent has started");
     assert!(!app.text().contains("does not take images"));
 }
+
+#[test]
+fn at_completes_paths_that_git_does_not_ignore() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/deep dir")).expect("dirs");
+    std::fs::create_dir_all(root.join("build")).expect("dirs");
+    std::fs::write(root.join("src/main.rs"), "").expect("file");
+    std::fs::write(root.join("src/deep dir/inner.rs"), "").expect("file");
+    std::fs::write(root.join("build/main.o"), "").expect("file");
+    std::fs::write(root.join(".gitignore"), "build/\n").expect("ignore");
+    let mut app = App::mock_in(dir, Value::Null, &[]);
+    app.see("for shortcuts");
+    app.keys("read @mai");
+    app.see("src/main.rs");
+    assert!(!app.text().contains("main.o"), "{}", app.text());
+    app.keys("\r");
+    app.until("the mention", |s| cursor_row(s) == "❯ read @src/main.rs");
+    // A folder opens with Tab; a name with a space is quoted.
+    app.keys("and @deep");
+    app.see("src/deep dir/");
+    app.keys("\t");
+    app.until("the folder", |s| {
+        cursor_row(s).ends_with("@\"src/deep dir/")
+    });
+    app.see("src/deep dir/inner.rs");
+    app.keys("\r");
+    app.until("the file", |s| {
+        cursor_row(s).ends_with("@\"src/deep dir/inner.rs\"")
+    });
+    app.keys("\r");
+    app.see("You said: read @src/main.rs and @\"src/deep dir/inner.rs\"");
+}
+
+#[test]
+fn a_command_mid_prompt_is_offered_but_enter_still_sends() {
+    let mut app = App::mock(Value::Null);
+    app.see("Mock Fast");
+    app.keys("please /ec");
+    app.see("Echo the given text");
+    app.keys("\t");
+    app.until("the command", |s| cursor_row(s) == "❯ please /echo");
+    app.keys("x /he");
+    app.see("List the demo keywords");
+    app.keys("\r");
+    app.see("You said: please /echo x /he");
+}
+
+#[test]
+fn shell_mode_completes_paths_and_earlier_commands() {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::create_dir(dir.path().join("notes")).expect("dir");
+    std::fs::write(dir.path().join("notes/todo list.txt"), "milk\n").expect("file");
+    let mut app = App::mock_in(dir, Value::Null, &[]);
+    app.see("for shortcuts");
+    app.keys("!cat ./no");
+    app.see("./notes/");
+    app.keys("\t");
+    app.see("./notes/todo list.txt");
+    app.keys("\t");
+    app.until("the quoted path", |s| {
+        cursor_row(s) == "! cat './notes/todo list.txt'"
+    });
+    app.keys("\r");
+    app.see("milk");
+    app.keys("!ca\t");
+    app.until("the earlier command", |s| {
+        cursor_row(s) == "! cat './notes/todo list.txt'"
+    });
+}

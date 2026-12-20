@@ -25,6 +25,7 @@ pub enum InputTask {
     ShellEnded(u64, ShellState),
     History(Vec<Entry>),
     Image(Result<Image, String>),
+    Files(Vec<crate::files::Found>),
 }
 
 impl App {
@@ -82,6 +83,7 @@ impl App {
                 self.composer.editor.insert(&format!("{chip} "));
             }
             InputTask::Image(Err(error)) => self.warn(error, now),
+            InputTask::Files(found) => self.files_read(found),
         }
     }
 
@@ -152,7 +154,11 @@ impl App {
             {
                 self.composer.shell = false;
             }
-            KeyCode::Tab if self.composer.shell && key.modifiers.is_empty() => {
+            KeyCode::Tab
+                if self.composer.shell
+                    && key.modifiers.is_empty()
+                    && self.menu_entries().is_none() =>
+            {
                 if !self.composer.complete_command() {
                     self.say("No earlier command starts so", theme::DIM, now, HINT_TIME);
                 }

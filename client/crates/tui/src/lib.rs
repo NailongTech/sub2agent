@@ -9,6 +9,7 @@ mod choices;
 mod composer;
 mod dialog;
 mod editor;
+mod files;
 mod form;
 mod history;
 mod menu;
