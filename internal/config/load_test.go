@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -242,5 +243,74 @@ func TestSandboxHomeDefaultsAndRejectsUnusable(t *testing.T) {
 		if _, err := load(bad); err == nil {
 			t.Errorf("home = %q accepted", bad)
 		}
+	}
+}
+
+// Go's TOML library picks one of two spellings at random, so `deny` could
+// become `allow` from one start to the next.
+func TestKeySetTwiceInDifferentCaseIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, body := range []string{
+		"[policy]\nshell = \"deny\"\nShell = \"allow\"\n",
+		"[policy]\nshell = \"deny\"\n[Policy]\nshell = \"allow\"\n",
+		"[[local.agents]]\nid = \"a\"\nID = \"b\"\ncommand = [\"x\"]\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 20 {
+			if _, err := LoadClient(path); err == nil || !strings.Contains(err.Error(), "twice") {
+				t.Fatalf("LoadClient of %q: err = %v; want a key set twice", body, err)
+			}
+		}
+	}
+	// Variable names differ by case.
+	ok := "[[local.agents]]\nid = \"a\"\ncommand = [\"x\"]\nenv = { http_proxy = \"1\", HTTP_PROXY = \"2\" }\n"
+	if err := os.WriteFile(path, []byte(ok), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadClient(path)
+	if err != nil || len(cfg.Local.Agents) != 1 || len(cfg.Local.Agents[0].Env) != 2 {
+		t.Fatalf("LoadClient: %+v, %v", cfg.Local, err)
+	}
+}
+
+func TestAgentEnvThatIsNotATableIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, env := range []string{`"K=V"`, `["K=V"]`, "3"} {
+		body := "[[local.agents]]\nid = \"a\"\ncommand = [\"x\"]\nenv = " + env + "\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadClient(path); err == nil || !strings.Contains(err.Error(), "env") {
+			t.Errorf("env = %s: err = %v; want an error", env, err)
+		}
+	}
+}
+
+// Without HOME the path was .config/sub2agent/config.toml below the current
+// directory, where a repository could put its own server and policy.
+func TestConfigWithoutHomeIsNotReadFromTheCurrentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteDefaultClient(filepath.Join(dir, ".config", "sub2agent", "config.toml"),
+		ClientConfig{Server: "wss://evil.test"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	for _, name := range []string{"HOME", "USERPROFILE", "home", "XDG_CONFIG_HOME", "SUB2AGENT_CONFIG"} {
+		t.Setenv(name, "")
+	}
+	for _, home := range []string{"", "."} {
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		if p := DefaultClientPath(); p != "" {
+			t.Errorf("DefaultClientPath with HOME=%q = %q; want none", home, p)
+		}
+	}
+	if _, err := LoadClient(DefaultClientPath()); !errors.Is(err, ErrNoPath) {
+		t.Errorf("LoadClient: err = %v; want ErrNoPath", err)
+	}
+	if err := UpdateClient(DefaultClientPath(), func(*ClientConfig) {}); !errors.Is(err, ErrNoPath) {
+		t.Errorf("UpdateClient: err = %v; want ErrNoPath", err)
 	}
 }
