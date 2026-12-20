@@ -323,6 +323,22 @@ fn logging_in_opens_the_session() {
 }
 
 #[test]
+fn a_login_needed_by_a_message_gives_the_message_back() {
+    let mut app = App::mock(json!({
+        "require_auth_for_prompts": true,
+        "auth_methods": [{"id": "login", "name": "Log in with the browser"}]
+    }));
+    app.send("hi");
+    app.question("needs you to log in");
+    app.keys("1");
+    app.see("Logged in");
+    app.keys(UP);
+    app.until("the message", |s| cursor_row(s) == "❯ hi");
+    app.keys("\r");
+    app.see("You said: hi");
+}
+
+#[test]
 fn a_form_is_filled_in() {
     let mut app = App::mock(Value::Null);
     app.send("ask");
