@@ -28,12 +28,15 @@ sub-wire = { path = "crates/wire" }
 
 # The ACP SDK is used by acp-client and mock-agent only.
 agent-client-protocol = "=5.0.0"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream", "bracketed-paste"] }
 futures = "0.3"
+getrandom = "0.3"
 libc = "0.2"
 portable-pty = "0.9"
 pretty_assertions = "1"
