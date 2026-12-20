@@ -71,3 +71,8 @@ lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+# Highlighting and regex code is slow unoptimised: a 5000-line diff took over
+# 10 s in tests on a busy machine. Our own crates stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
