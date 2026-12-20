@@ -70,3 +70,10 @@ from the following open-source projects:
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+6. two-face (https://github.com/CosmicHorrorDev/two-face)
+   License: MIT or Apache License 2.0
+   Linked into the Rust client: its bundled syntax grammars come from bat
+   (https://github.com/sharkdp/bat) and the Sublime Text packages, each under
+   its own permissive licence; the crate lists them in
+   two_face::acknowledgement.
