@@ -1,5 +1,7 @@
 //! The `sub` command line, installed as `sub-next` until it replaces the Go client.
 
+mod cloud;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -16,11 +18,16 @@ enum Command {
         #[arg(last = true, required = true)]
         agent: Vec<String>,
     },
+    /// Serve ACP on stdio for an editor, with the agent on the server
+    Acp(cloud::AcpArgs),
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let Command::Run { agent } = Cli::parse().command;
+    let agent = match Cli::parse().command {
+        Command::Run { agent } => agent,
+        Command::Acp(args) => cloud::acp(args).await,
+    };
     let mut words = agent.into_iter();
     let command = acp_client::AgentCommand {
         command: words.next().unwrap_or_default(),
