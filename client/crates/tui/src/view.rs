@@ -6,7 +6,7 @@ use acp_client::schema as acp;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
-use sub_core::Phase;
+use sub_core::{Phase, Queued};
 
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
@@ -147,7 +147,16 @@ fn draw_queue(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let mut lines: Vec<_> = queued
         .iter()
         .take(QUEUE_ROWS)
-        .map(|text| Line::styled(format!("  ❯ {}", cut(&one_line(text), width)), theme::DIM))
+        .map(|entry| {
+            let (mark, text) = match entry {
+                Queued::Message(message) => ('❯', message.text.as_str()),
+                Queued::Shell(command) => ('!', command.as_str()),
+            };
+            Line::styled(
+                format!("  {mark} {}", cut(&one_line(text), width)),
+                theme::DIM,
+            )
+        })
         .collect();
     let more = queued.len().saturating_sub(QUEUE_ROWS);
     let paused = app

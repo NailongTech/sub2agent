@@ -13,7 +13,9 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use sub_core::{Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall};
+use sub_core::{
+    Block, BlockKind, Effect, Interaction, Message, NoticeLevel, Phase, Queued, Session, ToolCall,
+};
 use sub_wire::config::ConfigError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
@@ -109,7 +111,7 @@ pub struct App {
     /// Events for a session whose `session/new` answer is still on its way.
     early: Vec<AgentEvent>,
     /// Messages written before the session was open.
-    pub waiting: Vec<String>,
+    pub waiting: Vec<Queued>,
     pub dialog: Option<OpenDialog>,
     /// The login dialog while a question of the agent covers it.
     covered_auth: Option<Auth>,
@@ -227,7 +229,7 @@ impl App {
             .unwrap_or_else(|| self.command.command.clone())
     }
 
-    pub fn queued(&self) -> &[String] {
+    pub fn queued(&self) -> &[Queued] {
         match &self.session {
             Some(session) => session.queue(),
             None => &self.waiting,
@@ -339,8 +341,8 @@ impl App {
         for event in std::mem::take(&mut self.early) {
             self.agent(event, now);
         }
-        for text in std::mem::take(&mut self.waiting) {
-            self.submit(text, now);
+        for entry in std::mem::take(&mut self.waiting) {
+            self.submit(entry, now);
         }
     }
 
@@ -520,12 +522,10 @@ impl App {
         let mut answers = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Prompt(text) => {
+                Effect::Prompt(message) => {
                     self.since = now;
-                    let request = acp::PromptRequest::new(
-                        session.session_id().clone(),
-                        vec![acp::ContentBlock::from(text)],
-                    );
+                    let request =
+                        acp::PromptRequest::new(session.session_id().clone(), message.content);
                     match connection.prompt(request) {
                         Ok(id) => session.prompt_sent(id),
                         Err(error) => session.prompt_failed(&error.to_string()),
@@ -558,7 +558,7 @@ impl App {
                 Effect::AnswerElicitation { id, response } => {
                     connection.respond_elicitation(id, response);
                 }
-                Effect::Prompt(_) | Effect::Cancel => {}
+                Effect::Prompt(_) | Effect::Shell(_) | Effect::Cancel => {}
             }
         }
     }
@@ -909,7 +909,11 @@ impl App {
             }
             KeyCode::Char('?') if empty => self.help = true,
             KeyCode::End if empty => self.transcript.follow(),
-            KeyCode::Up if empty && !self.queued().is_empty() => self.take_back(),
+            KeyCode::Up if !self.queued().is_empty() => {
+                if !self.composer.editor.up(width) {
+                    self.take_back();
+                }
+            }
             KeyCode::Up | KeyCode::Down => self.composer.vertical(key.code, width),
             _ => {
                 composer::edit(&mut self.composer.editor, &key);
@@ -981,7 +985,7 @@ impl App {
         }
         let text = self.composer.submit();
         self.transcript.follow();
-        self.submit(text, now);
+        self.submit(Queued::Message(Message::from(text)), now);
     }
 
     // ---- the list above the composer -------------------------------------
@@ -1105,24 +1109,26 @@ impl App {
         }
     }
 
-    fn submit(&mut self, text: String, now: Instant) {
+    fn submit(&mut self, entry: Queued, now: Instant) {
         match &mut self.session {
             Some(session) => {
-                let effects = session.submit(text);
+                let effects = match entry {
+                    Queued::Message(message) => session.submit(message),
+                    Queued::Shell(command) => session.submit_shell(command),
+                };
                 self.execute(effects, now);
             }
-            None => self.waiting.push(text),
+            None => self.waiting.push(entry),
         }
     }
 
     fn take_back(&mut self) {
-        let text = match &mut self.session {
-            Some(session) => session.unqueue(),
-            None => self.waiting.pop(),
+        let entries = match &mut self.session {
+            Some(session) => session.take_back(),
+            None => std::mem::take(&mut self.waiting),
         };
-        if let Some(text) = text {
-            self.composer.take_back(&text);
-        }
+        let texts: Vec<_> = entries.iter().map(Queued::typed).collect();
+        self.composer.take_back(&texts.join("\n"));
     }
 
     fn cancel_turn(&mut self, now: Instant) {

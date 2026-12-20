@@ -3,7 +3,7 @@
 use acp_client::schema as acp;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use sub_core::{BlockKind, NoticeLevel, ToolCall, ToolContent};
+use sub_core::{BlockKind, NoticeLevel, Shell, ShellState, ToolCall, ToolContent};
 
 use crate::theme;
 
@@ -26,6 +26,7 @@ pub fn render(kind: &BlockKind, width: u16, expanded: bool) -> Vec<Line<'static>
         BlockKind::Agent { text, .. } => agent(sub_render::markdown(text, inner)),
         BlockKind::Thought { text, open } => thought(text, *open, inner, expanded),
         BlockKind::Tool(call) => tool(call, width, expanded),
+        BlockKind::Shell(shell) => command(shell, width, expanded),
         BlockKind::Plan(entries) => plan(entries, width),
         BlockKind::Notice { level, text } => {
             let (mark, style) = match level {
@@ -51,7 +52,10 @@ pub fn agent(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 /// True when the block has more to show than its folded form.
 pub fn foldable(kind: &BlockKind) -> bool {
-    matches!(kind, BlockKind::Tool(_) | BlockKind::Thought { .. })
+    matches!(
+        kind,
+        BlockKind::Tool(_) | BlockKind::Shell(_) | BlockKind::Thought { .. }
+    )
 }
 
 fn thought(text: &str, open: bool, width: u16, expanded: bool) -> Vec<Line<'static>> {
@@ -103,6 +107,59 @@ fn tool(call: &ToolCall, width: u16, expanded: bool) -> Vec<Line<'static>> {
         body.push(Line::styled(note, theme::DIM));
     }
     lines.extend(hang(body, Span::styled("  ⎿  ", theme::DIM), "     "));
+    lines
+}
+
+/// A command of the user. While it runs, the end of its output shows.
+fn command(shell: &Shell, width: u16, expanded: bool) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(2).max(1);
+    let mut lines = hang(
+        sub_render::plain(&shell.command, inner),
+        Span::styled("! ", theme::SHELL),
+        "  ",
+    );
+    let running = shell.state == ShellState::Running;
+    let inner = width.saturating_sub(5).max(1);
+    let mut body = Vec::new();
+    let note = match &shell.state {
+        ShellState::Running => Some(("Running… · esc to stop".to_string(), theme::DIM)),
+        ShellState::Exited(Some(0)) if shell.output.trim().is_empty() => {
+            Some(("No output".to_string(), theme::DIM))
+        }
+        ShellState::Exited(Some(0)) => None,
+        ShellState::Exited(Some(code)) => Some((format!("Exit code {code}"), theme::ERROR)),
+        ShellState::Exited(None) => Some(("Ended by a signal".to_string(), theme::ERROR)),
+        ShellState::Stopped => Some(("Stopped".to_string(), theme::WARN)),
+        ShellState::Failed(error) => Some((error.clone(), theme::ERROR)),
+    };
+    if running && !expanded {
+        let text = shell.output.trim_end();
+        let from = text
+            .rmatch_indices('\n')
+            .nth(OUTPUT_PREVIEW - 1)
+            .map_or(0, |(at, _)| at + 1);
+        let tail: Vec<String> = text[from..]
+            .lines()
+            .map(|line| line.chars().take(PREVIEW_LINE_CHARS).collect())
+            .collect();
+        let mut rows = match tail.is_empty() {
+            true => Vec::new(),
+            false => sub_render::ansi(&tail.join("\n"), inner),
+        };
+        rows.drain(..rows.len().saturating_sub(OUTPUT_PREVIEW));
+        body = rows;
+    } else {
+        if shell.cut && expanded {
+            body.push(Line::styled("… (the start is not kept)", theme::DIM));
+        }
+        output(&shell.output, inner, expanded, &mut body);
+    }
+    if let Some((text, style)) = note {
+        body.extend(styled(sub_render::plain(&text, inner), style));
+    }
+    if !body.is_empty() {
+        lines.extend(hang(body, Span::styled("  ⎿  ", theme::DIM), "     "));
+    }
     lines
 }
 

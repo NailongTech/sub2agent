@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harness::{App, assert_ends, cursor_row, signal};
+use harness::{App, assert_ends, cursor_row, rows, signal};
 use serde_json::{Value, json};
 
 const CTRL_C: &str = "\x03";
@@ -122,24 +122,26 @@ fn all_of_a_long_request_can_be_read() {
 }
 
 #[test]
-fn messages_wait_for_the_turn_and_can_be_taken_back() {
+fn queued_messages_are_taken_back_together_and_go_out_after_an_interruption() {
     let mut app = App::mock(Value::Null);
     app.send("slow");
     app.see("Working…");
     app.keys("second\rthird\r");
     app.see("❯ third");
     app.see("queued");
+    app.keys("draft");
     app.keys(UP);
-    app.until("the message in the composer", |s| {
-        cursor_row(s) == "❯ third"
+    app.until("the messages before the draft", |s| {
+        rows(s).contains("❯ second\n  third\n  draft") && cursor_row(s) == "  draft"
     });
-    app.keys(" edited\x15");
+    app.gone("queued");
+    app.keys("\r");
+    app.see("queued");
+    app.keys("kept");
     app.keys(ESC);
     app.see("Interrupted.");
-    app.see("not sent · enter to send");
-    app.keys("\r");
     app.see("You said: second");
-    assert!(!app.text().contains("not sent"));
+    app.until("the draft", |s| cursor_row(s) == "❯ kept");
 }
 
 #[test]

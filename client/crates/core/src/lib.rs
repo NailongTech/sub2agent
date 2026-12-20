@@ -15,11 +15,13 @@
 //! is the renderer's job.
 
 mod content;
+mod message;
 mod session;
 mod tools;
 
 use acp_client::{PendingRequestId, schema as acp};
 
+pub use message::{Message, Queued, Shell, ShellState};
 pub use session::Session;
 
 /// Stable for the life of the session; the UI keys its layout cache on it.
@@ -47,6 +49,7 @@ pub enum BlockKind {
         open: bool,
     },
     Tool(Box<ToolCall>),
+    Shell(Box<Shell>),
     Plan(Vec<acp::PlanEntry>),
     Notice {
         level: NoticeLevel,
@@ -114,7 +117,9 @@ pub enum Interaction {
 pub enum Effect {
     /// Send `session/prompt`, then report [`Session::prompt_sent`] or
     /// [`Session::prompt_failed`].
-    Prompt(String),
+    Prompt(Message),
+    /// Run the user's command, then report [`Session::shell_finished`].
+    Shell(String),
     Cancel,
     AnswerPermission {
         id: PendingRequestId,

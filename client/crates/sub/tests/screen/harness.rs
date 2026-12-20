@@ -269,3 +269,10 @@ pub fn cursor_row(screen: &vt100::Screen) -> String {
     let text = screen.contents_between(row, 0, row, u16::MAX);
     text.trim_end().to_string()
 }
+
+/// The screen without the blanks at the end of its rows.
+pub fn rows(screen: &vt100::Screen) -> String {
+    let text = screen.contents();
+    let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+    rows.join("\n")
+}
