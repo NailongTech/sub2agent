@@ -114,6 +114,23 @@ fn any_split_of_a_stream_gives_the_same_lines() {
 }
 
 #[test]
+fn fence_after_leading_blank_lines_does_not_show_its_opening() {
+    let mut stream = MarkdownStream::new();
+    stream.push("\n\n```\nx\n");
+    assert_eq!(copy_text(stream.rows(30)), "x");
+}
+
+#[test]
+fn definition_after_a_code_block_keeps_its_blank_row() {
+    let mut stream = MarkdownStream::new();
+    for chunk in ["```\nx\n```\n", "[a]: /u\n\n", "# h\n"] {
+        stream.push(chunk);
+        stream.rows(30);
+    }
+    assert_eq!(copy_text(stream.rows(30)), "x\n\n[a]: /u\n\nh");
+}
+
+#[test]
 fn any_split_of_random_markdown_gives_the_same_lines() {
     let mut random = Random(0xbadc0de);
     let rounds = std::env::var("RENDER_FUZZ_ROUNDS")

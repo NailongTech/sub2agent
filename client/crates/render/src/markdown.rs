@@ -98,7 +98,7 @@ pub(crate) fn blocks(source: &str) -> Vec<Block> {
             // A definition before the first block goes with that block.
             let has_definition = blocks.is_empty() && !between.trim().is_empty();
             blocks.push(Block {
-                start: if blocks.is_empty() { 0 } else { start },
+                start: if has_definition { 0 } else { start },
                 fence: fence.filter(|_| !has_definition),
             });
         }
@@ -126,7 +126,7 @@ pub(crate) fn render(source: &str, width: u16, theme: &Theme, rows: &mut Vec<Row
         source,
         theme,
         width,
-        gap: false,
+        gap: true,
         rows,
         text: Text::default(),
         styles: vec![Style::new()],
