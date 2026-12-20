@@ -8,6 +8,7 @@
 //! - [`find_attachment`] spots a pasted path of a picture or PDF, and
 //!   [`read_clipboard`] answers the server's clipboard requests.
 
+pub mod cli;
 mod clipboard;
 #[cfg(test)]
 mod compare;
@@ -15,6 +16,7 @@ mod input;
 mod modes;
 mod paste;
 mod predict;
+mod run;
 mod screen;
 mod terminal;
 pub mod vt;
@@ -24,6 +26,7 @@ pub use input::Input;
 pub use modes::Modes;
 pub use paste::{Attachment, find_attachment};
 pub use predict::Predictor;
+pub use run::{RunOptions, run};
 pub use screen::Screen;
 pub use terminal::{Terminal, background_panic, restore, restore_and_exit};
 

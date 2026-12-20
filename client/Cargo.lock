@@ -3098,10 +3098,14 @@ dependencies = [
  "anyhow",
  "clap",
  "portable-pty",
+ "rcgen",
+ "rustls",
  "serde_json",
+ "sub-pty",
  "sub-tui",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "vt100",
 ]
 
@@ -3156,6 +3160,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sub-gate",
+ "sub-remote",
  "sub-wire",
  "tempfile",
  "tokio",

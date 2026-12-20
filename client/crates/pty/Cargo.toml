@@ -10,9 +10,10 @@ workspace = true
 
 [dependencies]
 sub-gate = { workspace = true }
+sub-remote = { workspace = true }
 sub-wire = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "process", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["event", "pipe", "termios"] }
