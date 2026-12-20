@@ -172,6 +172,31 @@ th.num{text-align:right}
 .meter>div{height:100%;background:var(--pri2)}
 .meter.warn>div{background:var(--warn)}.meter.bad>div{background:var(--bad)}
 #mnav{display:none}
+.qgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px;margin-bottom:16px}
+.qcard{display:flex;flex-direction:column}
+.qcard .hd{align-items:flex-start}
+.qcard .nm{font-weight:600;overflow-wrap:anywhere}
+.qcard .ft{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 20px;border-top:1px solid var(--line)}
+.qwin{margin-bottom:14px}
+.qwin:last-child{margin-bottom:0}
+.qwin .l{display:flex;justify-content:space-between;gap:10px;font-size:13px}
+.qwin .l b{font-weight:600}
+.qwin .meter{margin:5px 0}
+.qgroup{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 8px}
+.qwin+.qgroup{margin-top:4px}
+.qrow{display:grid;grid-template-columns:minmax(140px,1.2fr) 2fr;gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.qrow:last-child{border-bottom:0}
+.chart .line{fill:none;stroke:var(--pri);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.chart .dotm{fill:var(--pri);stroke:var(--card);stroke-width:2}
+.chart .cross{stroke:var(--faint);stroke-width:1}
+.hist{margin-bottom:18px}
+.hist h4{margin:0 0 4px;font-size:13px;display:flex;justify-content:space-between}
+.hist h4 span{color:var(--muted);font-weight:400}
+.modal.wide{width:min(820px,100%)}
+.linkbtn{all:unset;cursor:pointer;font-weight:600}
+.linkbtn:hover{color:var(--pri);text-decoration:underline}
+.linkbtn:focus-visible{outline:2px solid var(--pri2);outline-offset:2px;border-radius:4px}
+.linkbtn.mono{font-weight:400}
 @media (max-width:1000px){.grid2{grid-template-columns:1fr}}
 @media (max-width:820px){.side{display:none}#mnav{display:block;width:auto}.top{padding:0 16px}.content{padding:16px}.row{grid-template-columns:1fr}.pick{grid-template-columns:1fr}}
 </style>
@@ -217,6 +242,7 @@ th.num{text-align:right}
       <a data-page="dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>Dashboard</a>
       <a data-page="usage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Usage</a>
       <a data-page="sessions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3M12 15h5"/></svg>Sessions</a>
+      <a data-page="quota"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 14 4-5"/></svg>Quota</a>
       <a data-page="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3M17 6l3 3M14.5 8.5l2 2"/></svg>API keys</a>
       <a data-page="guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5M8 8h8M8 12h5"/></svg>Get started</a>
       <a data-page="account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Profile</a>
@@ -224,6 +250,7 @@ th.num{text-align:right}
       <a data-page="admin" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Overview</a>
       <a data-page="accounts" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>Accounts</a>
       <a data-page="users" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/></svg>Users</a>
+      <a data-page="aquota" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 14 4-5"/></svg>Account quota</a>
       <a data-page="asessions" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M7 14h4"/></svg>All sessions</a>
       <a data-page="ausage" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 6-6"/></svg>All usage</a>
       <a data-page="system" class="admin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>System</a>
@@ -236,6 +263,8 @@ th.num{text-align:right}
       <section id="dashboardPage" class="hidden"></section>
       <section id="usagePage" class="hidden"></section>
       <section id="sessionsPage" class="hidden"></section>
+      <section id="quotaPage" class="hidden"></section>
+      <section id="aquotaPage" class="hidden"></section>
       <section id="adminPage" class="hidden"></section>
       <section id="asessionsPage" class="hidden"></section>
       <section id="ausagePage" class="hidden"></section>
@@ -277,7 +306,7 @@ th.num{text-align:right}
   </main>
 </div>
 
-<div id="modal" class="mask hidden"><div class="modal"><div class="hd"><h3 id="mTitle"></h3><button class="x" id="mClose" aria-label="Close">×</button></div><div class="bd" id="mBody"></div><div class="ft" id="mFoot"></div></div></div>
+<div id="modal" class="mask hidden"><div class="modal" id="mBox" role="dialog" aria-modal="true" aria-labelledby="mTitle"><div class="hd"><h3 id="mTitle"></h3><button class="x" id="mClose" aria-label="Close">×</button></div><div class="bd" id="mBody"></div><div class="ft" id="mFoot"></div></div></div>
 <div id="toast" class="toast hidden"></div>
 
 <script>
@@ -335,12 +364,12 @@ const API_BASE = location.pathname.startsWith("/admin/") ? "/admin/api" : "/api"
 async function api(method, path, body) {
   const opt = {method, headers: {}, credentials: "same-origin"};
   if (method !== "GET") { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body || {}); }
-  const res = await fetch(API_BASE + path, opt);
+  const res = await fetch(API_BASE + path, opt).catch((e) => { e.method = method; throw e; });
   let data = {};
   try { data = await res.json(); } catch (_) {}
   if (res.status === 401 && path !== "/login") { showLogin(); throw new Error("signed out"); }
   if (res.status === 403 && data.code === "password_change") { showSetPw(); throw new Error("signed out"); }
-  if (!res.ok) { const e = new Error(data.error || res.statusText); e.data = data; throw e; }
+  if (!res.ok) { const e = new Error(data.error || res.statusText); e.data = data; e.method = method; throw e; }
   return data;
 }
 function ago(iso) {
@@ -361,6 +390,7 @@ function agentTag(a) {
 let onClose = null;
 function openModal(title, body, foot, closing) {
   $("#mTitle").textContent = title;
+  $("#mBox").classList.remove("wide");
   $("#mBody").fill(body);
   $("#mFoot").fill(...(foot || []));
   $("#mFoot").classList.toggle("hidden", !foot || !foot.length);
@@ -372,6 +402,7 @@ function closeModal() {
   const f = onClose; onClose = null; if (f) f();
 }
 $("#mClose").onclick = closeModal;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#modal").classList.contains("hidden")) closeModal(); });
 $("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") closeModal(); });
 
 // ---------- login ----------
@@ -407,9 +438,9 @@ $("#spOut").onclick = async () => { try { await api("POST", "/logout"); } catch 
 $("#logout").onclick = async () => { try { await api("POST", "/logout"); } catch (_) {} showLogin(); };
 
 // ---------- pages ----------
-const PAGES = {dashboard: "Dashboard", usage: "Usage", sessions: "Sessions", keys: "API keys", guide: "Get started", account: "Profile",
-  admin: "Overview", accounts: "Accounts", users: "Users", asessions: "All sessions", ausage: "All usage", system: "System"};
-const ADMIN_PAGES = new Set(["admin", "accounts", "users", "asessions", "ausage", "system"]);
+const PAGES = {dashboard: "Dashboard", usage: "Usage", sessions: "Sessions", quota: "Quota", keys: "API keys", guide: "Get started", account: "Profile",
+  admin: "Overview", accounts: "Accounts", users: "Users", aquota: "Account quota", asessions: "All sessions", ausage: "All usage", system: "System"};
+const ADMIN_PAGES = new Set(["admin", "accounts", "users", "aquota", "asessions", "ausage", "system"]);
 let page = "", me = null, params = {};
 document.querySelectorAll(".nav a").forEach((a) => a.onclick = () => go(a.dataset.page));
 $("#mnav").onchange = () => go($("#mnav").value);
@@ -423,14 +454,33 @@ function go(p, opts) {
   $("#mnav").value = p;
   untip();
   $("#topActs").fill(h("button", {class: "btn sm", title: "Reload this page's data", onclick: () => go(page, params)}, "Refresh"));
-  ({dashboard: loadDashboard, usage: loadUsage, sessions: loadSessions, guide: renderGuide, keys: loadKeys, account: renderAccount,
-    admin: loadOverview, accounts: loadAccounts, users: loadUsers, asessions: loadAdminSessions, ausage: loadAdminUsage, system: loadSystem})[p]();
+  load(p);
 }
+function load(p) {
+  return ({dashboard: loadDashboard, usage: loadUsage, sessions: loadSessions, quota: loadQuota, guide: renderGuide, keys: loadKeys, account: renderAccount,
+    admin: loadOverview, accounts: loadAccounts, users: loadUsers, aquota: loadAdminQuota, asessions: loadAdminSessions, ausage: loadAdminUsage, system: loadSystem})[p]();
+}
+// Pages about what is running now keep themselves fresh, unless that would
+// pull something away from whoever is using the page.
+const FRESH = new Set(["dashboard", "sessions", "quota", "admin", "aquota", "asessions"]), FRESH_MS = 15000;
+let quiet = false;
+async function refreshQuietly() {
+  const at = document.activeElement, box = $(".content");
+  if (!me || !FRESH.has(page) || document.hidden || quiet || $("#appView").classList.contains("hidden") || !$("#modal").classList.contains("hidden") ||
+    (at && box.contains(at) && /^(INPUT|SELECT|TEXTAREA)$/.test(at.tagName)) || document.querySelector("details.more[open]") ||
+    ($("#tip") && !$("#tip").classList.contains("hidden")) || String(getSelection())) return;
+  quiet = true;
+  try { await load(page); } finally { quiet = false; }
+}
+setInterval(refreshQuietly, FRESH_MS);
 function isAdmin() { return !!me && me.role === "admin"; }
-// fail reports an error, unless it only signed the user out
-function fail(e) { if (e.message !== "signed out") toast(e.message, true); }
-// stale is true once the user has left the page a load started on
-function stillOn(p) { const at = page; return () => page === at && page === p; }
+// fail reports an error, unless it only signed the user out or nobody
+// asked for what failed (a page refreshing itself only ever reads)
+function fail(e) { if (e.message !== "signed out" && !(quiet && e.method === "GET")) toast(e.message, true); }
+// stillOn(p)() turns false once the user has left page p, or a later load
+// of it began: its answer must not be drawn over by this older one
+const loads = {};
+function stillOn(p) { const n = loads[p] = (loads[p] || 0) + 1; return () => page === p && loads[p] === n; }
 
 // ---------- formatting ----------
 function fmtN(n) {
@@ -504,14 +554,25 @@ function niceMax(m) {
   for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= m) return f * p;
   return 10 * p;
 }
-// dayChart: tokens per UTC day, as bars with a 4px rounded top
-function dayChart(days) {
+const METRICS = {tokens: {label: "Tokens", of: tokensOf, fmt: fmtN, least: 1}, cost: {label: "Cost", of: (t) => +t.cost_usd || 0, fmt: fmtUSD, least: 0.04},
+  turns: {label: "Turns", of: (t) => t.turns || 0, fmt: fmtN, least: 4}};
+let metric = "tokens";
+// dayCard is a dayChart with a choice of what it counts
+function dayCard(title, days, link) {
+  const body = bd(), pick = select(Object.entries(METRICS).map(([k, m]) => [k, m.label]), metric, (v) => { metric = v; draw(); }, "What to chart");
+  const draw = () => body.fill(dayChart(days, METRICS[metric]));
+  draw();
+  pick.style.width = "auto";
+  return card(title, body, h("div", {class: "toolbar"}, pick, link || null));
+}
+// dayChart: a metric per UTC day, as bars with a 4px rounded top
+function dayChart(days, m) {
   const W = 760, H = 210, L = 46, B = 24, T = 10, ih = H - T - B;
-  const vals = days.map(tokensOf), top = niceMax(Math.max(1, ...vals));
-  const svg = sv("svg", {viewBox: "0 0 " + W + " " + H, class: "chart", role: "img", "aria-label": "Tokens per day"});
+  const vals = days.map(m.of), top = niceMax(Math.max(m.least, ...vals));
+  const svg = sv("svg", {viewBox: "0 0 " + W + " " + H, class: "chart", role: "img", "aria-label": m.label + " per day"});
   for (let i = 0; i <= 4; i++) {
     const y = T + ih * (1 - i / 4);
-    svg.append(sv("line", {x1: L, x2: W, y1: y, y2: y, class: "grid"}), sv("text", {x: L - 8, y: y + 4, class: "ax", "text-anchor": "end"}, fmtN(top * i / 4)));
+    svg.append(sv("line", {x1: L, x2: W, y1: y, y2: y, class: "grid"}), sv("text", {x: L - 8, y: y + 4, class: "ax", "text-anchor": "end"}, m.fmt(top * i / 4)));
   }
   const bw = (W - L) / days.length, every = Math.ceil(days.length / 10);
   days.forEach((d, i) => {
@@ -519,9 +580,10 @@ function dayChart(days) {
     const bar = v > 0 ? sv("path", {class: "bar", d: "M" + bx + "," + (T + ih) + "V" + (T + ih - bh + r) + "Q" + bx + "," + (T + ih - bh) + " " + (bx + r) + "," + (T + ih - bh) +
       "H" + (bx + w - r) + "Q" + (bx + w) + "," + (T + ih - bh) + " " + (bx + w) + "," + (T + ih - bh + r) + "V" + (T + ih) + "Z"}) : null;
     if (bar) svg.append(bar);
-    if (i % every === 0 || i === days.length - 1) svg.append(sv("text", {x: x + bw / 2, y: H - 6, class: "ax", "text-anchor": "middle"}, d.date.slice(5)));
+    if (i % every === 0 || i === days.length - 1) svg.append(x + bw / 2 + 18 > W ? sv("text", {x: W, y: H - 6, class: "ax", "text-anchor": "end"}, d.date.slice(5)) :
+      sv("text", {x: x + bw / 2, y: H - 6, class: "ax", "text-anchor": "middle"}, d.date.slice(5)));
     const hit = sv("rect", {x, y: T, width: bw, height: ih, fill: "transparent"});
-    hit.addEventListener("mousemove", (e) => { if (bar) bar.classList.add("hl"); tip(e, [d.date + " (UTC)", fmtN(v) + " tokens · " + (d.turns || 0) + " turns",
+    hit.addEventListener("mousemove", (e) => { if (bar) bar.classList.add("hl"); tip(e, [d.date + " (UTC)", fmtN(tokensOf(d)) + " tokens · " + (d.turns || 0) + " turns",
       "input " + fmtN(d.input_tokens) + " · output " + fmtN(d.output_tokens), "cache read " + fmtN(d.cache_read) + " · write " + fmtN(d.cache_create), "cost " + fmtUSD(d.cost_usd)]); });
     hit.addEventListener("mouseleave", () => { if (bar) bar.classList.remove("hl"); untip(); });
     svg.append(hit);
@@ -552,17 +614,20 @@ function sessionPill(s) {
   const r = s.end_reason;
   if (r === "exited") return h("span", {class: "pill " + (s.exit_code ? "warn" : "mute")}, "Exited" + (s.exit_code != null ? " " + s.exit_code : ""));
   if (r === "terminated") return h("span", {class: "pill bad"}, "Terminated");
+  if (r === "stopped") return h("span", {class: "pill mute", title: "Its user stopped it from the portal"}, "Stopped");
   if (r === "error") return h("span", {class: "pill bad"}, "Error");
   if (r === "restart") return h("span", {class: "pill warn", title: "The server restarted while it ran"}, "Server restart");
   return h("span", {class: "pill mute"}, "Closed");
 }
 const shortID = (id) => h("span", {class: "mono", title: id}, id.slice(0, 10));
+// sessionLink opens a session's details
+const sessionLink = (id, admin, label) => h("button", {type: "button", class: "linkbtn" + (label ? "" : " mono"), title: "Session details", onclick: () => openSession(id, admin)}, label || id.slice(0, 10));
 
 // ---------- dashboard ----------
 async function loadDashboard() {
   const here = stillOn("dashboard");
-  let d;
-  try { d = await api("GET", "/dashboard"); } catch (e) { return fail(e); }
+  let d, quota;
+  try { [d, quota] = await Promise.all([api("GET", "/dashboard"), quotaOrNone("/quota")]); } catch (e) { return fail(e); }
   if (!here()) return;
   const today = d.today || {}, budget = d.budget_usd || 0, spent = d.spent_today_usd || 0;
   const pct = budget > 0 ? Math.min(100, 100 * spent / budget) : 0;
@@ -572,7 +637,7 @@ async function loadDashboard() {
     h("div", {}, agentTag(a.name), h("div", {class: "sub mono"}, "sub " + a.name)),
     a.ready ? h("span", {class: "pill ok"}, h("span", {class: "dot"}), "Ready") : h("span", {class: "pill warn", title: "Every account for this agent is busy, cooling down or disabled"}, h("span", {class: "dot"}), "Unavailable now")));
   const live = (d.live_sessions || []).map((s) => h("div", {class: "agentrow"},
-    h("div", {}, h("div", {style: "font-weight:600"}, s.project || "(no project)"), h("div", {class: "sub"}, (AGENTS[s.agent] || {label: s.agent}).label + (s.model ? " · " + s.model : "") + " · started " + ago(s.started_at))),
+    h("div", {}, sessionLink(s.id, false, s.project || "(no project)"), h("div", {class: "sub"}, (AGENTS[s.agent] || {label: s.agent}).label + (s.model ? " · " + s.model : "") + " · started " + ago(s.started_at))),
     sessionPill(s)));
   $("#dashboardPage").fill(
     h("div", {class: "stats"},
@@ -580,7 +645,8 @@ async function loadDashboard() {
       stat("Tokens today", fmtN(tokensOf(today)), "input " + fmtN(today.input_tokens) + " · output " + fmtN(today.output_tokens)),
       stat("Spent today", fmtUSD(spent), budget > 0 ? "of " + fmtUSD(budget) + " daily budget" : "no daily budget", meter),
       stat("Agents ready", ready + " / " + d.agents.filter((a) => a.allowed).length, (d.live_sessions || []).length + " session(s) running")),
-    card("Tokens per day · last 14 days", bd(dayChart(d.days)), h("a", {href: "#usage", class: "btn sm"}, "Usage details")),
+    quotaCard(quota, "quota"),
+    dayCard("Per day · last 14 days", d.days, h("a", {href: "#usage", class: "btn sm"}, "Usage details")),
     h("div", {class: "grid2"},
       h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "Your agents")), bd(agents.length ? agents : h("div", {class: "empty"}, "No agent is enabled for you. Ask your admin."))),
       h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "Running now"), h("a", {href: "#sessions", class: "btn sm"}, "All sessions")),
@@ -594,9 +660,10 @@ async function loadAdminUsage() { return usagePage(true); }
 let usageState = {};
 async function usagePage(admin) {
   const id = admin ? "ausage" : "usage", here = stillOn(id), base = admin ? "/admin/usage" : "/usage";
-  const st = usageState[id] = Object.assign({days: "7", agent: "", model: "", user_id: "", account_id: "", offset: 0, limit: 50}, usageState[id] || {}, params);
+  const st = usageState[id] = Object.assign({days: "7", agent: "", model: "", session_id: "", user_id: "", account_id: "", offset: 0, limit: 50}, usageState[id] || {},
+    Object.keys(params).length ? {session_id: "", offset: 0} : {}, params);
   params = {};
-  const f = {days: st.days, agent: st.agent, model: st.model};
+  const f = {days: st.days, agent: st.agent, model: st.model, session_id: st.session_id};
   if (admin) Object.assign(f, {user_id: st.user_id, account_id: st.account_id});
   let sum, recs, users = [], accs = [];
   try {
@@ -612,12 +679,13 @@ async function usagePage(admin) {
     admin ? select([["", "All users"], ...users.map((u) => [u.id, u.name + (u.email ? " · " + u.email : "")])], st.user_id, set("user_id"), "User") : null,
     admin ? select([["", "All accounts"], ...accs.map((a) => [a.id, a.name + " · " + a.agent])], st.account_id, set("account_id"), "Account") : null,
     select(agentOpts(), st.agent, set("agent"), "Agent"), model,
-    admin ? h("a", {class: "btn", style: "margin-left:auto", href: API_BASE + "/admin/usage/records" + qs({...f, format: "csv"}), download: ""}, "Export CSV") : null);
+    st.session_id ? h("button", {class: "btn sm", title: "Show every session", onclick: () => set("session_id")("")}, "Session ", shortID(st.session_id), " ×") : null,
+    h("a", {class: "btn", style: "margin-left:auto", title: "The turns under these filters, newest 10,000 at most", href: API_BASE + base + "/records" + qs({...f, format: "csv"}), download: ""}, "Export CSV"));
   const days = RANGES.find(([v]) => v === st.days)[1].toLowerCase();
   const recRows = (recs.records || []).map((r) => {
     const tr = h("tr", {}, td(when(r.created_at)));
     if (admin) tr.append(td(h("div", {style: "font-weight:600"}, r.user_name || r.user_id || "—"), h("div", {class: "sub"}, r.account_name || "")));
-    tr.append(td(agentTag(r.agent), h("div", {class: "sub"}, r.model || "default")), td(r.session_id ? shortID(r.session_id) : "—"),
+    tr.append(td(agentTag(r.agent), h("div", {class: "sub"}, r.model || "default")), td(r.session_id ? sessionLink(r.session_id, admin) : "—"),
       tdn(fmtN(r.input_tokens)), tdn(fmtN(r.output_tokens)), tdn(fmtN((r.cache_read || 0) + (r.cache_create || 0))), tdn(fmtUSD(r.cost_usd)));
     return tr;
   });
@@ -627,7 +695,7 @@ async function usagePage(admin) {
     h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "By user")), bd(barList((sum.users || []).slice(0, 10), (u) => h("a", {href: "#", onclick: (e) => { e.preventDefault(); set("user_id")(u.user_id); }}, u.name || u.user_id), tokensOf, totalsFmt))),
     h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "By account")), bd(barList((sum.accounts || []).slice(0, 10), (a) => h("a", {href: "#", onclick: (e) => { e.preventDefault(); set("account_id")(a.account_id); }}, (a.name || "(removed)") + " · " + a.agent), tokensOf, totalsFmt)))));
   $("#" + id + "Page").fill(filters, usageStats(sum.totals || {}, days),
-    card("Tokens per day (UTC)", bd(dayChart(sum.days || []))), ...by,
+    dayCard("Per day (UTC)", sum.days || []), ...by,
     card("By model", bd(barList(sum.models || [], modelLabel, tokensOf, (m) => totalsFmt(m) + " · " + fmtUSD(m.cost_usd)))),
     h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "Turns"), h("span", {class: "sub"}, "one row per agent turn, newest first")),
       table(head, recRows, "No turns in this range."), pager(recs.total || 0, st.offset, st.limit, (o) => { st.offset = o; usagePage(admin); })));
@@ -639,9 +707,10 @@ async function loadAdminSessions() { return sessionsPage(true); }
 let sessState = {};
 async function sessionsPage(admin) {
   const id = admin ? "asessions" : "sessions", here = stillOn(id);
-  const st = sessState[id] = Object.assign({status: "", agent: "", user_id: "", offset: 0, limit: 50}, sessState[id] || {}, params);
+  const st = sessState[id] = Object.assign({status: "", agent: "", user_id: "", q: "", days: "", offset: 0, limit: 50}, sessState[id] || {},
+    Object.keys(params).length ? {offset: 0} : {}, params);
   params = {};
-  const f = {status: st.status, agent: st.agent, limit: st.limit, offset: st.offset};
+  const f = {status: st.status, agent: st.agent, q: st.q, days: st.days, limit: st.limit, offset: st.offset};
   if (admin) f.user_id = st.user_id;
   let r, users = [];
   try {
@@ -651,40 +720,226 @@ async function sessionsPage(admin) {
   if (!here()) return;
   const set = (k) => (v) => { st[k] = v; st.offset = 0; sessionsPage(admin); };
   const rows = (r.sessions || []).map((s) => {
-    const tr = h("tr", {}, td(h("div", {style: "font-weight:600"}, s.project || "(no project)"), h("div", {class: "sub"}, shortID(s.id), " · ", s.mode)));
+    const tr = h("tr", {}, td(sessionLink(s.id, admin, s.project || "(no project)"), h("div", {class: "sub"}, shortID(s.id), " · ", s.mode)));
     if (admin) tr.append(td(h("a", {href: "#", onclick: (e) => { e.preventDefault(); set("user_id")(s.user_id); }}, s.user_name || s.user_id), h("div", {class: "sub"}, s.account_name || "—")));
     tr.append(td(agentTag(s.agent), h("div", {class: "sub"}, s.model || "default")), td(sessionPill(s)),
       td(h("div", {}, when(s.started_at)), h("div", {class: "sub"}, s.status === "live" ? "running " + dur(s.started_at) : "lasted " + dur(s.started_at, s.ended_at))),
-      tdn((s.turns || 0).toLocaleString()), tdn(fmtN(tokensOf(s))));
-    if (admin) tr.append(td(h("div", {class: "acts"}, s.status === "live" ? h("button", {class: "btn sm danger", onclick: () => terminate(s)}, "Terminate") : null)));
+      tdn((s.turns || 0).toLocaleString()), tdn(fmtN(tokensOf(s))), tdn(fmtUSD(s.cost_usd)),
+      td(h("div", {class: "acts"}, s.status === "live" ? h("button", {class: "btn sm danger", onclick: () => endSession(s, admin)}, admin ? "Terminate" : "Stop") : null)));
     return tr;
   });
-  const head = ["Project", ...(admin ? ["User · account"] : []), "Agent · model", "Status", "Started", "Turns#", "Tokens#", ...(admin ? [""] : [])];
+  const head = ["Project", ...(admin ? ["User · account"] : []), "Agent · model", "Status", "Started", "Turns#", "Tokens#", "Cost#", ""];
+  const search = h("input", {class: "in", type: "search", placeholder: admin ? "Project, user, account, ID…" : "Project, model or ID", "aria-label": "Search sessions", title: admin ? "Searches project, model, session ID, user and account" : null, value: st.q, maxlength: 100,
+    onchange: () => set("q")(search.value.trim())});
+  const filtered = st.status || st.agent || st.user_id || st.q || st.days;
   $("#" + id + "Page").fill(
     h("div", {class: "filters"},
-      select([["", "All sessions"], ["live", "Running"], ["ended", "Ended"]], st.status, set("status"), "Status"),
+      search, select([["", "Any time"], ...RANGES], st.days, set("days"), "Started"),
+      select([["", "Any status"], ["live", "Running"], ["ended", "Ended"]], st.status, set("status"), "Status"),
       admin ? select([["", "All users"], ...users.map((u) => [u.id, u.name])], st.user_id, set("user_id"), "User") : null,
       select(agentOpts(), st.agent, set("agent"), "Agent")),
-    h("div", {class: "card"}, table(head, rows, "No sessions yet."), pager(r.total || 0, st.offset, st.limit, (o) => { st.offset = o; sessionsPage(admin); })),
+    h("div", {class: "card"}, table(head, rows, filtered ? "No session matches the filters." : "No sessions yet."), pager(r.total || 0, st.offset, st.limit, (o) => { st.offset = o; sessionsPage(admin); })),
     admin ? null : h("p", {class: "sub", style: "margin-top:12px"}, "A session is one run of ", h("span", {class: "mono"}, "sub <agent>"),
-      " or an editor's ACP connection. Only the project folder's name is kept, never its path. Pick one up again with ", h("span", {class: "mono"}, "sub <agent> --resume <id>"), "."));
+      " or an editor's ACP connection. Only the project folder's name is kept, never its path. The IDs here are this server's; to pick up an earlier conversation, start the agent in its project and use the agent's own ", h("span", {class: "mono"}, "/resume"), "."));
 }
-function terminate(s) {
+// openSession shows one session: what it is, and what each model used in it
+async function openSession(id, admin) {
+  let r;
+  try { r = await api("GET", (admin ? "/admin/sessions/" : "/sessions/") + encodeURIComponent(id)); } catch (e) { return fail(e); }
+  const s = r.session, kv = (k, v) => [h("div", {class: "k"}, k), h("div", {}, v)];
+  const rows = (r.models || []).map((m) => h("tr", {}, td(m.model || "default"), tdn((m.turns || 0).toLocaleString()), tdn(fmtN(m.input_tokens)), tdn(fmtN(m.output_tokens)),
+    tdn(fmtN(m.cache_read)), tdn(fmtN(m.cache_create)), tdn(fmtUSD(m.cost_usd))));
+  if (rows.length > 1) rows.push(h("tr", {style: "font-weight:600"}, td("All"), tdn((s.turns || 0).toLocaleString()), tdn(fmtN(s.input_tokens)), tdn(fmtN(s.output_tokens)),
+    tdn(fmtN(s.cache_read)), tdn(fmtN(s.cache_create)), tdn(fmtUSD(s.cost_usd))));
+  const foot = [h("button", {class: "btn", onclick: closeModal}, "Close")];
+  if (s.turns) foot.unshift(h("button", {class: "btn", onclick: () => { closeModal(); go(admin ? "ausage" : "usage", {session_id: s.id, days: "90", agent: "", model: "", user_id: "", account_id: ""}); }}, "Show its turns"));
+  if (s.status === "live") foot.unshift(h("button", {class: "btn danger", style: "margin-right:auto", onclick: () => endSession(s, admin)}, admin ? "Terminate" : "Stop session"));
+  openModal(s.project || "(no project)", h("div", {},
+    h("div", {class: "kv", style: "margin-bottom:16px"},
+      ...kv("Status", sessionPill(s)),
+      ...(admin ? [...kv("User", s.user_name || s.user_id), ...kv("Account", s.account_name || "—")] : []),
+      ...kv("Agent", agentTag(s.agent)),
+      ...kv("Model asked for", s.model || "default"),
+      ...kv("Used from", s.mode === "acp" ? "an editor (ACP)" : s.mode === "pty" ? "a terminal" : s.mode),
+      ...kv("Started", when(s.started_at)),
+      ...kv(s.status === "live" ? "Running for" : "Ended", s.status === "live" ? dur(s.started_at) : when(s.ended_at) + " (after " + dur(s.started_at, s.ended_at) + ")"),
+      ...kv("Server ID", h("span", {}, h("span", {class: "mono", style: "overflow-wrap:anywhere"}, s.id), " ", h("button", {class: "btn sm", onclick: () => copy(s.id)}, "Copy")))),
+    h("div", {style: "overflow-x:auto"}, table(["Model", "Turns#", "Input#", "Output#", "Cache read#", "Cache write#", "Cost#"], rows, "No turns recorded in this session."))), foot);
+  $("#mBox").classList.add("wide");
+}
+// endSession asks, then stops a live session: one's own, or any as an admin
+function endSession(s, admin) {
   const ok = h("button", {class: "btn pri", style: "background:var(--bad)", onclick: async () => {
     ok.disabled = true;
-    try { await api("POST", "/admin/sessions/" + encodeURIComponent(s.id) + "/terminate", {}); closeModal(); toast("Session terminated"); go(page); }
-    catch (e) { fail(e); ok.disabled = false; }
-  }}, "Terminate");
-  openModal("Terminate session", h("div", {}, "Stop ", h("b", {}, (s.user_name || s.user_id) + "'s " + (AGENTS[s.agent] || {label: s.agent}).label), " session in ",
-    h("b", {}, s.project || "(no project)"), "? The agent is stopped at once and the client is told an admin ended it. Work already written to disk stays."),
+    try {
+      await api("POST", admin ? "/admin/sessions/" + encodeURIComponent(s.id) + "/terminate" : "/sessions/" + encodeURIComponent(s.id) + "/stop", {});
+      closeModal(); toast(admin ? "Session terminated" : "Session stopped"); load(page);
+    } catch (e) { fail(e); ok.disabled = false; }
+  }}, admin ? "Terminate" : "Stop it");
+  openModal(admin ? "Terminate session" : "Stop session", h("div", {}, "Stop ", h("b", {}, (admin ? (s.user_name || s.user_id) + "'s " : "your ") + (AGENTS[s.agent] || {label: s.agent}).label), " session in ",
+    h("b", {}, s.project || "(no project)"), "? The agent is stopped at once, in the middle of whatever it is doing, and the client is told ", admin ? "an admin ended it" : "you ended it from here", ". Work already written to disk stays."),
     [h("button", {class: "btn", onclick: closeModal}, "Cancel"), ok]);
+}
+
+// ---------- quota ----------
+// quotaOrNone: a page that also shows quota does without it on a server that keeps none
+const quotaOrNone = (path) => api("GET", path).catch((e) => { if (e.message === "signed out") throw e; return {accounts: []}; });
+const winName = (w) => ({"5h": "5-hour window", weekly: "Weekly"})[w.name] || w.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+// A window that reset after its reading is full again, whatever the reading says.
+const winReset = (w) => !!w.resets_at && w.resets_at * 1000 <= Date.now();
+const winUsed = (w) => winReset(w) ? 0 : Math.max(0, w.used_percent || 0);
+function until(sec) {
+  const s = sec - Date.now() / 1000;
+  return s < 60 ? "in under a minute" : "in " + dur(Date.now(), sec * 1000);
+}
+function quotaMeter(used) {
+  return h("div", {class: "meter" + (used >= 95 ? " bad" : used >= 80 ? " warn" : ""), role: "meter", "aria-label": "Used", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(Math.min(100, used))},
+    h("div", {style: "width:" + Math.min(100, used).toFixed(1) + "%"}));
+}
+function quotaWindow(w) {
+  const reset = winReset(w), used = winUsed(w);
+  return h("div", {class: "qwin"},
+    h("div", {class: "l"}, h("b", {}, winName(w)), h("span", {}, reset ? "reset since this reading" : Math.round(used) + "% used")),
+    quotaMeter(used),
+    h("div", {class: "sub", title: w.resets_at ? when(w.resets_at * 1000) : null}, reset ? "Was " + Math.round(w.used_percent) + "% used" : w.resets_at ? "Resets " + until(w.resets_at) : "Reset time unknown"));
+}
+// tightest is the window with the least left
+const tightest = (a) => (a.windows || []).reduce((m, w) => !m || winUsed(w) > winUsed(m) ? w : m, null);
+function quotaCard(q, to) {
+  const list = (q.accounts || []).map((a) => [a, tightest(a)]).filter(([, w]) => w).sort((x, y) => winUsed(y[1]) - winUsed(x[1])).slice(0, 6);
+  if (!list.length) return null;
+  return card("Quota · closest to the limit first", bd(list.map(([a, w]) => h("div", {class: "qrow"},
+    h("div", {}, agentTag(a.agent), h("div", {class: "sub"}, a.account + " · read " + ago(a.read_at * 1000))),
+    h("div", {class: "qwin"}, h("div", {class: "l"}, h("span", {}, (w.group ? w.group + " · " : "") + winName(w)),
+      h("span", {}, winReset(w) ? "reset since" : Math.round(winUsed(w)) + "% used" + (w.resets_at ? " · resets " + until(w.resets_at) : ""))), quotaMeter(winUsed(w)))))),
+    h("a", {href: "#" + to, class: "btn sm"}, "All windows"));
+}
+async function loadQuota() { return quotaPage(false); }
+async function loadAdminQuota() { return quotaPage(true); }
+let quotaAgent = "", quotaPoll = null, quotaAsked = {};
+async function quotaPage(admin) {
+  const id = admin ? "aquota" : "quota", here = stillOn(id);
+  clearTimeout(quotaPoll);
+  let q;
+  try { q = await api("GET", admin ? "/admin/quota" : "/quota"); }
+  catch (e) { if (here() && admin && Object.keys(quotaAsked).length) quotaPoll = setTimeout(() => { if (page === id) quotaPage(admin); }, 5000); return fail(e); }
+  if (!here()) return;
+  const all = q.accounts || [], list = all.filter((a) => !quotaAgent || a.agent === quotaAgent), agents = [...new Set(all.map((a) => a.agent))];
+  if (admin) {
+    // the reads asked for here that have ended: say how the odd ones went
+    const busy = [], failed = [];
+    for (const a of all) {
+      if (!(a.account_id in quotaAsked) || a.reading) continue;
+      if ((a.tried_at || 0) === quotaAsked[a.account_id]) busy.push(a.account); else if (a.error) failed.push(a.account);
+      delete quotaAsked[a.account_id];
+    }
+    if (busy.length) toast("Not read: " + busy.join(", ") + (busy.length > 1 ? " are" : " is") + " fully in use, or was just read. Try again later.", true);
+    else if (failed.length) toast("Could not read " + failed.join(", "), true);
+    if (all.some((a) => a.reading)) quotaPoll = setTimeout(() => { if (page === id) quotaPage(admin); }, 2000);
+  }
+  const read = async (body, which) => {
+    for (const a of which) quotaAsked[a.account_id] = a.tried_at || 0;
+    try { await api("POST", "/admin/quota/refresh", body); } catch (e) { for (const a of which) delete quotaAsked[a.account_id]; return fail(e); }
+    quotaPage(admin);
+  };
+  const reading = list.some((a) => a.reading);
+  const cards = list.map((a) => {
+    const kids = [];
+    let group = "";
+    for (const w of a.windows) {
+      if (w.group && w.group !== group) kids.push(h("div", {class: "qgroup"}, w.group));
+      group = w.group || "";
+      kids.push(quotaWindow(w));
+    }
+    if (!kids.length) kids.push(h("div", {class: "sub"}, admin ? "Never read. It is read after a session uses it, or when you ask." : "Not read yet. It is read after a session uses it."));
+    return h("div", {class: "card qcard"},
+      h("div", {class: "hd"}, h("div", {}, agentTag(a.agent), h("div", {class: admin ? "nm" : "sub"}, admin ? a.account : "Account " + a.account)),
+        a.reading ? h("span", {class: "pill info"}, h("span", {class: "spin"}), "Reading") :
+          a.error ? h("span", {class: "pill warn", title: a.error}, h("span", {class: "dot"}), "Last read failed") : null),
+      bd(...kids, admin && a.error ? h("div", {class: "err", style: "margin-top:12px;max-width:none;white-space:normal;overflow-wrap:anywhere"}, a.error) : null),
+      h("div", {class: "ft"}, h("span", {class: "sub", title: a.read_at ? when(a.read_at * 1000) : null}, a.read_at ? "Read " + ago(a.read_at * 1000) : "Never read"),
+        admin ? h("div", {class: "acts"}, h("button", {class: "btn sm", onclick: () => quotaHistory(a)}, "History"),
+          q.can_read ? h("button", {class: "btn sm", disabled: a.reading, onclick: () => read({account_id: a.account_id}, [a])}, "Read now") : null) : null));
+  });
+  const used = all.map((a) => tightest(a)).filter(Boolean).map(winUsed);
+  $("#" + id + "Page").fill(
+    admin ? h("div", {class: "stats"},
+      stat("Accounts with a reading", used.length + " / " + all.length),
+      stat("At 80% or more", used.filter((u) => u >= 80).length, "in their tightest window"),
+      stat("Used up", used.filter((u) => u >= 100).length, "until the window resets"),
+      stat("Last read failed", all.filter((a) => a.error).length, "the last good reading is kept")) : null,
+    agents.length > 1 || q.can_read ? h("div", {class: "filters"}, select(agentOpts(agents), quotaAgent, (v) => { quotaAgent = v; quotaPage(admin); }, "Agent"),
+      q.can_read ? h("button", {class: "btn", disabled: reading || !list.length, onclick: () => read({agent: quotaAgent}, list)}, quotaAgent ? "Read these now" : "Read all now") : null) : null,
+    cards.length ? h("div", {class: "qgrid"}, ...cards) : h("div", {class: "card empty"}, admin ? "No subscription account to read. Accounts that use an API key have no allowance window." : "No account with a quota serves your agents."),
+    h("p", {class: "sub"}, admin ? "Each reading comes from the vendor's own CLI, run in the account's sandbox: after a session uses the account, at most every 10 minutes, and when you ask. Idle accounts are never read on a timer. Reading a Codex account sends one tiny message, which counts against its quota."
+      : "These are the shared accounts your sessions run on, as last read; the server picks one for each session. Other people's use counts too, so a window can be fuller than your own usage suggests."));
+}
+// quotaHistory: one small chart per window, all on the same 0 to 100% scale
+async function quotaHistory(a) {
+  const box = h("div", {}, h("div", {class: "empty"}, "Loading…"));
+  let days = "7", seq = 0;
+  const draw = async () => {
+    const n = ++seq;
+    let r;
+    try { r = await api("GET", "/admin/quota/history" + qs({account_id: a.account_id, days})); } catch (e) { box.fill(h("div", {class: "empty"}, "Could not load the history.")); return fail(e); }
+    if (n !== seq) return;
+    const series = new Map();
+    for (const p of r.points || []) for (const w of p.windows) {
+      const k = (w.group ? w.group + " · " : "") + winName(w);
+      if (!series.has(k)) series.set(k, []);
+      series.get(k).push({at: p.at, used: w.used_percent || 0, resets: w.resets_at || 0});
+    }
+    if (!series.size) { box.fill(h("div", {class: "empty"}, "No reading in this range.")); return; }
+    const rows = [...series].flatMap(([k, pts]) => pts.map((p) => ({k, ...p}))).sort((x, y) => y.at - x.at);
+    box.fill(...[...series].map(([k, pts]) => h("div", {class: "hist"}, h("h4", {}, k, h("span", {}, pts.length + (pts.length > 1 ? " readings" : " reading") + " · highest " + Math.round(Math.max(...pts.map((p) => p.used))) + "%")), quotaLine(k, pts, r.since, r.now))),
+      h("details", {}, h("summary", {class: "sub", style: "cursor:pointer"}, "Show as a table"), h("div", {style: "overflow-x:auto;max-height:300px;margin-top:8px"},
+        table(["Read", "Window", "Used#", "Resets"], rows.slice(0, 500).map((p) => h("tr", {}, td(when(p.at * 1000)), td(p.k), tdn(Math.round(p.used) + "%"), td(p.resets ? when(p.resets * 1000) : "—")))),
+        rows.length > 500 ? h("div", {class: "sub"}, "The newest 500 of " + rows.length + ".") : null)));
+  };
+  const range = select([["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]], days, (v) => { days = v; draw(); }, "Range");
+  range.style.width = "auto";
+  openModal("Quota history · " + a.account, h("div", {}, h("div", {class: "filters"}, agentTag(a.agent), range), box), [h("button", {class: "btn", onclick: closeModal}, "Close")], untip);
+  $("#mBox").classList.add("wide");
+  draw();
+}
+// quotaLine joins the readings of one stretch between resets; a reset
+// starts a new line, as nothing was read while it happened
+function quotaLine(name, pts, from, to) {
+  const W = 760, H = 130, L = 42, R = 10, T = 8, B = 22, ih = H - T - B, iw = W - L - R;
+  const X = (at) => L + iw * (at - from) / Math.max(1, to - from), Y = (u) => T + ih * (1 - Math.min(100, Math.max(0, u)) / 100);
+  const svg = sv("svg", {viewBox: "0 0 " + W + " " + H, class: "chart", role: "img", "aria-label": name + ": percent used over time"});
+  for (const u of [0, 50, 100]) svg.append(sv("line", {x1: L, x2: W - R, y1: Y(u), y2: Y(u), class: "grid"}), sv("text", {x: L - 8, y: Y(u) + 4, class: "ax", "text-anchor": "end"}, u + "%"));
+  const short = to - from <= 2 * 86400;
+  for (let i = 0; i <= 4; i++) {
+    const at = new Date((from + (to - from) * i / 4) * 1000);
+    svg.append(sv("text", {x: X(at / 1000), y: H - 5, class: "ax", "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle"},
+      short ? at.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : at.toLocaleDateString([], {month: "short", day: "numeric"})));
+  }
+  const runs = [];
+  pts.forEach((p, i) => { const prev = pts[i - 1]; if (!prev || p.used < prev.used - 0.5 || (prev.resets && prev.resets <= p.at)) runs.push([]); runs[runs.length - 1].push(p); });
+  for (const run of runs) {
+    if (run.length > 1) svg.append(sv("path", {class: "line", d: run.map((p, i) => (i ? "L" : "M") + X(p.at).toFixed(1) + "," + Y(p.used).toFixed(1)).join("")}));
+    else svg.append(sv("circle", {class: "dotm", cx: X(run[0].at), cy: Y(run[0].used), r: 4}));
+  }
+  const last = pts[pts.length - 1], cross = sv("line", {class: "cross", y1: T, y2: T + ih, x1: 0, x2: 0, visibility: "hidden"});
+  const dot = sv("circle", {class: "dotm", r: 5, cx: X(last.at), cy: Y(last.used)}), hit = sv("rect", {x: L, y: 0, width: iw, height: H, fill: "transparent"});
+  hit.addEventListener("mousemove", (e) => {
+    const b = svg.getBoundingClientRect(), x = (e.clientX - b.left) * W / b.width;
+    const p = pts.reduce((m, c) => Math.abs(X(c.at) - x) < Math.abs(X(m.at) - x) ? c : m);
+    for (const k of ["x1", "x2"]) cross.setAttribute(k, X(p.at));
+    cross.setAttribute("visibility", "visible"); dot.setAttribute("cx", X(p.at)); dot.setAttribute("cy", Y(p.used));
+    tip(e, [Math.round(p.used) + "% used", when(p.at * 1000), p.resets ? "resets " + when(p.resets * 1000) : "reset time unknown"]);
+  });
+  hit.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("cx", X(last.at)); dot.setAttribute("cy", Y(last.used)); untip(); });
+  svg.append(cross, dot, hit);
+  return svg;
 }
 
 // ---------- admin overview ----------
 async function loadOverview() {
   const here = stillOn("admin");
-  let o;
-  try { o = await api("GET", "/admin/overview"); } catch (e) { return fail(e); }
+  let o, quota;
+  try { [o, quota] = await Promise.all([api("GET", "/admin/overview"), quotaOrNone("/admin/quota")]); } catch (e) { return fail(e); }
   if (!here()) return;
   const u = o.users || {}, today = o.today || {}, week = o.week || {};
   const pools = (o.pools || []).map((p) => h("tr", {}, td(agentTag(p.agent)), tdn(p.total), tdn(p.ready), tdn(p.cooling), tdn(p.disabled),
@@ -698,7 +953,8 @@ async function loadOverview() {
       stat("Last 7 days", fmtN(tokensOf(week)) + " tok", (week.turns || 0).toLocaleString() + " turns · " + fmtUSD(week.cost_usd))),
     card("Account pools", table(["Agent", "Accounts#", "Ready#", "Cooling#", "Disabled#", "In use / capacity#", "State"], pools, "No accounts yet: add one under Accounts."),
       h("a", {href: "#accounts", class: "btn sm"}, "Manage accounts")),
-    card("Tokens per day · last 14 days, everyone", bd(dayChart(o.days || [])), h("a", {href: "#ausage", class: "btn sm"}, "All usage")),
+    quotaCard(quota, "aquota"),
+    dayCard("Per day · last 14 days, everyone", o.days || [], h("a", {href: "#ausage", class: "btn sm"}, "All usage")),
     h("div", {class: "grid2"},
       h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "Top users · 7 days")), bd(barList(o.top_users || [], (x) => x.name || x.user_id, tokensOf, totalsFmt))),
       h("div", {class: "card"}, h("div", {class: "hd"}, h("h2", {}, "Top models · 7 days")), bd(barList(o.top_models || [], modelLabel, tokensOf, totalsFmt)))));
@@ -960,6 +1216,7 @@ function renderAccounts() {
       h("details", {class: "more"}, h("summary", {class: "btn sm", title: "More"}, "⋯"),
         h("div", {class: "menu"},
           h("button", {onclick: () => go("ausage", {account_id: a.id, user_id: "", agent: ""})}, "View usage"),
+          isVendorKey(a.method) ? null : h("button", {onclick: () => quotaHistory({account_id: a.id, account: a.name, agent: a.agent})}, "Quota history"),
           h("button", {onclick: () => setStatus(a, a.status === "active" ? "disabled" : "active")}, a.status === "active" ? "Disable" : "Enable"),
           h("button", {class: "danger", onclick: () => removeAccount(a)}, "Remove"))))),
   ));

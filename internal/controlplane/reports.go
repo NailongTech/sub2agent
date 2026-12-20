@@ -41,6 +41,7 @@ const (
 	EndExited     = "exited"     // the CLI exited by itself
 	EndClosed     = "closed"     // the client left and did not come back
 	EndTerminated = "terminated" // an admin stopped it
+	EndStopped    = "stopped"    // its user stopped it from the portal
 	EndError      = "error"      // the server gave up on it
 	EndRestart    = "restart"    // the server stopped while it ran
 )
@@ -105,7 +106,18 @@ func projectName(cwd string) string {
 type SessionFilter struct {
 	UserID, Agent string
 	Status        string // "", "live" or "ended"
+	// Query finds its text in the project, model or session id and, with
+	// Owners (the admin view), in the user's or account's name.
+	Query         string
+	Owners        bool
+	Since         time.Time // started, or still running, from then on
+	ID            string
 	Limit, Offset int
+}
+
+// likePattern finds v anywhere, its % and _ taken literally.
+func likePattern(v string) string {
+	return "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(v) + "%"
 }
 
 // SessionRow is one session with the usage it reported.
@@ -154,24 +166,46 @@ func (p *SQLiteProvider) ListSessions(ctx context.Context, f SessionFilter) ([]S
 	if f.Status != "" {
 		where, args = append(where, "s.status = ?"), append(args, f.Status)
 	}
-	w := strings.Join(where, " AND ")
+	if f.ID != "" {
+		where, args = append(where, "s.id = ?"), append(args, f.ID)
+	}
+	if !f.Since.IsZero() {
+		where, args = append(where, "(s.started_at >= ? OR s.status = 'live')"), append(args, f.Since.Unix())
+	}
+	if f.Query != "" {
+		cols := []string{"s.project", "s.model", "s.id"}
+		if f.Owners {
+			cols = append(cols, "COALESCE(u.name, '')", "COALESCE(a.name, '')")
+		}
+		var any []string
+		for _, c := range cols {
+			any, args = append(any, c+` LIKE ? ESCAPE '\'`), append(args, likePattern(f.Query))
+		}
+		where = append(where, "("+strings.Join(any, " OR ")+")")
+	}
+	// The page is chosen first, so only its sessions' usage is summed.
+	w := ` FROM sessions s
+		LEFT JOIN users u ON u.id = s.user_id
+		LEFT JOIN accounts a ON a.id = s.account_id
+		WHERE ` + strings.Join(where, " AND ")
 	var total int
-	if err := p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions s WHERE `+w, args...).Scan(&total); err != nil {
+	if err := p.db.QueryRowContext(ctx, `SELECT COUNT(*)`+w, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	limit, offset := clampPage(f.Limit, f.Offset)
 	rows, err := p.db.QueryContext(ctx, `
-		SELECT s.id, s.user_id, COALESCE(u.name, ''), s.account_id, COALESCE(a.name, ''), s.agent, s.model, s.mode, s.project,
+		WITH page AS (
+			SELECT s.*, COALESCE(u.name, '') AS user_name, COALESCE(a.name, '') AS account_name`+w+`
+			ORDER BY s.started_at DESC, s.id LIMIT ? OFFSET ?)
+		SELECT s.id, s.user_id, s.user_name, s.account_id, s.account_name, s.agent, s.model, s.mode, s.project,
 			s.status, s.end_reason, s.exit_code, s.started_at, s.ended_at,
 			COALESCE(g.turns, 0), COALESCE(g.input_tokens, 0), COALESCE(g.output_tokens, 0),
 			COALESCE(g.cache_read, 0), COALESCE(g.cache_create, 0), COALESCE(g.cost_usd, 0)
-		FROM sessions s
-		LEFT JOIN users u ON u.id = s.user_id
-		LEFT JOIN accounts a ON a.id = s.account_id
+		FROM page s
 		LEFT JOIN (SELECT session_id, SUM(turns) AS turns, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
 				SUM(cache_read) AS cache_read, SUM(cache_create) AS cache_create, SUM(cost_usd) AS cost_usd
-			FROM usage_logs GROUP BY session_id) g ON g.session_id = s.id
-		WHERE `+w+` ORDER BY s.started_at DESC, s.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+			FROM usage_logs WHERE session_id IN (SELECT id FROM page) GROUP BY session_id) g ON g.session_id = s.id
+		ORDER BY s.started_at DESC, s.id`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -217,6 +251,7 @@ var ErrSessionNotFound = errors.New("controlplane: session not found")
 // UsageFilter selects usage_logs rows from Since on (zero: all).
 type UsageFilter struct {
 	UserID, AccountID, Agent, Model string
+	SessionID                       string
 	Since                           time.Time
 	Limit, Offset                   int
 }
@@ -226,7 +261,7 @@ func (f UsageFilter) where() (string, []any) {
 	if !f.Since.IsZero() {
 		where, args = append(where, "l.created_at >= ?"), append(args, f.Since.Unix())
 	}
-	for _, c := range []struct{ col, v string }{{"l.user_id", f.UserID}, {"l.account_id", f.AccountID}, {"l.agent", f.Agent}, {"l.model", f.Model}} {
+	for _, c := range []struct{ col, v string }{{"l.user_id", f.UserID}, {"l.account_id", f.AccountID}, {"l.agent", f.Agent}, {"l.model", f.Model}, {"l.session_id", f.SessionID}} {
 		if c.v != "" {
 			where, args = append(where, c.col+" = ?"), append(args, c.v)
 		}

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/yama-lei/sub2agent/internal/crypto"
@@ -44,12 +46,82 @@ func (p *SQLiteProvider) SaveQuota(ctx context.Context, accountID string, window
 	if err != nil {
 		return err
 	}
-	_, err = p.db.ExecContext(ctx, `
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO account_quota(account_id, windows, read_at, tried_at, error) VALUES(?, ?, ?, ?, '')
 		ON CONFLICT(account_id) DO UPDATE SET windows = excluded.windows, read_at = excluded.read_at,
 			tried_at = excluded.tried_at, error = ''
-	`, accountID, string(b), at.Unix(), at.Unix())
-	return err
+	`, accountID, string(b), at.Unix(), at.Unix()); err != nil {
+		return err
+	}
+	if len(windows) > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO quota_history(account_id, read_at, windows) VALUES(?, ?, ?)`,
+			accountID, at.Unix(), string(b)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM quota_history WHERE account_id = ? AND read_at < ?`,
+		accountID, at.AddDate(0, 0, -proto.UsageMaxDays).Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// QuotaPoint is one past reading of an account.
+type QuotaPoint struct {
+	At      int64               `json:"at"`
+	Windows []proto.QuotaWindow `json:"windows"`
+}
+
+// QuotaHistory lists an account's good readings from since on, oldest
+// first. Readings are kept for proto.UsageMaxDays.
+func (p *SQLiteProvider) QuotaHistory(ctx context.Context, accountID string, since time.Time) ([]QuotaPoint, error) {
+	out := []QuotaPoint{}
+	err := p.eachRow(ctx, `SELECT read_at, windows FROM quota_history WHERE account_id = ? AND read_at >= ? ORDER BY read_at`,
+		[]any{accountID, since.Unix()}, func(rows *sql.Rows) error {
+			var q QuotaPoint
+			var windows string
+			if err := rows.Scan(&q.At, &windows); err != nil {
+				return err
+			}
+			if err := json.Unmarshal([]byte(windows), &q.Windows); err != nil {
+				return fmt.Errorf("account %s: quota history: %w", accountID, err)
+			}
+			out = append(out, q)
+			return nil
+		})
+	return out, err
+}
+
+// VisibleQuotas is what a user may see of all: the accounts of the agents
+// they may run (allowed empty: any). Anyone but an admin sees "#1", "#2"
+// (the account's rank in its agent's pool) for a name, no id, and only
+// that a read failed: names, and the CLI's own words, can carry the vendor
+// sign-in's email.
+func VisibleQuotas(all []AccountQuota, allowed []string, admin bool, readable func(agent string) bool) []AccountQuota {
+	out := []AccountQuota{}
+	n := map[string]int{}
+	for _, a := range all {
+		if !readable(a.Agent) || (len(allowed) > 0 && !slices.Contains(allowed, a.Agent)) {
+			continue
+		}
+		n[a.Agent]++
+		if a.Windows == nil {
+			a.Windows = []proto.QuotaWindow{}
+		}
+		if !admin {
+			a.AccountID, a.Name = "", "#"+strconv.Itoa(n[a.Agent])
+			if a.Error != "" {
+				a.Error = "the last read failed"
+			}
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // AccountQuotas lists every active account with its last reading, each

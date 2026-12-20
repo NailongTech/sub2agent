@@ -80,8 +80,12 @@ type Server struct {
 	// the address the portal was opened at.
 	PublicURL string
 	// Live, when set, is the gateway beside the portal: it marks which
-	// sessions a client is attached to and lets an admin stop one.
+	// sessions a client is attached to and lets an admin stop any of them
+	// and a user their own.
 	Live Live
+	// Quota, when set, is the gateway beside the portal: it reads an
+	// account's quota when an admin asks.
+	Quota QuotaReader
 	// Info is the System page.
 	Info SystemInfo
 
@@ -127,10 +131,17 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET "+prefix+"/usage", s.authed(s.usage(false)))
 		mux.HandleFunc("GET "+prefix+"/usage/records", s.authed(s.usageRecords(false)))
 		mux.HandleFunc("GET "+prefix+"/sessions", s.authed(s.sessionList(false)))
+		mux.HandleFunc("GET "+prefix+"/sessions/{id}", s.authed(s.sessionDetail(false)))
+		mux.HandleFunc("POST "+prefix+"/sessions/{id}/stop", s.authed(s.stopSession))
+		mux.HandleFunc("GET "+prefix+"/quota", s.authed(s.quotaList(false)))
+		mux.HandleFunc("GET "+prefix+"/admin/quota", s.adminOnly(s.quotaList(true)))
+		mux.HandleFunc("GET "+prefix+"/admin/quota/history", s.adminOnly(s.quotaHistory))
+		mux.HandleFunc("POST "+prefix+"/admin/quota/refresh", s.adminOnly(s.readQuota))
 		mux.HandleFunc("GET "+prefix+"/admin/overview", s.adminOnly(s.overview))
 		mux.HandleFunc("GET "+prefix+"/admin/usage", s.adminOnly(s.usage(true)))
 		mux.HandleFunc("GET "+prefix+"/admin/usage/records", s.adminOnly(s.usageRecords(true)))
 		mux.HandleFunc("GET "+prefix+"/admin/sessions", s.adminOnly(s.sessionList(true)))
+		mux.HandleFunc("GET "+prefix+"/admin/sessions/{id}", s.adminOnly(s.sessionDetail(true)))
 		mux.HandleFunc("POST "+prefix+"/admin/sessions/{id}/terminate", s.adminOnly(s.terminateSession))
 		mux.HandleFunc("GET "+prefix+"/admin/system", s.adminOnly(s.system))
 		mux.HandleFunc("GET "+prefix+"/users/{id}/keys", s.adminOnly(s.userKeys))

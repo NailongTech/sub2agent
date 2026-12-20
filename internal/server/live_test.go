@@ -89,6 +89,38 @@ func TestSessionHistoryRecordsExitAndOnlyProjectBaseName(t *testing.T) {
 
 // TestAdminTerminatesLiveSession pins that terminating a session tells the
 // client why, stops the CLI, frees the account and records who ended it.
+func TestUserStopsTheirLiveSession(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "agent.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho READY\nexec sleep 600\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := startTestServer(t, map[string]string{"fakeagent": script}, nil)
+	rc, id := startRawSession(t, srv, "fakeagent", tmp)
+	waitRow(t, srv, id, func(r controlplane.SessionRow) bool { return r.Status == "live" })
+	if !srv.GW.TerminateSession(id, controlplane.EndStopped) {
+		t.Fatal("could not stop the live session")
+	}
+	msg := ""
+	for {
+		env, err := rc.next(10 * time.Second)
+		if err != nil || env.Type == proto.FrameClose {
+			break
+		}
+		if env.Type == proto.FrameError {
+			var p struct{ Message string }
+			_ = json.Unmarshal(env.Payload, &p)
+			msg = p.Message
+		}
+	}
+	if msg != "you ended this session from the portal" {
+		t.Fatalf("the client was told %q", msg)
+	}
+	if end := waitRow(t, srv, id, func(r controlplane.SessionRow) bool { return r.Status == "ended" }); end.EndReason != controlplane.EndStopped {
+		t.Fatalf("end reason = %q", end.EndReason)
+	}
+}
+
 func TestAdminTerminatesLiveSession(t *testing.T) {
 	tmp := t.TempDir()
 	script := filepath.Join(tmp, "agent.sh")
@@ -98,10 +130,10 @@ func TestAdminTerminatesLiveSession(t *testing.T) {
 	srv := startTestServer(t, map[string]string{"fakeagent": script}, nil)
 	rc, id := startRawSession(t, srv, "fakeagent", tmp)
 	waitRow(t, srv, id, func(r controlplane.SessionRow) bool { return r.Status == "live" })
-	if srv.GW.TerminateSession("no-such-session") {
+	if srv.GW.TerminateSession("no-such-session", controlplane.EndTerminated) {
 		t.Fatal("terminated a session that does not exist")
 	}
-	if !srv.GW.TerminateSession(id) {
+	if !srv.GW.TerminateSession(id, controlplane.EndTerminated) {
 		t.Fatal("could not terminate the live session")
 	}
 	gotErr := false
