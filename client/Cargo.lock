@@ -2949,9 +2949,17 @@ dependencies = [
 name = "sub-gate"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "memchr",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
