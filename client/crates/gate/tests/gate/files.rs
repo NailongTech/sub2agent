@@ -98,3 +98,27 @@ fn settings_that_cannot_be_read_are_errors() {
     let dir = std::path::Path::new("relative");
     assert!(Runtime::new(dir, Some(dir), "claude", "", policy(Shell::Deny)).is_err());
 }
+
+/// Writing below a link that leads nowhere made the folders it names.
+#[test]
+fn folders_named_only_by_a_dangling_link_are_not_made() {
+    let home = Home::new(&[]);
+    home.link("proj/dir", "no/such");
+    home.link("proj/file", "made");
+    let rt = home.runtime(Shell::Deny);
+    write(&rt, "dir/x", "1").unwrap_err();
+    write(&rt, "dir", "1").unwrap_err();
+    assert!(!home.ws.join("no").exists());
+    write(&rt, "file", "1").unwrap();
+    assert_eq!(std::fs::read(home.ws.join("made")).unwrap(), b"1");
+}
+
+/// The Go gate gives up after 40 missing folders.
+#[test]
+fn a_write_does_not_make_folders_without_end() {
+    let home = Home::new(&[]);
+    let rt = home.runtime(Shell::Deny);
+    write(&rt, "d/".repeat(41) + "x", "1").unwrap_err();
+    assert!(!home.ws.join("d").exists());
+    write(&rt, "d/".repeat(39) + "x", "1").unwrap();
+}

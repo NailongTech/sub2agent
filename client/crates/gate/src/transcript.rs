@@ -592,7 +592,7 @@ pub fn transcript_title(path: &Path, max: usize) -> Option<String> {
         .ok()?;
     buf.split(|b| *b == b'\n').find_map(|line| {
         let rec: Value = serde_json::from_slice(line).ok()?;
-        if rec["type"] != "user" || rec["isMeta"] == true {
+        if rec["type"] != "user" || !matches!(rec["isMeta"], Value::Null | Value::Bool(false)) {
             return None;
         }
         let text = match &rec["message"]["content"] {

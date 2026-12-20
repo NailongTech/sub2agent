@@ -156,3 +156,16 @@ fn folder_of_the_last_command_is_kept() {
     assert_eq!(run(&rt, "exec_command", c).unwrap(), "/");
     assert_eq!(sh("ls"), "x");
 }
+
+/// Bash starts its messages with the name it was called by, and that was the
+/// full path.
+#[test]
+fn errors_of_bash_name_it_without_its_folder() {
+    let home = Home::new(&[]);
+    let rt = home.runtime(Shell::Allow);
+    let out = run(&rt, "Bash", json!({"command": "no-such-program"})).unwrap_err();
+    assert_eq!(
+        out,
+        "bash: line 3: no-such-program: command not found\n[exit status 127]"
+    );
+}

@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 #[cfg(unix)]
+mod compare;
+#[cfg(unix)]
 mod files;
 mod ported;
 #[cfg(unix)]

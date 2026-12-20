@@ -68,6 +68,8 @@ pub struct Located {
     rest: Vec<OsString>,
     /// A component that should be a directory is a file.
     pub under_file: bool,
+    /// The missing part is named by a link, not by the path itself.
+    dangling: bool,
 }
 
 fn parts(p: &Path) -> Vec<OsString> {
@@ -106,6 +108,9 @@ pub fn locate(path: &Path, last: Last) -> io::Result<Located> {
     let mut levels = vec![Level::new(root, OsString::new())?];
     let mut todo = parts(path);
     let mut links = 0;
+    // How many of the components in `todo` are from the path itself; what
+    // links add is put on top of them.
+    let mut own = todo.len();
     let done = |levels: Vec<Level>, kind, id, rest: Vec<OsString>, under_file| {
         let mut real = PathBuf::from("/");
         real.extend(levels.iter().skip(1).map(|l| &l.name));
@@ -117,9 +122,12 @@ pub fn locate(path: &Path, last: Last) -> io::Result<Located> {
             levels,
             rest,
             under_file,
+            dangling: false,
         })
     };
     while let Some(name) = todo.pop() {
+        let from_link = todo.len() >= own;
+        own = own.min(todo.len());
         if name == ".." {
             // The parent of where we really are, as the system does it.
             if levels.len() > 1 {
@@ -138,7 +146,10 @@ pub fn locate(path: &Path, last: Last) -> io::Result<Located> {
                 }
                 todo.push(name);
                 todo.reverse();
-                return done(levels, Kind::Missing, None, todo, false);
+                return done(levels, Kind::Missing, None, todo, false).map(|l| Located {
+                    dangling: from_link,
+                    ..l
+                });
             }
             Err(e) => return Err(e.into()),
         };
@@ -241,6 +252,10 @@ impl Located {
         let Some((name, dirs)) = self.rest.split_last() else {
             return Err(Errno::NOENT.into());
         };
+        if self.dangling && !dirs.is_empty() {
+            // Folders at a place that only the link names.
+            return Err(Errno::NOENT.into());
+        }
         let mut made: Option<OwnedFd> = None;
         for d in dirs {
             let at = match &made {

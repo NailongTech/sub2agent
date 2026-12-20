@@ -35,6 +35,9 @@ fn bash(script: &str, cwd: &Path) -> Result<(Command, PathBuf), String> {
         Err(e) => return Err(failed("chdir", cwd, &e)),
     }
     let mut cmd = Command::new(&bash);
+    // Bash puts this name before its error messages.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut cmd, "bash");
     cmd.arg("-c")
         .arg(script)
         .current_dir(cwd)

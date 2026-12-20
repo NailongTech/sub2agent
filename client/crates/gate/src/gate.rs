@@ -84,6 +84,9 @@ pub fn sensitive_path(home: &Path, target: &Path) -> bool {
         .any(|d| same_or_below(&home.join(d), &clean(target)))
 }
 
+/// The most folders one write may create, as in the Go client.
+const MAX_MISSING: usize = 40;
+
 /// What must not be touched, looked up once per call.
 pub(crate) struct Denied {
     paths: Vec<PathBuf>,
@@ -248,6 +251,10 @@ impl Gate {
         let loc = locate(target, last).map_err(|e| Refused::unverified(target, &reason(&e)))?;
         if self.denied()?.has(target, &loc) {
             return Err(Refused::sensitive(target));
+        }
+        if loc.missing() > MAX_MISSING {
+            let why = "too many of its folders do not exist";
+            return Err(Refused::unverified(target, why));
         }
         Ok(loc)
     }
