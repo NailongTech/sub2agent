@@ -115,3 +115,14 @@ test("TestNpmPublishLeavesStdinToTheMaintainer", { skip: !unix }, () => {
   assert.equal(calls.length, 8);
   calls.forEach((c, i) => assert.ok(c.endsWith(`<otp${i}`), c));
 });
+
+test("Rust binary packages include their third-party notices", () => {
+  const { out, dirs } = buildPackages("0.2.0-rc.1");
+  for (const dir of dirs.filter((name) => !name.startsWith("sub2agent"))) {
+    const [packed] = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json"], {
+      cwd: join(out, dir), encoding: "utf8", shell: !unix,
+    }));
+    assert.ok(packed.files.some((file) => file.path === "THIRD_PARTY_NOTICES"), dir);
+    assert.deepEqual(readFileSync(join(out, dir, "THIRD_PARTY_NOTICES")), readFileSync(join(root, "THIRD_PARTY_NOTICES")));
+  }
+});

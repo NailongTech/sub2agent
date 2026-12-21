@@ -1,6 +1,9 @@
 package install
 
 import (
+	"debug/elf"
+	"debug/macho"
+	"debug/pe"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +30,18 @@ func buildClient(t *testing.T, dir string) string {
 		}
 	}
 	name := "sub2agent-" + runtime.GOOS + "-" + runtime.GOARCH
+	// SUB2AGENT_INSTALL_CLIENT: a client already built, such as the Rust
+	// one `make clients CLIENT=rust` made, to check it installs the same.
+	if prebuilt := os.Getenv("SUB2AGENT_INSTALL_CLIENT"); prebuilt != "" {
+		b, err := os.ReadFile(prebuilt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
 	cmd := exec.Command("go", "build", "-o", filepath.Join(dir, name), "../../cmd/sub2agent")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -43,6 +58,21 @@ func runInstall(t *testing.T, base, home string, env ...string) (string, error) 
 	return string(out), err
 }
 
+// New clients verify the supplied key with the same origin before saving it.
+func installServer(d *Server) *httptest.Server {
+	mux := http.NewServeMux()
+	d.Register(mux)
+	mux.HandleFunc("GET /v1/me", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sub_k_newkey" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user":"tester"}`)
+	})
+	return httptest.NewServer(mux)
+}
+
 // The one-line install fetches the client for this machine, checks it,
 // installs sub2agent and sub, and points the client at the server it
 // came from with the key given, keeping the user's other settings.
@@ -53,9 +83,7 @@ func TestInstallScriptInstallsClientAndPointsItAtServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	d.Register(mux)
-	srv := httptest.NewServer(mux)
+	srv := installServer(d)
 	defer srv.Close()
 
 	home := t.TempDir()
@@ -215,5 +243,111 @@ func TestPublicURLIsAPlainAddress(t *testing.T) {
 	d.PublicURL = "https://pub.example.com"
 	if w := get(t, d, "/install.sh", "127.0.0.1:1"); !strings.Contains(w.Body.String(), `BASE="https://pub.example.com"`) {
 		t.Fatal("public_url not used")
+	}
+}
+
+// Exercise the actual artifact, not only "sub --version": a rollback Go
+// client reports the same version but routing "run" would start a PTY.
+func TestInstallScriptUpgradesBothCommandsToRust(t *testing.T) {
+	if os.Getenv("SUB2AGENT_INSTALL_CLIENT") == "" {
+		t.Skip("set SUB2AGENT_INSTALL_CLIENT to the Rust binary under test")
+	}
+	bins := t.TempDir()
+	buildClient(t, bins)
+	d, err := Open(bins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := installServer(d)
+	defer srv.Close()
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, prog := range []string{"sub", "sub2agent"} {
+		if err := os.WriteFile(filepath.Join(bin, prog), []byte("#!/bin/sh\nexit 10\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := filepath.Join(home, "config.toml")
+	const settings = "[policy]\nshell = 'deny'\n[tui]\ntheme = 'none'\nnotify = true\n"
+	if err := os.WriteFile(cfg, []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runInstall(t, srv.URL, home, "SUB2AGENT_CONFIG="+cfg, "SUB2AGENT_TOKEN=sub_k_newkey")
+	if err != nil {
+		t.Fatalf("upgrade: %v\n%s", err, out)
+	}
+	for _, prog := range []string{"sub", "sub2agent"} {
+		cmd := exec.Command(filepath.Join(bin, prog), "run", "--help")
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--output-format") {
+			t.Fatalf("%s did not start the Rust client: %v\n%s", prog, err, out)
+		}
+	}
+	var saved struct {
+		Policy struct{ Shell string }
+		TUI    struct {
+			Theme  string
+			Notify bool
+		}
+	}
+	if _, err := toml.DecodeFile(cfg, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Policy.Shell != "deny" || saved.TUI.Theme != "none" || !saved.TUI.Notify {
+		t.Fatalf("settings lost during upgrade: %+v", saved)
+	}
+}
+
+// Zig's libSystem stub alone cannot link the Rust client's Security,
+// SystemConfiguration and CoreFoundation dependencies. Inspect the actual
+// products, including the architecture shipped under each release name.
+func TestRustDistributionHasNativeClientsForEveryTarget(t *testing.T) {
+	dir := os.Getenv("SUB2AGENT_INSTALL_CLIENTS")
+	if dir == "" {
+		t.Skip("set SUB2AGENT_INSTALL_CLIENTS to the cross-built release directory")
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		path := func(os string) string {
+			return filepath.Join(dir, "sub2agent-"+os+"-"+arch)
+		}
+		linux, err := elf.Open(path("linux"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer linux.Close()
+		if linux.Machine != map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[arch] {
+			t.Errorf("Linux %s: wrong machine %v", arch, linux.Machine)
+		}
+		if linux.Section(".interp") != nil {
+			t.Errorf("Linux %s: dynamic loader required", arch)
+		}
+		darwin, err := macho.Open(path("darwin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer darwin.Close()
+		if darwin.Cpu != map[string]macho.Cpu{"amd64": macho.CpuAmd64, "arm64": macho.CpuArm64}[arch] {
+			t.Errorf("macOS %s: wrong CPU %v", arch, darwin.Cpu)
+		}
+		libraries, err := darwin.ImportedLibraries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, lib := range libraries {
+			if !strings.HasPrefix(lib, "/usr/lib/") && !strings.HasPrefix(lib, "/System/Library/") {
+				t.Errorf("macOS %s: unexpected runtime dependency %s", arch, lib)
+			}
+		}
+		windows, err := pe.Open(path("windows") + ".exe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.Close()
+		if windows.Machine != map[string]uint16{"amd64": pe.IMAGE_FILE_MACHINE_AMD64, "arm64": pe.IMAGE_FILE_MACHINE_ARM64}[arch] {
+			t.Errorf("Windows %s: wrong machine %v", arch, windows.Machine)
+		}
 	}
 }

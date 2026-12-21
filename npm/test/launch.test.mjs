@@ -111,3 +111,25 @@ test("explains a missing platform package", async () => {
   assert.equal(code, 1);
   assert.match(err, /is not installed.*npm i -g sub2agent/s);
 });
+
+// A stale optional platform package can remain hoisted after an upgrade.
+// Starting a different Local Host version than the one installed is unsafe.
+test("an upgrade refuses a stale platform package", { skip: !unix }, async () => {
+  const t = install();
+  const pkg = `@sub2agent/${process.platform}-${process.arch}`;
+  const modules = join(t.dir, "node_modules");
+  const entry = join(modules, "sub2agent", "package.json");
+  const main = JSON.parse(readFileSync(entry, "utf8"));
+  main.version = "0.2.0-rc.1";
+  main.optionalDependencies[pkg] = main.version;
+  writeFileSync(entry, JSON.stringify(main));
+  writeFileSync(join(modules, pkg, "package.json"), JSON.stringify({ name: pkg, version: "0.1.0" }));
+  const child = spawn(process.execPath, [t.launcher, "--version"], {
+    stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, STUB_LOG: t.log },
+  });
+  let error = "";
+  child.stderr.on("data", (chunk) => (error += chunk));
+  assert.equal(await new Promise((resolve) => child.on("exit", resolve)), 1);
+  assert.match(error, /0\.1\.0.*0\.2\.0-rc\.1.*npm i -g sub2agent/);
+  assert.throws(() => readFileSync(t.log), { code: "ENOENT" });
+});

@@ -3,8 +3,8 @@
 #
 #   docker build -t sub2agentd .
 #
-# A host too small to compile Go (the Tencent box has 2 GB of RAM shared
-# with other services) builds the binaries elsewhere and passes them in:
+# A host too small to compile the server and six Rust clients can build
+# the binaries elsewhere and pass them in:
 #
 #   CGO_ENABLED=0 go build -o bin/sub2agentd ./cmd/sub2agentd && make clients
 #   docker build --build-arg BIN_STAGE=prebuilt -t sub2agentd .
@@ -20,6 +20,30 @@
 # seccomp/apparmor/systempaths unconfined (deploy/docker/compose.yaml).
 ARG BIN_STAGE=build
 
+# Keep the Rust version in sync with client/rust-toolchain.toml and the Zig
+# tools with ci.yml. The release and prebuilt stages skip both toolchains.
+FROM --platform=$BUILDPLATFORM rust:1.96.0-trixie AS clients
+WORKDIR /src
+ARG ZIG_VERSION=0.15.2
+ARG CARGO_ZIGBUILD_VERSION=0.23.0
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64) sha=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 ;; \
+      aarch64) sha=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f ;; \
+      *) echo "Unsupported Rust builder architecture" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-$(uname -m)-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz; \
+    echo "$sha  /tmp/zig.tar.xz" | sha256sum -c -; \
+    mkdir /opt/zig; tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig; rm /tmp/zig.tar.xz; \
+    cargo install --locked "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
+ENV PATH="/opt/zig:$PATH"
+COPY Makefile ./
+COPY scripts/darwin-sdk.sh ./scripts/
+RUN scripts/darwin-sdk.sh bin/macos-sdk
+COPY client ./client
+ARG VERSION=0.0.0-dev
+RUN make clients VERSION="$VERSION"
+
 # Keep in step with GO_VERSION in .github/workflows/ci.yml.
 FROM golang:1.27.5-trixie AS build
 WORKDIR /src
@@ -29,11 +53,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 ARG VERSION=0.0.0-dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o /out/sub2agentd ./cmd/sub2agentd
-RUN set -e; for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do \
-      os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe; \
-      GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" \
-        -o /out/clients/sub2agent-$os-$arch$ext ./cmd/sub2agent; \
-    done
+COPY --from=clients /src/bin/clients /out/clients
 
 FROM scratch AS prebuilt
 COPY bin/sub2agentd /out/sub2agentd
@@ -86,6 +106,7 @@ RUN curl -fsSL https://claude.ai/install.sh | HOME=/tmp/claude-install bash \
 
 COPY --link --from=bin /out/sub2agentd /usr/local/bin/sub2agentd
 COPY --link --from=bin /out/clients /usr/local/share/sub2agent/clients
+COPY LICENSE THIRD_PARTY_NOTICES /usr/local/share/sub2agent/
 COPY deploy/docker/sub2agentd.toml /etc/sub2agent/config.toml
 
 RUN mkdir -p /data /opt/agy && chown sub2agent:sub2agent /data

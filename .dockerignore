@@ -1,4 +1,10 @@
 *
+!Makefile
+!scripts/darwin-sdk.sh
+!LICENSE
+!THIRD_PARTY_NOTICES
+!client/
+client/target/
 !go.mod
 !go.sum
 !cmd/

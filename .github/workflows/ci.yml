@@ -27,6 +27,10 @@ env:
   GO_VERSION: "1.27.5"
   GOTOOLCHAIN: local
   NODE_VERSION: "24"
+  # The image, npm packages and GitHub Release use the same Rust artifacts.
+  CLIENT: rust
+  ZIG_VERSION: "0.15.2"
+  CARGO_ZIGBUILD_VERSION: "0.23.0"
 
 jobs:
   linux:
@@ -45,7 +49,7 @@ jobs:
         run: make vet
       - name: go test -race
         run: make test
-      - name: cross-compile
+      - name: Go cross-compile
         run: make cross
       - name: govulncheck
         uses: golang/govulncheck-action@v1
@@ -54,10 +58,31 @@ jobs:
           check-latest: false
       - name: npm launcher tests
         run: node --test npm/test/*.test.mjs
-      - name: build release files
-        run: make dist ${{ inputs.version && format('VERSION={0}', inputs.version) || '' }}
-      - name: npm smoke (linux-x64)
-        run: scripts/npm-smoke.sh dist/npm
+      - name: Prepare rollback packages for the upgrade smoke test
+        run: make npm-packages CLIENT=go DIST=bin/previous VERSION=0.0.0-smoke.0
+      - name: Rust cross toolchain
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Rust toolchain and cargo-zigbuild
+        working-directory: client
+        run: |
+          rustup toolchain install
+          cargo install --locked "cargo-zigbuild@$CARGO_ZIGBUILD_VERSION"
+      - name: Cross-build six Rust clients and assemble release files
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$RELEASE_VERSION" ]; then export VERSION="$RELEASE_VERSION"; fi
+          make cross-rust dist
+          (cd dist/release && sha256sum -c SHA256SUMS)
+      - name: install.sh with the Rust client
+        run: |
+          export SUB2AGENT_INSTALL_CLIENTS=$PWD/dist/release
+          export SUB2AGENT_INSTALL_CLIENT=$SUB2AGENT_INSTALL_CLIENTS/sub2agent-linux-amd64
+          go test -count=1 -run 'TestInstallScript|TestRustDistribution' ./internal/install/
+      - name: npm clean install and Go to Rust upgrade (linux-x64)
+        run: scripts/npm-smoke.sh dist/npm bin/previous/npm
       # A tarball: artifacts are zipped, and zip drops the executable bit
       # the published binaries need.
       - name: pack release files
@@ -69,8 +94,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The Rust client that will replace the Go one. Go is needed too: its
-  # tests compare the port with the Go code on the same input.
+  # The Rust client tests compare the port with Go on the same input.
   rust:
     strategy:
       fail-fast: false
@@ -104,7 +128,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04-arm]
+        include:
+          - { os: macos-latest, platform: darwin-arm64 }
+          - { os: macos-15-intel, platform: darwin-x64 }
+          - { os: windows-latest, platform: win32-x64 }
+          - { os: windows-11-arm, platform: win32-arm64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -128,4 +157,6 @@ jobs:
         run: tar -xf dist.tar
       - name: npm smoke
         shell: bash
-        run: scripts/npm-smoke.sh dist/npm
+        run: |
+          test "$(node -p 'process.platform + "-" + process.arch')" = "${{ matrix.platform }}"
+          scripts/npm-smoke.sh dist/npm

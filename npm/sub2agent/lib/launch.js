@@ -9,6 +9,7 @@
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const manifest = require("../package.json");
 
 const PLATFORMS = {
   "darwin-arm64": "@sub2agent/darwin-arm64",
@@ -34,6 +35,17 @@ function binaryPath() {
       `${pkg} is not installed. npm skips optional dependencies with --omit=optional ` +
         `or when the lockfile came from another platform; reinstall with: npm i -g sub2agent`,
     );
+  }
+  // A stale, hoisted platform package can survive a partial upgrade.
+  // Read the manifest beside this exact binary, not a second resolution.
+  const expected = manifest.optionalDependencies[pkg];
+  if (expected) {
+    const installed = JSON.parse(fs.readFileSync(path.join(path.dirname(file), "..", "package.json"), "utf8"));
+    if (installed.name !== pkg || installed.version !== expected) {
+      throw new Error(
+        `found ${installed.name}@${installed.version}, expected ${pkg}@${expected}. Reinstall with: npm i -g sub2agent@${expected}`,
+      );
+    }
   }
   if (process.platform !== "win32") {
     try {

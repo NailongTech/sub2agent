@@ -69,10 +69,11 @@ for (const p of PLATFORMS) {
     repository: { ...base.repository, directory: "npm" },
     os: [p.os],
     cpu: [p.cpu],
-    files: ["bin"],
+    files: ["bin", "THIRD_PARTY_NOTICES"],
     preferUnplugged: true,
   });
   copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
+  copyFileSync(join(root, "THIRD_PARTY_NOTICES"), join(dir, "THIRD_PARTY_NOTICES"));
   writeFileSync(join(dir, "README.md"), `# ${name}\n\nThe native sub2agent client for ${p.os} ${p.cpu}. Install [\`sub2agent\`](https://www.npmjs.com/package/sub2agent) instead; it picks this package for you.\n`);
   optional[name] = version;
 }

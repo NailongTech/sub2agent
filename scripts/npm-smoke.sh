@@ -3,15 +3,19 @@
 # (npm i -g, into a throwaway prefix, from tarballs only: no registry), and
 # runs every command they provide. Runs on Linux, macOS and Windows (Git Bash).
 #
-#   scripts/npm-smoke.sh dist/npm
+#   scripts/npm-smoke.sh dist/npm [PREVIOUS_DIST_NPM_DIR]
 set -euo pipefail
 
-pkgdir=$(cd "${1:?usage: npm-smoke.sh DIST_NPM_DIR}" && pwd)
+pkgdir=$(cd "${1:?usage: npm-smoke.sh DIST_NPM_DIR [PREVIOUS_DIST_NPM_DIR]}" && pwd)
 # Git Bash paths are for the shell. Node resolves this from its native cwd.
 version=$(cd "$pkgdir/sub2agent" && node -p 'require("./package.json").version')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Ensure a bad command or a stale installation cannot access a real account.
+unset SUB2AGENT_TOKEN SUB2AGENT_SERVER SUB2AGENT_PROG
+export SUB2AGENT_CONFIG="$work/config.toml"
+export npm_config_offline=true
 platform=$(node -p 'process.platform + "-" + process.arch')
 mkdir -p "$work/tgz"
 for dir in "$platform" sub2agent sub2agent-cli; do
@@ -31,13 +35,13 @@ check() { # check PREFIX: run sub and sub2agent from that global prefix
   local bindir=$1/bin
   if [ "${platform%%-*}" = win32 ]; then bindir=$1; fi
   for cmd in sub sub2agent; do
-    out=$(PATH="$bindir:$PATH" "$cmd" --version)
+    out=$("$bindir/$cmd" --version)
     [ "$out" = "$cmd $version" ] || { echo "FAIL: $cmd --version printed '$out', want '$cmd $version'"; exit 1; }
     echo "ok: $cmd --version -> $out"
   done
   # Exit codes pass through the launcher.
   set +e
-  PATH="$bindir:$PATH" sub --no-such-flag >/dev/null 2>&1
+  "$bindir/sub" --no-such-flag >/dev/null 2>&1
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || { echo "FAIL: a failing sub exited 0 through the launcher"; exit 1; }
@@ -48,6 +52,20 @@ check() { # check PREFIX: run sub and sub2agent from that global prefix
 echo "== sub2agent"
 npm i -g --offline --no-audit --no-fund --prefix "$work/p1" "$plat_tgz" "$main_tgz" >/dev/null
 check "$work/p1"
+
+if [ -n "${2:-}" ]; then
+  echo "== upgrade the previous client"
+  old=$(cd "$2" && pwd)
+  old_version=$(cd "$old/sub2agent" && node -p 'require("./package.json").version')
+  mkdir -p "$work/old"
+  for dir in "$platform" sub2agent; do
+    (cd "$old/$dir" && npm pack --silent --pack-destination "$work/old" >/dev/null)
+  done
+  npm i -g --offline --no-audit --no-fund --prefix "$work/upgrade" "$work"/old/*.tgz >/dev/null
+  version=$old_version check "$work/upgrade"
+  npm i -g --offline --no-audit --no-fund --prefix "$work/upgrade" "$plat_tgz" "$main_tgz" >/dev/null
+  check "$work/upgrade"
+fi
 
 # The alias shares the command names, so a global install beside sub2agent
 # would collide: install it into a project and run its own bin scripts,

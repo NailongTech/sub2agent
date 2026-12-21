@@ -6,6 +6,8 @@
 #   npm             sub2agent, sub2agent-cli and @sub2agent/<platform>
 #   ghcr.io         yama-lei/sub2agentd for linux/amd64 and linux/arm64
 #
+# The clients are built from client/ in Rust. The server stays in Go.
+#
 # A version with a pre-release suffix (v0.2.0-rc.1) is marked as such on
 # GitHub, goes to the npm dist-tag "next" and moves no image "latest" tag.
 # Re-running a failed release skips what is already published.
