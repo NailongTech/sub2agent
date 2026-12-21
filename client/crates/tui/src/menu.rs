@@ -534,6 +534,11 @@ mod tests {
                 "/clear",
                 "/copy",
                 "/export",
+                "/diff",
+                "/context",
+                "/status",
+                "/theme",
+                "/help",
                 "/exit"
             ]
         );
@@ -591,6 +596,11 @@ mod tests {
                 "/clear",
                 "/copy",
                 "/export",
+                "/diff",
+                "/context",
+                "/status",
+                "/theme",
+                "/help",
                 "/exit"
             ]
         );

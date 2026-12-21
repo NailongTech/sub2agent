@@ -17,6 +17,14 @@ pub enum Run {
     Resume,
     Copy,
     Export,
+    Diff,
+    Status,
+    Context,
+    Help,
+    Theme,
+    Login,
+    Logout,
+    AddDir,
     Settings,
     Account,
     Exit,
@@ -60,6 +68,7 @@ pub const OWN: &[Own] = &[
     },
     Own {
         name: "account",
+        aliases: &["usage", "cost"],
         about: "sub2agent: agents, quota and usage",
         run: Run::Account,
         first: true,
@@ -96,6 +105,60 @@ pub const OWN: &[Own] = &[
         ..PLAIN
     },
     Own {
+        name: "diff",
+        about: "Show what changed in the git working tree",
+        run: Run::Diff,
+        ..PLAIN
+    },
+    Own {
+        name: "add-dir",
+        about: "Let the agent work in one more folder",
+        input: Some("<path>"),
+        run: Run::AddDir,
+        works: |known| known.caps.is_some_and(AgentCaps::additional_directories),
+        ..PLAIN
+    },
+    Own {
+        name: "context",
+        about: "How full the agent's context is",
+        run: Run::Context,
+        yields: true,
+        ..PLAIN
+    },
+    Own {
+        name: "status",
+        about: "Version, agent, folder and settings",
+        run: Run::Status,
+        ..PLAIN
+    },
+    Own {
+        name: "theme",
+        about: "Dark, light or no colour",
+        run: Run::Theme,
+        ..PLAIN
+    },
+    Own {
+        name: "login",
+        about: "Log in to the agent",
+        run: Run::Login,
+        works: |known| known.caps.is_some_and(can_log_in),
+        ..PLAIN
+    },
+    Own {
+        name: "logout",
+        about: "Log out of the agent",
+        run: Run::Logout,
+        works: |known| known.caps.is_some_and(AgentCaps::logout),
+        ..PLAIN
+    },
+    Own {
+        name: "help",
+        about: "Commands and keys",
+        run: Run::Help,
+        yields: true,
+        ..PLAIN
+    },
+    Own {
         name: "exit",
         aliases: &["quit"],
         about: "Quit",
@@ -106,6 +169,13 @@ pub const OWN: &[Own] = &[
 
 pub fn can_reopen(caps: &AgentCaps) -> bool {
     caps.load_session() || caps.resume_session()
+}
+
+/// Only methods that the agent carries out itself can be used here.
+fn can_log_in(caps: &AgentCaps) -> bool {
+    caps.auth_methods()
+        .iter()
+        .any(|method| matches!(method, acp_client::schema::AuthMethod::Agent(_)))
 }
 
 fn can_choose(caps: &AgentCaps) -> bool {

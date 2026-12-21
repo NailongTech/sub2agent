@@ -4,6 +4,7 @@ mod account;
 mod app;
 mod blocks;
 mod browser;
+mod changes;
 mod choices;
 mod clipboard;
 mod commands;
@@ -12,10 +13,13 @@ mod dialog;
 mod editor;
 mod export;
 mod form;
+mod look;
 mod menu;
 mod modes;
+mod notify;
 mod page;
 mod picker;
+mod reader;
 mod select;
 mod sessions;
 mod settings;
@@ -105,6 +109,7 @@ async fn event_loop(
     let mut agent: Option<UnboundedReceiver<AgentEvent>> = None;
     let mut dirty = false;
     let mut last = Instant::now();
+    let mut bell = notify::Bell::default();
     screen.draw(|frame| view::draw(app, frame, last))?;
     app.connect();
 
@@ -119,6 +124,13 @@ async fn event_loop(
                 screen.clear()?;
             }
             screen.draw(|frame| view::draw(app, frame, now))?;
+            let mut out = std::io::stdout();
+            bell.title(&mut out, &app.title())?;
+            if let Some(news) = app.news()
+                && app.away
+            {
+                bell.ring(&mut out, &news)?;
+            }
             last = now;
             dirty = false;
         }

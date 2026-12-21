@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
+mod commands;
 mod harness;
 mod sessions;
 mod speed;
@@ -18,9 +19,9 @@ use serde_json::{Value, json};
 
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
-const ESC: &str = "\x1b";
+pub(crate) const ESC: &str = "\x1b";
 const UP: &str = "\x1b[A";
-const DOWN: &str = "\x1b[B";
+pub(crate) const DOWN: &str = "\x1b[B";
 const PAGE_UP: &str = "\x1b[5~";
 const PAGE_DOWN: &str = "\x1b[6~";
 const CTRL_END: &str = "\x1b[1;5F";

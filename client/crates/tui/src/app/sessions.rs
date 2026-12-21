@@ -28,7 +28,8 @@ impl App {
         match start {
             Start::New => {
                 self.set_aside(now);
-                let request = acp::NewSessionRequest::new(self.cwd.clone());
+                let request = acp::NewSessionRequest::new(self.cwd.clone())
+                    .additional_directories(self.dirs.clone());
                 self.opening(now, async move {
                     Task::Opened(connection.new_session(request).await)
                 });
@@ -120,13 +121,22 @@ impl App {
     }
 
     fn reopen(&mut self, info: acp::SessionInfo, now: Instant) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| *s.session_id() == info.session_id)
+        {
+            return self.say("This conversation is open", theme::DIM, now, HINT_TIME);
+        }
+        self.reopen_again(info, now);
+    }
+
+    /// Opens a conversation, also the open one, as after `/add-dir`.
+    pub fn reopen_again(&mut self, info: acp::SessionInfo, now: Instant) {
         let Some(connection) = self.connection.clone() else {
             return;
         };
         let id = info.session_id;
-        if self.session.as_ref().is_some_and(|s| *s.session_id() == id) {
-            return self.say("This conversation is open", theme::DIM, now, HINT_TIME);
-        }
         self.set_aside(now);
         let mut session = Session::new(id.clone());
         session.set_title(info.title);
@@ -134,7 +144,9 @@ impl App {
         if connection.caps().load_session() {
             self.stage = Stage::Opening;
             self.since = now;
-            match connection.load_session(acp::LoadSessionRequest::new(id, self.cwd.clone())) {
+            let request = acp::LoadSessionRequest::new(id, self.cwd.clone())
+                .additional_directories(self.dirs.clone());
+            match connection.load_session(request) {
                 Ok(load) => {
                     session.load_started(load);
                     self.load = Some(load);
@@ -149,7 +161,8 @@ impl App {
             "The agent remembers this conversation, but cannot show its earlier messages.",
         );
         self.session = Some(session);
-        let request = acp::ResumeSessionRequest::new(id, self.cwd.clone());
+        let request = acp::ResumeSessionRequest::new(id, self.cwd.clone())
+            .additional_directories(self.dirs.clone());
         self.opening(now, async move {
             Task::Resumed(connection.resume_session(request).await)
         });
@@ -189,7 +202,10 @@ impl App {
     pub fn ready(&mut self, now: Instant) {
         self.stage = Stage::Open;
         self.start = Start::New;
-        if let Some(previous) = self.previous.take() {
+        let open = self.session.as_ref().map(|s| s.session_id().clone());
+        if let Some(previous) = self.previous.take()
+            && Some(previous.session.session_id()) != open.as_ref()
+        {
             self.close(previous.session.session_id().clone());
         }
         for text in std::mem::take(&mut self.waiting) {
@@ -268,6 +284,10 @@ impl App {
             return Some(event);
         };
         let id = previous.session.session_id();
+        // The same conversation opened again: the events are for the new view.
+        if self.session.as_ref().is_some_and(|s| s.session_id() == id) {
+            return Some(event);
+        }
         let mine = match &event {
             AgentEvent::SessionUpdate(update) => update.session_id == *id,
             AgentEvent::PromptFinished { session_id, .. } => session_id == id,

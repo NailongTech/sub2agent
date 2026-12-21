@@ -187,7 +187,9 @@ fn what_the_agent_cannot_do_is_not_offered() {
     app.see("for shortcuts");
     app.keys("/");
     app.see("/clear");
-    app.see("/exit");
+    app.keys("res");
+    app.see("❯ /res");
+    std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!app.text().contains("/resume"), "{}", app.text());
 }
 

@@ -127,6 +127,11 @@ pub fn option_name(
         .config_options()
         .iter()
         .find(|option| option.category.as_ref() == Some(category))?;
+    value_name(option)
+}
+
+/// The name of an option's current value.
+pub fn value_name(option: &acp::SessionConfigOption) -> Option<String> {
     let acp::SessionConfigKind::Select(select) = &option.kind else {
         return None;
     };

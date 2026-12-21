@@ -50,6 +50,8 @@ pub(crate) struct Session {
     /// The running prompt turn, if any.
     pub turn: Option<TurnHandle>,
     pub used_tokens: u64,
+    /// Given with new/load/resume besides the cwd.
+    pub folders: Vec<std::path::PathBuf>,
 }
 
 /// Controls a running prompt turn.
@@ -86,6 +88,7 @@ impl Session {
             modes: scenario.modes.clone(),
             turn: None,
             used_tokens: 0,
+            folders: Vec::new(),
         }
     }
 }
@@ -215,6 +218,10 @@ impl MockAgent {
         }
         if caps.delete {
             sessions = sessions.delete(acp::SessionDeleteCapabilities::new());
+        }
+        if caps.additional_directories {
+            sessions = sessions
+                .additional_directories(acp::SessionAdditionalDirectoriesCapabilities::new());
         }
         let mut agent = acp::AgentCapabilities::new()
             .load_session(caps.load_session)

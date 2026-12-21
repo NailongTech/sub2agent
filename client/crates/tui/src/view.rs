@@ -48,6 +48,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         .draw(rest, frame.buffer_mut(), &header, blocks);
     app.screen.clone_from(frame.buffer_mut());
     app.selection.paint(frame.buffer_mut());
+    crate::look::paint(app.look, frame.buffer_mut());
 }
 
 /// The footer of the transcript mode.
@@ -380,7 +381,7 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-const SHORTCUTS: [(&str, &str); 17] = [
+pub const SHORTCUTS: [(&str, &str); 17] = [
     ("enter", "send, or queue while the agent works"),
     ("shift+enter, ctrl+j, \\ enter", "new line"),
     ("/", "commands; ↑ / ↓ and enter choose, tab completes"),

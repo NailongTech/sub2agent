@@ -14,7 +14,24 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// Longer than a new dialog ignores keys.
 const DIALOG_OPENS: Duration = Duration::from_millis(800);
 
-type Shared = Arc<(Mutex<vt100::Parser>, Condvar)>;
+type Shared = Arc<(Mutex<vt100::Parser<Seen>>, Condvar)>;
+
+/// What the terminal was told besides the screen.
+#[derive(Default)]
+pub struct Seen {
+    pub title: String,
+    pub bells: usize,
+}
+
+impl vt100::Callbacks for Seen {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells += 1;
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = String::from_utf8_lossy(title).into_owned();
+    }
+}
 
 /// How to start `sub-next`, for tests that need more than a scenario.
 pub struct Setup {
@@ -144,6 +161,8 @@ impl App {
             "TMUX",
             "SSH_CONNECTION",
             "NO_COLOR",
+            "KITTY_WINDOW_ID",
+            "TERM_PROGRAM",
         ] {
             command.env_remove(name);
         }
@@ -159,7 +178,12 @@ impl App {
         let child = pty.slave.spawn_command(command).expect("sub-next");
 
         let screen: Shared = Arc::new((
-            Mutex::new(vt100::Parser::new(rows, columns, 0)),
+            Mutex::new(vt100::Parser::new_with_callbacks(
+                rows,
+                columns,
+                0,
+                Seen::default(),
+            )),
             Condvar::new(),
         ));
         let shared = screen.clone();
@@ -188,6 +212,10 @@ impl App {
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
         read(self.screen.0.lock().expect("lock").screen())
+    }
+
+    pub fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
+        read(self.screen.0.lock().expect("lock").callbacks())
     }
 
     pub fn text(&self) -> String {

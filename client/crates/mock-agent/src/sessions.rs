@@ -27,15 +27,27 @@ type SetupState = (
 );
 
 impl MockAgent {
-    fn check_setup(&self, cwd: &Path, mcp_servers: &[acp::McpServer]) -> Result<(), Error> {
+    fn check_setup(
+        &self,
+        cwd: &Path,
+        folders: &[PathBuf],
+        mcp_servers: &[acp::McpServer],
+    ) -> Result<(), Error> {
         self.require_auth()?;
-        if !cwd.is_absolute() {
-            return Err(invalid_params(format!(
-                "cwd must be an absolute path, got {}",
-                cwd.display()
-            )));
+        for path in std::iter::once(cwd).chain(folders.iter().map(PathBuf::as_path)) {
+            if !path.is_absolute() {
+                return Err(invalid_params(format!(
+                    "cwd must be an absolute path, got {}",
+                    path.display()
+                )));
+            }
         }
         let caps = &self.scenario.capabilities;
+        if !folders.is_empty() && !caps.additional_directories {
+            return Err(invalid_params(
+                "additionalDirectories not advertised in sessionCapabilities",
+            ));
+        }
         for server in mcp_servers {
             let unsupported = match server {
                 acp::McpServer::Http(_) => !caps.mcp_http,
@@ -58,12 +70,20 @@ impl MockAgent {
         cx: &Cx,
     ) -> Result<(), Error> {
         let result = self
-            .check_setup(&request.cwd, &request.mcp_servers)
-            .map(|()| self.create_session(request.cwd));
+            .check_setup(
+                &request.cwd,
+                &request.additional_directories,
+                &request.mcp_servers,
+            )
+            .map(|()| self.create_session(request.cwd, request.additional_directories));
         self.finish_setup(responder, result, cx)
     }
 
-    fn create_session(&self, cwd: PathBuf) -> (acp::NewSessionResponse, acp::SessionId) {
+    fn create_session(
+        &self,
+        cwd: PathBuf,
+        folders: Vec<PathBuf>,
+    ) -> (acp::NewSessionResponse, acp::SessionId) {
         let id = self.unique_id("sess");
         let record = SessionRecord {
             session_id: id.clone(),
@@ -74,6 +94,7 @@ impl MockAgent {
         };
         let mut session = Session::new(record, true, &self.scenario);
         session.active = true;
+        session.folders = folders;
         let response = {
             let mut inner = self.lock();
             let response = acp::NewSessionResponse::new(id.clone())
@@ -93,8 +114,9 @@ impl MockAgent {
         cx: &Cx,
     ) -> Result<(), Error> {
         let result = if self.scenario.capabilities.load_session {
-            self.check_setup(&request.cwd, &request.mcp_servers)
-                .and_then(|()| self.activate(&request.session_id, Some(cx)))
+            let folders = &request.additional_directories;
+            self.check_setup(&request.cwd, folders, &request.mcp_servers)
+                .and_then(|()| self.activate(&request.session_id, folders, Some(cx)))
                 .map(|(modes, options)| {
                     let response = acp::LoadSessionResponse::new()
                         .modes(modes)
@@ -114,8 +136,9 @@ impl MockAgent {
         cx: &Cx,
     ) -> Result<(), Error> {
         let result = if self.scenario.capabilities.resume {
-            self.check_setup(&request.cwd, &request.mcp_servers)
-                .and_then(|()| self.activate(&request.session_id, None))
+            let folders = &request.additional_directories;
+            self.check_setup(&request.cwd, folders, &request.mcp_servers)
+                .and_then(|()| self.activate(&request.session_id, folders, None))
                 .map(|(modes, options)| {
                     let response = acp::ResumeSessionResponse::new()
                         .modes(modes)
@@ -134,6 +157,7 @@ impl MockAgent {
     fn activate(
         &self,
         session_id: &acp::SessionId,
+        folders: &[PathBuf],
         replay_to: Option<&Cx>,
     ) -> Result<SetupState, Error> {
         if self
@@ -152,6 +176,7 @@ impl MockAgent {
             .get_mut(&*session_id.0)
             .ok_or_else(|| acp::Error::session_not_found(session_id.clone()))?;
         session.active = true;
+        session.folders = folders.to_vec();
         if let Some(cx) = replay_to {
             for update in &session.record.history {
                 if matches!(update, acp::SessionUpdate::Notice(_)) {

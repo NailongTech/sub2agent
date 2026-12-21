@@ -37,6 +37,8 @@ pub struct DemoInput<'a> {
     pub form_elicitation: bool,
     pub auto_approve: bool,
     pub used_tokens: u64,
+    /// Besides the cwd.
+    pub folders: &'a [std::path::PathBuf],
 }
 
 /// The steps and stop reason for a prompt that matched no scenario turn.
@@ -59,6 +61,18 @@ pub fn plan(input: &DemoInput<'_>) -> (Vec<Step>, acp::StopReason) {
         steps.push(text(HELP));
     } else if let Some(rest) = prompt.strip_prefix("/echo") {
         steps.push(text(rest.trim()));
+    } else if has("folders") {
+        let names: Vec<_> = input
+            .folders
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect();
+        let names = if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        };
+        steps.push(text(&format!("Extra folders: {names}")));
     } else {
         steps.push(text(&format!("You said: {prompt}")));
     }
@@ -304,6 +318,7 @@ mod tests {
             form_elicitation: true,
             auto_approve: false,
             used_tokens: 10,
+            folders: &[],
         }
     }
 

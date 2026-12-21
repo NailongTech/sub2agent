@@ -1,6 +1,7 @@
 //! All state of the interface and how events change it. Nothing here waits:
 //! slow work runs in tasks that report back as [`Task`] events.
 
+mod actions;
 mod sessions;
 mod viewing;
 
@@ -27,6 +28,7 @@ use crate::commands::{Known, Run};
 use crate::composer::{self, Composer};
 use crate::dialog::{self, Answer, Auth, Dialog, Guard, Permission, Url};
 use crate::form::Form;
+use crate::look::{self, Look};
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
 use crate::page::{Action, Page, Reply};
@@ -57,7 +59,11 @@ pub enum Task {
     OptionSet(Change, Result<Vec<acp::SessionConfigOption>, AcpError>),
     /// For the page with this number.
     Page(u64, Reply),
+    /// Work done elsewhere, finished here.
+    Then(Finish),
 }
+
+pub type Finish = Box<dyn FnOnce(&mut App, Instant) + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -158,6 +164,15 @@ pub struct App {
     pub reading: Option<Reading>,
     /// The checklist above the composer (Ctrl+T).
     pub show_plan: bool,
+    /// What `/theme` chose, and what is drawn: `NO_COLOR` may differ.
+    pub chosen_look: Look,
+    pub look: Look,
+    /// Folders added with `/add-dir`.
+    pub dirs: Vec<PathBuf>,
+    /// Whether the agent was busy, and asking, when last looked.
+    watched: (bool, bool),
+    /// The terminal said it lost the focus.
+    pub away: bool,
 }
 
 impl App {
@@ -204,6 +219,11 @@ impl App {
             copy: None,
             reading: None,
             show_plan: false,
+            chosen_look: look::saved(),
+            look: look::current(look::saved()),
+            dirs: Vec::new(),
+            watched: (false, false),
+            away: false,
         }
     }
 
@@ -331,6 +351,7 @@ impl App {
                 }
             }
             Task::OptionSet(change, result) => self.option_set(&change, result, now),
+            Task::Then(finish) => finish(self, now),
         }
         self.sync_dialog(now);
         events
@@ -788,6 +809,8 @@ impl App {
                 },
             },
             Event::Mouse(mouse) => self.mouse(mouse, now),
+            Event::FocusLost => self.away = true,
+            Event::FocusGained => self.away = false,
             _ => {}
         }
     }
@@ -1016,6 +1039,8 @@ impl App {
                 self.page = None;
                 self.save(&name, &text, now);
             }
+            Action::Diff(root, path) => self.show_change(root, path),
+            Action::Theme(choice) => self.set_theme(choice, now),
         }
     }
 
@@ -1037,7 +1062,12 @@ impl App {
             }
             Run::Copy => return self.copy_reply(input, now),
             Run::Export => return self.export(input, now),
-            Run::Clear | Run::Resume => {}
+            Run::Help => return self.show_help(),
+            Run::Diff => return self.show_changes(),
+            Run::Status => return self.show_status(),
+            Run::Context => return self.show_context(),
+            Run::Theme => return self.choose_theme(),
+            Run::Clear | Run::Resume | Run::Login | Run::Logout | Run::AddDir => {}
         }
         if self.connection.is_none() || self.agent_gone() {
             return self.warn("The agent is not running", now);
@@ -1048,6 +1078,9 @@ impl App {
         match command {
             Run::Clear => self.begin(Start::New, now),
             Run::Resume => self.choose_session(input),
+            Run::Login => self.login(now),
+            Run::Logout => self.logout(now),
+            Run::AddDir => self.add_dir(input, now),
             _ => {}
         }
     }

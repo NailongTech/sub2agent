@@ -1,6 +1,7 @@
-//! The pages that take the composer's place: `/settings`, `/account` and
-//! lists to choose from.
+//! The pages that take the composer's place: `/settings`, `/account`, lists
+//! to choose from and text to read.
 
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use acp_client::{AcpError, schema as acp};
@@ -12,7 +13,10 @@ use sub_wire::config::ConfigError;
 use sub_wire::proto::{MeResponse, QuotaResponse, UsageResponse};
 
 use crate::account::Account;
+use crate::changes::{self, Change};
+use crate::look::Look;
 use crate::picker::Picker;
+use crate::reader::Reader;
 use crate::sessions;
 use crate::settings::Settings;
 
@@ -30,6 +34,8 @@ pub enum Reply {
     QuotaRead(Result<QuotaResponse, ApiError>),
     Sessions(Result<Vec<acp::SessionInfo>, AcpError>),
     Deleted(acp::SessionId, Result<(), AcpError>),
+    /// The top of the repository and what changed below it.
+    Changes(Result<(PathBuf, Vec<Change>), String>),
 }
 
 /// What was chosen on a page, for the rest of the interface to do.
@@ -40,6 +46,9 @@ pub enum Action {
     Copy(String),
     /// A new file in the working folder, and its text.
     Save(String, String),
+    /// Show how this file of the repository changed.
+    Diff(PathBuf, String),
+    Theme(Look),
 }
 
 pub struct Page {
@@ -53,6 +62,7 @@ enum Kind {
     Settings(Box<Settings>),
     Account(Box<Account>),
     Picker(Box<Picker>),
+    Reader(Box<Reader>),
 }
 
 pub struct Panel {
@@ -93,6 +103,14 @@ impl Page {
         }
     }
 
+    pub fn reader(id: u64, reader: Reader) -> Self {
+        Self {
+            id,
+            scroll: 0,
+            kind: Kind::Reader(Box::new(reader)),
+        }
+    }
+
     /// What was chosen since the last call.
     pub fn action(&mut self) -> Option<Action> {
         match &mut self.kind {
@@ -106,7 +124,7 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => std::mem::take(&mut settings.work),
             Kind::Account(account) => std::mem::take(&mut account.work),
-            Kind::Picker(_) => Vec::new(),
+            Kind::Picker(_) | Kind::Reader(_) => Vec::new(),
         }
     }
 
@@ -115,7 +133,11 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.answer(answer),
             Kind::Account(account) => account.answer(answer),
-            Kind::Picker(picker) => sessions::answer(picker, answer, open),
+            Kind::Picker(picker) => match answer {
+                Reply::Changes(changes) => changes::answer(picker, changes),
+                answer => sessions::answer(picker, answer, open),
+            },
+            Kind::Reader(_) => {}
         }
     }
 
@@ -123,15 +145,19 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.key(key),
             Kind::Picker(picker) => picker.key(key),
-            Kind::Account(_) if !matches!(key.modifiers, KeyModifiers::NONE) => {}
-            Kind::Account(account) => match key.code {
+            Kind::Account(_) | Kind::Reader(_) if !matches!(key.modifiers, KeyModifiers::NONE) => {}
+            Kind::Account(_) | Kind::Reader(_) => match key.code {
                 KeyCode::Up => self.wheel(-1),
                 KeyCode::Down => self.wheel(1),
                 KeyCode::PageUp => self.wheel(-10),
                 KeyCode::PageDown => self.wheel(10),
                 KeyCode::Home => self.scroll = 0,
                 KeyCode::End => self.scroll = usize::MAX,
-                _ => account.key(key),
+                _ => {
+                    if let Kind::Account(account) = &mut self.kind {
+                        account.key(key);
+                    }
+                }
             },
         }
     }
@@ -141,7 +167,7 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => !settings.cancel_edit(),
             Kind::Picker(picker) => !picker.cancel(),
-            Kind::Account(_) => true,
+            Kind::Account(_) | Kind::Reader(_) => true,
         }
     }
 
@@ -149,7 +175,9 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.step(rows > 0),
             Kind::Picker(picker) => picker.step(rows > 0),
-            Kind::Account(_) => self.scroll = self.scroll.saturating_add_signed(rows),
+            Kind::Account(_) | Kind::Reader(_) => {
+                self.scroll = self.scroll.saturating_add_signed(rows);
+            }
         }
     }
 
@@ -157,7 +185,7 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.click(index),
             Kind::Picker(picker) => picker.click(index),
-            Kind::Account(_) => {}
+            Kind::Account(_) | Kind::Reader(_) => {}
         }
     }
 
@@ -165,7 +193,7 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.paste(text),
             Kind::Picker(picker) => picker.paste(text),
-            Kind::Account(_) => {}
+            Kind::Account(_) | Kind::Reader(_) => {}
         }
     }
 
@@ -174,6 +202,7 @@ impl Page {
             Kind::Settings(settings) => settings.panel(width),
             Kind::Account(account) => account.panel(width),
             Kind::Picker(picker) => picker.panel(width),
+            Kind::Reader(reader) => reader.panel(width),
         }
     }
 }
