@@ -15,6 +15,7 @@ use crate::outside::{Back, Outside};
 use crate::search::Search;
 use crate::shell::{self, Running};
 use crate::theme;
+use crate::vim::{Done, Mode, Ui, Vim};
 
 /// Larger images are refused by most agents.
 const MAX_IMAGE: usize = 5 * 1024 * 1024;
@@ -228,6 +229,40 @@ impl App {
         let history = &self.composer.history;
         let matches = search.matches(history, &self.composer.cwd);
         search.lines(history, &matches, width, rows)
+    }
+
+    /// Vim keys come first; None when vim used the key.
+    pub(super) fn vim_key(&mut self, key: KeyEvent) -> Option<KeyEvent> {
+        if self.vim.is_none() || self.dialog.is_some() || self.page.is_some() || self.help {
+            return Some(key);
+        }
+        // Esc first closes a list or stops a command, as without vim.
+        let busy = self.shell.is_some() || self.menu_entries().is_some();
+        let vim = self.vim.as_mut()?;
+        if busy && key.code == KeyCode::Esc && vim.mode == Mode::Insert {
+            return Some(key);
+        }
+        match vim.key(&mut self.composer.editor, &key) {
+            Done::Taken => None,
+            Done::Pass => Some(key),
+            Done::As(code) => Some(KeyEvent::new(code, KeyModifiers::NONE)),
+        }
+    }
+
+    pub(super) fn toggle_vim(&mut self, now: Instant) {
+        let _ = self.composer.submit();
+        self.vim = self.vim.is_none().then(Vim::default);
+        let on = self.vim.is_some();
+        if let Err(error) = (Ui { vim: on }).save() {
+            self.warn(format!("Could not keep the setting: {error}"), now);
+            return;
+        }
+        let text = if on {
+            "Vim keys on · esc for normal mode"
+        } else {
+            "Vim keys off"
+        };
+        self.say(text, theme::DIM, now, HINT_TIME);
     }
 
     /// Pasted text: a placeholder if it is long, an image if it names one.

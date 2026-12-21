@@ -370,3 +370,28 @@ fn ctrl_r_finds_an_earlier_prompt_and_esc_keeps_the_draft() {
     app.until("the match in place", |s| cursor_row(s) == "❯ beta two");
     app.gone("esc cancels");
 }
+
+#[test]
+fn vim_keys_edit_the_draft_and_stay_on_after_a_restart() {
+    let mut app = App::mock(Value::Null);
+    app.see("Mock Fast");
+    app.send("/vim");
+    app.see("-- INSERT --");
+    app.keys("one two three");
+    app.keys(ESC);
+    app.see("-- NORMAL --");
+    app.keys("0dw");
+    app.until("the first word gone", |s| cursor_row(s) == "❯ two three");
+    app.keys("A four\r");
+    app.see("You said: two three four");
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+    let dir = app.take_dir();
+    let file = dir.path().join("config/tui/ui.json");
+    let mode = std::fs::metadata(&file).expect("ui").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let app = App::mock_in(dir, Value::Null, &[]);
+    app.see("-- INSERT --");
+}

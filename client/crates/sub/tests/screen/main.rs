@@ -510,8 +510,8 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     let mut app = App::mock(json!({"commands": commands, "config_options": [], "modes": null}));
     app.see("for shortcuts");
     app.keys("/");
-    app.see("number 05");
-    assert!(!app.text().contains("number 06"), "{}", app.text());
+    app.see("number 04");
+    assert!(!app.text().contains("number 05"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
     app.keys(UP);

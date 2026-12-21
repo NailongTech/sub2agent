@@ -8,9 +8,10 @@ use crate::choices::one_line;
 use crate::modes::{Modes, Source, values};
 
 /// Commands of this program; an agent's own of the same name are hidden.
-const OWN: [(&str, &str); 3] = [
+const OWN: [(&str, &str); 4] = [
     ("settings", "sub2agent: server, key, policy, sync"),
     ("account", "sub2agent: agents, quota and usage"),
+    ("vim", "Switch vim keys on or off"),
     ("exit", "Quit"),
 ];
 
@@ -293,9 +294,9 @@ fn commands(session: Option<&Session>, settings: &[Setting]) -> Vec<Entry> {
         .iter()
         .map(|setting| entry(&setting.command, setting.about.clone(), Then::Value))
         .collect();
-    let [settings, account, exit] =
+    let [settings, account, vim, exit] =
         OWN.map(|(name, about)| entry(name, about.to_string(), Then::Nothing));
-    all.extend([settings, account]);
+    all.extend([settings, account, vim]);
     for command in session.map(Session::commands).unwrap_or_default() {
         let new = entry(
             &command.name,
@@ -520,7 +521,10 @@ mod tests {
             &["ok", "ok", "two words", "a\u{1b}[31mb", "", "exit"],
             vec![],
         );
-        assert_eq!(labels(&s, "/"), ["/settings", "/account", "/ok", "/exit"]);
+        assert_eq!(
+            labels(&s, "/"),
+            ["/settings", "/account", "/vim", "/ok", "/exit"]
+        );
     }
 
     #[test]
@@ -567,7 +571,14 @@ mod tests {
         );
         assert_eq!(
             labels(&s, "/"),
-            ["/persona", "/settings", "/account", "/fast", "/exit"]
+            [
+                "/persona",
+                "/settings",
+                "/account",
+                "/vim",
+                "/fast",
+                "/exit"
+            ]
         );
         assert_eq!(labels(&s, "/persona "), ["on", "off"]);
         assert!(labels(&s, "/fast ").is_empty());

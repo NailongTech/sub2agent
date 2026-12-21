@@ -404,8 +404,15 @@ fn draw_footer(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
     } else {
         Span::styled("? for shortcuts", theme::DIM)
     };
-    let used = editor::columns(&left.content) + 2;
-    put(frame, area, &[Line::from(vec![Span::raw("  "), left])]);
+    let vim = match app.vim.as_ref().map(|vim| vim.mode) {
+        _ if app.composer.shell || app.hint.is_some() => "",
+        Some(crate::vim::Mode::Insert) => "-- INSERT -- ",
+        Some(crate::vim::Mode::Normal) => "-- NORMAL -- ",
+        None => "",
+    };
+    let used = editor::columns(vim) + editor::columns(&left.content) + 2;
+    let vim = Span::styled(vim, theme::DIM);
+    put(frame, area, &[Line::from(vec![Span::raw("  "), vim, left])]);
 
     // What does not fit beside the left part is left out.
     let mut right = settings(app);

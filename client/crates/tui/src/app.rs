@@ -153,6 +153,8 @@ pub struct App {
     files: complete::Files,
     /// Ctrl+R is searching the history.
     pub search: Option<crate::search::Search>,
+    /// Vim keys, when switched on.
+    pub vim: Option<crate::vim::Vim>,
 }
 
 impl App {
@@ -198,6 +200,7 @@ impl App {
             model_draft: None,
             files: complete::Files::default(),
             search: None,
+            vim: crate::vim::Ui::load().vim.then(crate::vim::Vim::default),
         }
     }
 
@@ -855,6 +858,9 @@ impl App {
         if self.search.is_some() {
             return self.search_key(&key);
         }
+        let Some(key) = self.vim_key(key) else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
@@ -1004,6 +1010,7 @@ impl App {
             }
             "/settings" => return self.open_page(Page::settings, now),
             "/account" => return self.open_page(Page::account, now),
+            "/vim" => return self.toggle_vim(now),
             _ => {}
         }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {

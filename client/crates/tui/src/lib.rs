@@ -24,6 +24,7 @@ mod terminal;
 mod theme;
 mod transcript;
 mod view;
+mod vim;
 
 use std::future::poll_fn;
 use std::io::{IsTerminal, Write};

@@ -94,10 +94,6 @@ impl Editor {
     }
 
     /// Moves the cursor to `offset` or the next place it can be at.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by completion and search, which come next")
-    )]
     pub fn set_position(&mut self, offset: usize) {
         let offset = self.text.ceil_char_boundary(offset);
         self.move_to(self.out_of_chip(self.snap_forward(offset), true));
