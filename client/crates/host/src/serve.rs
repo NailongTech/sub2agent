@@ -65,6 +65,7 @@ pub fn serve(
             }
         });
     }
+    let (defer_stop_reply, pending_stops) = std::sync::mpsc::channel();
     let mut workers = Vec::new();
     let mut result = Ok(());
     while !stop.stopped() {
@@ -85,14 +86,33 @@ pub fn serve(
         let socket = Arc::new(socket);
         let peer = Arc::downgrade(&socket);
         let (host, end) = (host.clone(), end.clone());
-        let worker = thread::spawn(move || handle(&host, &socket, &*end));
+        let defer_stop_reply = defer_stop_reply.clone();
+        let worker = thread::spawn(move || {
+            handle(&host, &socket, &|| {
+                let _ = defer_stop_reply.send(socket.clone());
+                end();
+            });
+        });
         workers.push((peer, worker));
         workers.retain(|(_, w)| !w.is_finished());
     }
     *lock(&stop.waker) = None;
     // Keep the startup lock until the old generation has stopped.
-    host.shutdown();
+    let cleanup = host.shutdown_and_wait();
     listener.close();
+    // A successful stop means the endpoint is available for an immediate
+    // restart. Retain the requesting sockets through process cleanup only.
+    for peer in pending_stops.try_iter() {
+        let reply = HelloReply {
+            proto: PROTOCOL_VERSION,
+            version: host.version(),
+            ok: cleanup.is_ok(),
+            error: cleanup.err().unwrap_or_default().into(),
+            ..HelloReply::default()
+        };
+        let _ = peer.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = write_json(&peer, &reply);
+    }
     for (peer, _) in &workers {
         if let Some(peer) = peer.upgrade() {
             let _ = peer.shutdown(std::net::Shutdown::Both);
@@ -152,10 +172,6 @@ fn handle(host: &Arc<Host>, socket: &Socket, stop_host: &dyn Fn()) {
             if live > 0 {
                 return reply(refuse("sessions are live: close them first", live));
             }
-            reply(HelloReply {
-                ok: true,
-                ..HelloReply::default()
-            });
             host.log("stop requested");
             return stop_host();
         }

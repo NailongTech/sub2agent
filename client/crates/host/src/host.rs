@@ -610,6 +610,11 @@ impl Host {
 
     /// Ends every session and client.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_and_wait();
+    }
+
+    /// Only acknowledge a clean stop when every generation reported exit.
+    pub(crate) fn shutdown_and_wait(&self) -> Result<(), &'static str> {
         self.with(|s| {
             s.stopped = true;
             let ids: Vec<_> = s.live.keys().cloned().collect();
@@ -632,8 +637,11 @@ impl Host {
             .wait_timeout_while(state, limit, |s| !s.processes.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         if !state.processes.is_empty() {
-            state.logf("Host: timed out waiting for agent cleanup");
+            let why = "Host: timed out waiting for agent cleanup";
+            state.logf(why);
+            return Err(why);
         }
+        Ok(())
     }
 
     fn agent_event(&self, session: &str, generation: &str, event: Event) {

@@ -353,12 +353,8 @@ fn completed_ping_releases_its_socket_while_the_host_keeps_running() {
     assert_eq!(input.read_line(&mut line).expect("EOF after reply"), 0);
 }
 
-/// A detached process may stop reading stdin. The Local Host must not
-/// exit before its cleanup worker has reaped the old process.
 #[cfg(unix)]
-#[test]
-fn host_shutdown_waits_for_already_closed_agents_which_ignore_eof() {
-    let f = Fixture::new();
+fn host_with_agent_ignoring_eof(f: &Fixture) -> Running {
     let mut cfg = f.mock_config(scenario());
     cfg.local.agents[0].command = vec![
         "/bin/sh".into(),
@@ -375,7 +371,37 @@ fn host_shutdown_waits_for_already_closed_agents_which_ignore_eof() {
     ];
     let mut timers = fast();
     timers.stop_grace = Duration::from_millis(300);
-    let mut host = Running::start(&f.paths, "1.0", cfg, timers);
+    Running::start(&f.paths, "1.0", cfg, timers)
+}
+
+/// A fresh `sub -r` after `sub host stop` used to connect to the dying
+/// generation and fail with "Local Host hello: Connection reset by peer".
+#[cfg(unix)]
+#[test]
+fn host_stop_releases_endpoint_before_acknowledging() {
+    let f = Fixture::new();
+    let old = host_with_agent_ignoring_eof(&f);
+    let mut c = terminal(&f);
+    let id = c.new_session(&f.ws);
+    c.hang_up();
+    wait_for("client to detach", || old.host.busy_count() == 0);
+    ipc::stop(&f.paths).expect("stop");
+
+    let listener = ipc::listen(&f.paths).expect("old Host still owns the endpoint");
+    let _new = Running::on(listener, "1.0", f.mock_config(echo()), fast(), None);
+    let mut resumed = terminal(&f);
+    load(&mut resumed, &f, &id);
+    resumed.prompt(&id, "fresh");
+    assert!(resumed.text().contains("echo:fresh"));
+}
+
+/// A detached process may stop reading stdin. The Local Host must not
+/// exit before its cleanup worker has reaped the old process.
+#[cfg(unix)]
+#[test]
+fn host_shutdown_waits_for_already_closed_agents_which_ignore_eof() {
+    let f = Fixture::new();
+    let mut host = host_with_agent_ignoring_eof(&f);
     let mut c = terminal(&f);
     let id = c.new_session(&f.ws);
     let pid = std::fs::read_to_string(Path::new(&f.ws).join("agent.pid")).expect("pid");
@@ -439,4 +465,57 @@ fn a_late_connection_cannot_start_work_after_host_shutdown() {
     let live = r.host.live_count();
     r.host.shutdown();
     assert_eq!(live, 0);
+}
+
+/// If a source fails to confirm its agent exited, stop must not tell the
+/// caller that cleanup succeeded. Keep real IPC and a real child, withholding
+/// just the terminal event from the Host.
+#[test]
+fn host_stop_reports_unconfirmed_process_cleanup() {
+    use std::sync::Arc;
+    use sub_host::agents::Agent;
+    use sub_host::runtime::{Event, Log, Sink};
+    use sub_host::{Link, Source};
+    use sub_wire::config::ClientConfig;
+
+    struct MissingExit;
+    impl Source for MissingExit {
+        fn name(&self) -> &str {
+            "local"
+        }
+
+        fn agents(&self, cfg: &ClientConfig) -> Vec<Agent> {
+            hermetic().agents(cfg)
+        }
+
+        fn start(
+            &self,
+            agent: &Agent,
+            workspace: &str,
+            version: &str,
+            log: Log,
+            sink: Sink,
+        ) -> Result<Box<dyn Link>, String> {
+            let filter = Arc::new(move |event| {
+                if !matches!(event, Event::Exited(_)) {
+                    sink(event);
+                }
+            });
+            hermetic().start(agent, workspace, version, log, filter)
+        }
+    }
+
+    let f = Fixture::new();
+    let host = Running::start_with(&f.paths, "1.0", f.mock_config(echo()), fast(), |o| {
+        o.sources = vec![Arc::new(MissingExit)];
+        o.timers.stop_grace = Duration::from_millis(50);
+    });
+    let mut c = terminal(&f);
+    c.new_session(&f.ws);
+    c.hang_up();
+    wait_for("client to leave", || host.host.busy_count() == 0);
+    let err = ipc::stop(&f.paths).expect_err("reported clean shutdown without an exit event");
+    assert!(err.to_string().contains("agent cleanup"), "{err}");
+    wait_for("Host exit", || host.finished());
+    assert!(!f.paths.socket.exists());
 }

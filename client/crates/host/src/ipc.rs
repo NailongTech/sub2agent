@@ -269,9 +269,10 @@ pub fn ping(paths: &Paths, timeout: Duration) -> Result<HelloReply, IpcError> {
     simple(paths, "ping", timeout)
 }
 
-/// Asks the Host to exit; it refuses while sessions are live.
+/// Asks the Host to exit. Busy sessions make it refuse. Allow for both
+/// shutdown grace periods and reaping before the startup lock is released.
 pub fn stop(paths: &Paths) -> Result<HelloReply, IpcError> {
-    simple(paths, "stop", Duration::from_secs(5))
+    simple(paths, "stop", Duration::from_secs(10))
 }
 
 /// Opens an ACP connection to the Host of `paths`, starting one with
