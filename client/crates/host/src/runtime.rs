@@ -73,6 +73,12 @@ impl Runtime {
             .split_first()
             .ok_or_else(|| format!("{} has no command", agent.id))?;
         let mut cmd = Command::new(program);
+        if agent.source == crate::agents::SOURCE_LOCAL {
+            // Local vendor agents use their own credentials. Apply the
+            // user's explicit agent.env after removing inherited Host state.
+            cmd.env_remove("SUB2AGENT_TOKEN")
+                .env_remove("SUB2AGENT_HOST_CLOUD_SCOPE");
+        }
         cmd.args(args)
             .current_dir(dir)
             .envs(agent.env.iter().map(|(k, v)| (k, v.expose())))

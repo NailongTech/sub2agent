@@ -80,7 +80,10 @@ func (x *Index) Get(id string) (SessionRecord, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	r, ok := x.rows[id]
-	return r, ok
+	if !ok || r.Source != SourceLocal {
+		return SessionRecord{}, false
+	}
+	return r, true
 }
 
 // Put adds or replaces a session and saves the index. A native id already
@@ -114,7 +117,9 @@ func (x *Index) List(workspace string) []SessionRecord {
 	x.mu.Lock()
 	out := make([]SessionRecord, 0, len(x.rows))
 	for _, r := range x.rows {
-		if workspace == "" || r.Workspace == workspace {
+		// This Host cannot verify the sign-in of a Rust cloud session.
+		// Keep those rows on disk without exposing them to local clients.
+		if r.Source == SourceLocal && (workspace == "" || r.Workspace == workspace) {
 			out = append(out, r)
 		}
 	}

@@ -261,3 +261,29 @@ fn transcript_does_not_follow_links_out_of_the_session_folder() {
         .append(&p)
         .unwrap();
 }
+
+/// The test process has a disposable sign-in. No command started through
+/// the local gate should inherit any of those values.
+#[test]
+fn shell_tools_never_inherit_sub2agent_credentials() {
+    const CHILD: &str = "SUB2AGENT_TEST_SHELL_CREDENTIALS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secrets::shell_tools_never_inherit_sub2agent_credentials",
+            ])
+            .env(CHILD, "1")
+            .env("SUB2AGENT_TOKEN", "test-only-placeholder")
+            .env("SUB2AGENT_HOST_CLOUD_SCOPE", "test-only-scope")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let home = Home::new(&[]);
+    let rt = home.runtime(Shell::Allow);
+    let script = r#"if [ -n "$SUB2AGENT_TOKEN$SUB2AGENT_HOST_CLOUD_SCOPE" ]; then echo present; else echo cleared; fi"#;
+    let output = run(&rt, "Bash", json!({"command":script})).unwrap();
+    assert_eq!(output, "cleared");
+}

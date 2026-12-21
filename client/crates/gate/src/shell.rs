@@ -42,6 +42,9 @@ fn bash(script: &str, cwd: &Path) -> Result<(Command, PathBuf), String> {
         .arg(script)
         .current_dir(cwd)
         .env("PWD", cwd)
+        // The desktop sign-in is for the client, never a tool or job.
+        .env_remove("SUB2AGENT_TOKEN")
+        .env_remove("SUB2AGENT_HOST_CLOUD_SCOPE")
         .stdin(Stdio::null());
     Ok((cmd, bash))
 }
