@@ -64,14 +64,23 @@ fn start(agent: &MockAgent, request: &acp::PromptRequest) -> Result<TurnPlan, Er
                 "a prompt turn is already running for this session",
             ));
         }
-        for block in &request.prompt {
+        // Scripts match the full request, including handoff notes. The
+        // interactive demo must not treat assistant-only context as user
+        // commands, a session title or user-visible replay.
+        let visible = request.prompt.iter().filter(|block| {
+            !matches!(block, acp::ContentBlock::Text(t)
+                if matches!(t.annotations.as_ref().and_then(|a| a.audience.as_deref()),
+                            Some([acp::Role::Assistant])))
+        });
+        let input = prompt_text(visible.clone());
+        for block in visible {
             let chunk = acp::ContentChunk::new(block.clone());
             session
                 .record
                 .history
                 .push(acp::SessionUpdate::UserMessageChunk(chunk));
         }
-        let new_title = session.record.title.is_none().then(|| title_for(&text));
+        let new_title = session.record.title.is_none().then(|| title_for(&input));
         if new_title.is_some() {
             session.record.title.clone_from(&new_title);
         }
@@ -90,7 +99,7 @@ fn start(agent: &MockAgent, request: &acp::PromptRequest) -> Result<TurnPlan, Er
         let (steps, stop_reason) = match agent.scenario.find_turn(&text) {
             Some(turn) => (turn.steps.clone(), turn.stop_reason),
             None => demo::plan(&demo::DemoInput {
-                prompt: &text,
+                prompt: &input,
                 session_id: &request.session_id,
                 cwd: &session.record.cwd,
                 turn_id: &turn_id,
@@ -133,9 +142,9 @@ fn auto_approve(session: &Session) -> bool {
 
 /// The prompt's text blocks, joined by newlines; an image shows as its
 /// type, so tests can see that it came.
-pub fn prompt_text(prompt: &[acp::ContentBlock]) -> String {
+fn prompt_text<'a>(prompt: impl IntoIterator<Item = &'a acp::ContentBlock>) -> String {
     prompt
-        .iter()
+        .into_iter()
         .filter_map(|block| match block {
             acp::ContentBlock::Text(text) => Some(text.text.clone()),
             acp::ContentBlock::Image(image) => Some(format!("[{} image]", image.mime_type)),

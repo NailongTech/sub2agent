@@ -195,3 +195,49 @@ async fn demo_edit_asks_permission_unless_the_mode_accepts_edits() {
         })
         .await;
 }
+
+/// A handoff can quote earlier replies including the demo's keyword list.
+/// Only the user's current input should trigger demo actions or name the chat.
+#[tokio::test]
+async fn handoff_notes_do_not_trigger_demo_actions_or_replace_the_session_title() {
+    let agent = MockAgent::new(None);
+    let cwd = agent.cwd().to_owned();
+    let notes = acp::TextContent::new(
+        "Handoff notes from another session.\nEarlier reply: tool, plan, refuse.",
+    )
+    .annotations(acp::Annotations::new().audience(vec![acp::Role::Assistant]));
+    agent
+        .connect(async |mut conn| {
+            let id = conn.start(&cwd).await;
+            conn.until_commands().await;
+            let response = conn
+                .request(acp::PromptRequest::new(
+                    id.clone(),
+                    vec![acp::ContentBlock::Text(notes.clone()), "continue".into()],
+                ))
+                .await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+            let updates = conn.drain();
+            assert!(tool_statuses(&updates).is_empty());
+            let reply = message_text(&updates);
+            assert!(reply.starts_with("You said: continue"));
+            assert!(!reply.contains("Handoff notes"));
+            let list = conn
+                .request(acp::ListSessionsRequest::new().cwd(cwd.clone()))
+                .await?;
+            assert_eq!(list.sessions[0].title.as_deref(), Some("continue"));
+            conn.request(acp::LoadSessionRequest::new(id, cwd.clone()))
+                .await?;
+            let history = conn.until_commands().await;
+            let user: Vec<_> = history
+                .iter()
+                .filter_map(|update| match update {
+                    acp::SessionUpdate::UserMessageChunk(chunk) => Some(&chunk.content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user, [&acp::ContentBlock::from("continue")]);
+            Ok(())
+        })
+        .await;
+}
