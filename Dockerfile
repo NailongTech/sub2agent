@@ -104,10 +104,11 @@ RUN curl -fsSL https://claude.ai/install.sh | HOME=/tmp/claude-install bash \
     && rm -rf /tmp/claude-install \
     && claude --version
 
-COPY --link --from=bin /out/sub2agentd /usr/local/bin/sub2agentd
-COPY --link --from=bin /out/clients /usr/local/share/sub2agent/clients
-COPY LICENSE THIRD_PARTY_NOTICES /usr/local/share/sub2agent/
-COPY deploy/docker/sub2agentd.toml /etc/sub2agent/config.toml
+# Build contexts unpacked with umask 077 must still work as the service user.
+COPY --link --chmod=0755 --from=bin /out/sub2agentd /usr/local/bin/sub2agentd
+COPY --link --chmod=0755 --from=bin /out/clients /usr/local/share/sub2agent/clients
+COPY --chmod=0644 LICENSE THIRD_PARTY_NOTICES /usr/local/share/sub2agent/
+COPY --chmod=0644 deploy/docker/sub2agentd.toml /etc/sub2agent/config.toml
 
 RUN mkdir -p /data /opt/agy && chown sub2agent:sub2agent /data
 USER sub2agent
