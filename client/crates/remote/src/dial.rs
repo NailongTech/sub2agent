@@ -13,7 +13,7 @@ use rustls::{ClientConfig, RootCertStore};
 use sub_wire::Secret;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_socks::tcp::Socks5Stream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -189,26 +189,63 @@ async fn connect_tcp(host: &str, port: u16) -> Result<Box<dyn Stream>, Failure> 
     let all: Vec<SocketAddr> = found
         .map_err(|_| Failure::UnknownHost(host.to_string()))?
         .collect();
+    connect_resolved(host, all).await
+}
+
+async fn connect_resolved(host: &str, all: Vec<SocketAddr>) -> Result<Box<dyn Stream>, Failure> {
     let Some(first) = all.first().copied() else {
         return Err(Failure::UnknownHost(host.to_string()));
     };
     let (now, later): (Vec<_>, Vec<_>) = all
         .into_iter()
         .partition(|a| a.is_ipv4() == first.is_ipv4());
-    let now = std::pin::pin!(each(now));
-    let later = std::pin::pin!(async {
-        sleep(FALLBACK).await;
-        each(later).await
-    });
-    let tcp = match futures::future::select(now, later).await {
-        futures::future::Either::Left((Ok(tcp), _))
-        | futures::future::Either::Right((Ok(tcp), _)) => tcp,
-        futures::future::Either::Left((Err(e), rest)) => rest.await.map_err(|_| e)?,
-        futures::future::Either::Right((Err(_), rest)) => rest.await?,
-    };
+    let tcp = connect_families(now, later).await?;
     // Every key typed is a frame of its own: never wait to fill a packet.
     tcp.set_nodelay(true)?;
     Ok(Box::new(tcp))
+}
+
+async fn connect_families(now: Vec<SocketAddr>, later: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    if later.is_empty() {
+        return each(now).await;
+    }
+    // Stagger only while the preferred family is still trying. An immediate
+    // refusal must leave the remaining dial budget to the other family.
+    let mut first = std::pin::pin!(each(now));
+    if let Ok(result) = timeout(FALLBACK, &mut first).await {
+        return match result {
+            Ok(tcp) => Ok(tcp),
+            Err(e) => each(later).await.map_err(|_| e),
+        };
+    }
+    let mut second = std::pin::pin!(each(later));
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(tcp) => Ok(tcp),
+            Err(e) => second.await.map_err(|_| e),
+        },
+        result = &mut second => match result {
+            Ok(tcp) => Ok(tcp),
+            Err(_) => first.await,
+        },
+    }
+}
+
+#[tokio::test]
+async fn refused_ipv6_does_not_consume_the_entire_ipv4_dial_budget() {
+    // localhost can resolve to ::1 first, with a relay listening only on IPv4.
+    // Port zero cannot have a listening service.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addresses = vec!["[::1]:0".parse().unwrap(), listener.local_addr().unwrap()];
+    let mut stream = timeout(FALLBACK, connect_resolved("localhost", addresses))
+        .await
+        .expect("IPv4 was delayed after IPv6 already failed")
+        .expect("IPv4 listener");
+    stream.write_all(b"ok").await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut received = [0; 2];
+    peer.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"ok");
 }
 
 async fn each(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
