@@ -148,3 +148,43 @@ func TestVTLineDrawingCharsetCellsUnknown(t *testing.T) {
 		t.Fatalf("charset tracking wrong: %q", rowText(s, 0))
 	}
 }
+
+// A resize dropped the saved cursor, so leaving the alternate screen put
+// the model's cursor at the top left and called that certain; predictions
+// were then drawn there.
+func TestVTResizeInAltScreenLeavesCursorUncertain(t *testing.T) {
+	for _, seq := range [][2]string{{"\x1b[?1049h", "\x1b[?1049l"}, {"\x1b7", "\x1b8"}} {
+		s := newVTScreen(20, 5)
+		s.feed([]byte("\x1b[2J\x1b[3;4H" + seq[0] + "\x1b[1;1H"))
+		s.resize(30, 6)
+		s.feed([]byte(seq[1]))
+		if s.certain {
+			t.Errorf("%q after a resize: cursor %d,%d called certain", seq[1], s.cy, s.cx)
+		}
+	}
+}
+
+// A resize between two halves of a sequence lost the first half, and the
+// pen then differed from the terminal's.
+func TestVTResizeKeepsHalfReadSequence(t *testing.T) {
+	s := newVTScreen(20, 5)
+	s.feed([]byte("\x1b[2J\x1b[3"))
+	s.resize(30, 6)
+	s.feed([]byte("1m\x1b[1;1Hx"))
+	if g := s.cell(0, 0).p.sgr(); g != "\x1b[0;31m" {
+		t.Errorf("pen %q", g)
+	}
+}
+
+// Every combining mark was added to the cell: output of nothing else grew
+// it without limit, copying it each time.
+func TestVTEndlessCombiningMarksDoNotGrowACell(t *testing.T) {
+	s := newVTScreen(20, 5)
+	s.feed([]byte("\x1b[2J\x1b[1;1He"))
+	for i := 0; i < 1000; i++ {
+		s.feed([]byte("\u0301"))
+	}
+	if c := s.cell(0, 0); len(c.s) > 31 || c.known {
+		t.Errorf("the cell holds %d bytes, known=%v", len(c.s), c.known)
+	}
+}

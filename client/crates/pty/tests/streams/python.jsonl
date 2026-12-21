@@ -1,0 +1,8 @@
+{"resize": [80, 24]}
+{"out": "Python 3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0] on linux\r\nType \"help\", \"copyright\", \"credits\" or \"license\" for more information.\r\n>>> "}
+{"out": "x = '漢字 text'\r\n>>> "}
+{"out": "print(x * 12)\r\n漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text漢字 text\r\n>>> "}
+{"out": "for i in range(30): print(i, end=' ')\r\n\r\n... 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 >>> "}
+{"out": "abc\b \b\b \b\b \b^[[A^[[A^A^[[C^[[C^E\r\n  File \"<stdin>\", line 1\r\n    \u001b[A\u001b[A\u0001\u001b[C\u001b[C\u0005\r\n    ^\r\nSyntaxError: invalid non-printable character U+001B\r\n>>> "}
+{"resize": [40, 10]}
+{"out": "1/0\r\nTraceback (most recent call last):\r\n  File \"<stdin>\", line 1, in <module>\r\nZeroDivisionError: division by zero\r\n>>> "}
