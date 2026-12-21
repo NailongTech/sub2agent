@@ -314,3 +314,65 @@ func TestConfigWithoutHomeIsNotReadFromTheCurrentDirectory(t *testing.T) {
 		t.Errorf("UpdateClient: err = %v; want ErrNoPath", err)
 	}
 }
+
+// The Rust client will keep its settings in [tui] (dev-docs/plan-tui.md §7
+// T5); the last Go client must still load such a file, and an update by Go
+// must keep that table as it was.
+func TestTUITableFromTheRustClientLoadsAndSurvivesAnUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	body := "server = \"wss://example.test/v1/session\"\n\n[tui]\ntheme = \"dark\"\nwidth = 100\n\n[tui.keys]\nsend = \"enter\"\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClient(path); err != nil {
+		t.Fatalf("config with [tui] refused: %v", err)
+	}
+	if err := UpdateClient(path, func(c *ClientConfig) { c.Token = "sub_k_x" }); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := cfg.TUI["keys"].(map[string]any)
+	if cfg.TUI["theme"] != "dark" || cfg.TUI["width"] != int64(100) || keys["send"] != "enter" {
+		t.Fatalf("[tui] changed by an update: %#v", cfg.TUI)
+	}
+	// Still a table: anything else is refused, not dropped.
+	if err := os.WriteFile(path, []byte("tui = \"dark\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClient(path); err == nil {
+		t.Fatal("tui = \"dark\" loaded")
+	}
+	// Go never writes an empty [tui].
+	empty := filepath.Join(t.TempDir(), "config.toml")
+	if err := UpdateClient(empty, func(c *ClientConfig) {}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(empty); strings.Contains(string(b), "tui") {
+		t.Fatalf("empty [tui] written:\n%s", b)
+	}
+}
+
+func TestTUIInvalidPreferencesAreNotWrittenBackToTheRustClient(t *testing.T) {
+	for _, text := range []string{
+		"[tui]\ntheme = 'invalid'\n",
+		"[tui]\nnotify = 1\n",
+		"TUI = 'light'\n",
+		"[TUI]\nNotify = 'yes'\n",
+		"[tui]\ntheme = 'dark'\nTHEME = 'light'\n",
+		"[tui]\nnotify = true\n[policy]\nshell = 'unknown'\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := UpdateClient(path, func(c *ClientConfig) { c.DefaultAgent = "codex" }); err == nil {
+			t.Errorf("accepted %q", text)
+		}
+		if saved, err := os.ReadFile(path); err != nil || string(saved) != text {
+			t.Errorf("invalid file %q changed: %q, %v", text, saved, err)
+		}
+	}
+}

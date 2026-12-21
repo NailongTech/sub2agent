@@ -49,13 +49,24 @@ pub fn load_client_with(
         Some(Err(_)) => Err(ConfigError::NotUnicode(name)),
     };
     let mut config = read_client_file(path)?;
-    if let Some(server) = env("SUB2AGENT_SERVER")? {
-        config.server = server;
-    }
-    if let Some(token) = env("SUB2AGENT_TOKEN")? {
-        config.token = Secret::new(token);
-    }
+    config.override_identity(env("SUB2AGENT_SERVER")?, env("SUB2AGENT_TOKEN")?);
     Ok(config)
+}
+
+impl ClientConfig {
+    /// A server or API key override starts a different sign-in. Never send
+    /// credentials from a previous identity to the new endpoint.
+    pub fn override_identity(&mut self, server: Option<String>, token: Option<String>) {
+        if let Some(server) = server.filter(|s| *s != self.server) {
+            self.server = server;
+            self.token = Secret::default();
+            self.transcript.key = Secret::default();
+        }
+        if let Some(token) = token.filter(|v| v != self.token.expose()) {
+            self.token = Secret::new(token);
+            self.transcript.key = Secret::default();
+        }
+    }
 }
 
 /// Reads what the file at `path` holds, over the defaults and without the

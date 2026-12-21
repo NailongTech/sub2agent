@@ -4,7 +4,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use sub_wire::Secret;
 use sub_wire::config::{default_client_path, load_client};
 
 use crate::run::{RunOptions, run};
@@ -53,12 +52,10 @@ pub async fn main(prog: &str, args: Vec<OsString>) -> i32 {
         Ok(config) => config,
         Err(e) => return fail(&e),
     };
-    if !flags.server.is_empty() {
-        config.server = flags.server;
-    }
-    if !flags.token.is_empty() {
-        config.token = Secret::new(flags.token);
-    }
+    config.override_identity(
+        (!flags.server.is_empty()).then_some(flags.server),
+        (!flags.token.is_empty()).then_some(flags.token),
+    );
     let options = RunOptions {
         agent: flags.agent,
         model: flags.model,

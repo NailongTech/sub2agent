@@ -84,6 +84,17 @@ fn read_root(
         config.local = read_local(&mut s, unknown)?;
         unknown.add(s);
     }
+    if let Some(mut s) = top.section("tui")? {
+        let mut theme = String::new();
+        if s.string("theme", &mut theme)? {
+            config.tui.theme = Some(theme.parse()?);
+        }
+        let mut notify = false;
+        if s.boolean("notify", &mut notify)? {
+            config.tui.notify = Some(notify);
+        }
+        unknown.add(s);
+    }
     unknown.add(top);
     Ok(())
 }
@@ -204,12 +215,12 @@ impl<'t, 'i> Section<'t, 'i> {
         Ok(())
     }
 
-    fn boolean(&mut self, name: &str, to: &mut bool) -> Result<(), ConfigError> {
+    fn boolean(&mut self, name: &str, to: &mut bool) -> Result<bool, ConfigError> {
         match self.take(name)? {
-            None => Ok(()),
+            None => Ok(false),
             Some(DeValue::Boolean(b)) => {
                 *to = *b;
-                Ok(())
+                Ok(true)
             }
             Some(_) => Err(self.wrong(name, "true or false")),
         }

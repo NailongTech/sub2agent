@@ -217,3 +217,49 @@ fn the_file_holding_the_token_is_private() {
     update_client(&path, |c| c.server = "x".into()).unwrap();
     assert_eq!(mode(&path), 0o600);
 }
+
+#[test]
+fn tui_fields_are_optional_and_unknown_settings_are_not_dropped() {
+    let dir = Dir::new();
+    let path = dir.file("[policy]\nshell='deny'\n");
+    let tui = read_client_file(&path).unwrap().tui;
+    assert_eq!(tui.theme, None);
+    assert_eq!(tui.notify, None);
+    update_client(&path, |c| c.default_agent = "codex".into()).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("[tui]"));
+    update_client(&path, |c| {
+        c.tui.theme = Some(TuiTheme::Light);
+        c.tui.notify = Some(false);
+    })
+    .unwrap();
+    let saved = read_client_file(&path).unwrap();
+    assert_eq!(saved.tui.theme, Some(TuiTheme::Light));
+    assert_eq!(saved.tui.notify, Some(false));
+    assert_eq!(saved.policy.shell, ShellPolicy::Deny);
+    let error = dir.error("[tui]\nnotifiy=true\n");
+    assert!(error.contains("tui.notifiy"), "{error}");
+}
+#[test]
+fn environment_identity_switch_never_inherits_transcript_secrets() {
+    let dir = Dir::new();
+    let path =
+        dir.file("server = \"wss://one\"\ntoken = \"sub_k_one\"\n[transcript]\nkey = \"secret\"\n");
+    let load = |server: &str, key: &str| {
+        load_client_with(&path, |name| match name {
+            "SUB2AGENT_SERVER" => Some(server.into()),
+            "SUB2AGENT_TOKEN" => Some(key.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let switched = load("wss://two", "");
+    assert!(switched.token.is_empty());
+    assert!(switched.transcript.key.is_empty());
+    let switched = load("", "sub_k_two");
+    assert!(switched.transcript.key.is_empty());
+    assert_eq!(switched.token.expose(), "sub_k_two");
+    assert_eq!(
+        load("wss://one", "sub_k_one").transcript.key.expose(),
+        "secret"
+    );
+}

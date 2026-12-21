@@ -35,6 +35,7 @@ pub struct ClientConfig {
     pub project: ProjectConfig,
     pub transcript: TranscriptConfig,
     pub terminal: TerminalConfig,
+    pub tui: TuiConfig,
     /// The agents Local Host runs on this machine.
     pub local: LocalConfig,
     /// How often to ping the server, as a Go duration; see
@@ -132,6 +133,24 @@ pub struct TerminalConfig {
     pub predict: Predict,
 }
 
+/// Preferences for the full-screen client. Unset fields stay absent when
+/// a different command (e.g. login) writes an existing config back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TuiConfig {
+    /// No override: use the last palette saved by the interface.
+    pub theme: Option<TuiTheme>,
+    /// Terminal notifications. When unset, notify only when unfocused.
+    pub notify: Option<bool>,
+}
+
+word_enum! {
+    TuiTheme, "tui.theme", {
+        Dark = "dark",
+        Light = "light",
+        Plain = "none",
+    }
+}
+
 /// Local agents. An entry whose id names a built-in agent replaces it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalConfig {
@@ -187,6 +206,7 @@ impl Default for ClientConfig {
             terminal: TerminalConfig {
                 predict: Predict::Adaptive,
             },
+            tui: TuiConfig::default(),
             local: LocalConfig::default(),
             keepalive: String::new(),
         }

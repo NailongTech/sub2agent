@@ -81,11 +81,16 @@ func LoadClient(path string) (ClientConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if v := os.Getenv("SUB2AGENT_SERVER"); v != "" {
+	// Environment overrides must not carry a token to another endpoint,
+	// or a transcript key to another sign-in.
+	if v := os.Getenv("SUB2AGENT_SERVER"); v != "" && v != cfg.Server {
 		cfg.Server = v
+		cfg.Token = ""
+		cfg.Transcript.Key = ""
 	}
-	if v := os.Getenv("SUB2AGENT_TOKEN"); v != "" {
+	if v := os.Getenv("SUB2AGENT_TOKEN"); v != "" && v != cfg.Token {
 		cfg.Token = v
+		cfg.Transcript.Key = ""
 	}
 	if err := ValidateClient(cfg); err != nil {
 		return cfg, fmt.Errorf("client config %s: %w", path, err)
@@ -101,6 +106,20 @@ func ValidateClient(cfg ClientConfig) error {
 	case ShellAllow, ShellDeny:
 	default:
 		return fmt.Errorf("[policy] shell = %q: want %q or %q", cfg.Policy.Shell, ShellAllow, ShellDeny)
+	}
+	for key, value := range cfg.TUI {
+		switch {
+		case strings.EqualFold(key, "theme"):
+			switch value {
+			case "dark", "light", "none":
+			default:
+				return errors.New(`tui.theme: want "dark", "light" or "none"`)
+			}
+		case strings.EqualFold(key, "notify"):
+			if _, ok := value.(bool); !ok {
+				return errors.New("tui.notify: want true or false")
+			}
+		}
 	}
 	switch cfg.Terminal.Predict {
 	case PredictAdaptive, PredictAlways, PredictNever:
@@ -226,6 +245,14 @@ func decodeClient(path string, cfg *ClientConfig) error {
 	}
 	if err := ValidateClient(*cfg); err != nil {
 		return fmt.Errorf("client config %s: %w", path, err)
+	}
+	// The other config fields are normalized by their struct tags. Keep
+	// the known map keys in the same canonical case as the Rust client.
+	for key, value := range cfg.TUI {
+		if strings.EqualFold(key, "theme") || strings.EqualFold(key, "notify") {
+			delete(cfg.TUI, key)
+			cfg.TUI[strings.ToLower(key)] = value
+		}
 	}
 	cfg.Policy.Mode, cfg.Policy.AcceptEditsInCwd, cfg.Policy.AllowPrefixes = "", false, nil
 	return nil
@@ -361,6 +388,8 @@ func (c ServerConfig) IdleDuration() time.Duration {
 // decodeStrict decodes a TOML file and rejects keys the config does not
 // define: a misspelt security setting must not silently fall back to its
 // default. It also rejects what the library would misread without an error.
+// Keys below a kept table (the client's [tui], which Go only carries) are
+// not checked: the library counts the nested ones as undecoded.
 func decodeStrict(path string, v any) error {
 	var raw map[string]any
 	if _, err := toml.DecodeFile(path, &raw); err != nil {
@@ -369,15 +398,25 @@ func decodeStrict(path string, v any) error {
 	if err := checkTable("", raw); err != nil {
 		return err
 	}
+	_, client := v.(*ClientConfig)
+	if client {
+		for key, value := range raw {
+			if _, ok := value.(map[string]any); strings.EqualFold(key, "tui") && !ok {
+				return errors.New("tui: want a table")
+			}
+		}
+	}
 	md, err := toml.DecodeFile(path, v)
 	if err != nil {
 		return err
 	}
-	if und := md.Undecoded(); len(und) > 0 {
-		keys := make([]string, len(und))
-		for i, k := range und {
-			keys[i] = k.String()
+	var keys []string
+	for _, k := range md.Undecoded() {
+		if !client || len(k) < 2 || !strings.EqualFold(k[0], "tui") {
+			keys = append(keys, k.String())
 		}
+	}
+	if len(keys) > 0 {
 		return fmt.Errorf("unknown key(s): %s", strings.Join(keys, ", "))
 	}
 	return nil

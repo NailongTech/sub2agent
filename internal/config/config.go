@@ -24,6 +24,10 @@ type ClientConfig struct {
 	// Keepalive is how often sub pings the server; a connection silent for
 	// three intervals is taken as dead and reconnected. Default "20s".
 	Keepalive string `toml:"keepalive"`
+	// TUI holds the Rust client's settings (dev-docs/plan-tui.md §7 T5).
+	// Go validates and preserves them during configuration updates, so a
+	// user can return to the Go client without editing the file.
+	TUI map[string]any `toml:"tui,omitempty"`
 }
 
 // PolicyConfig is the client's local gate (dev-docs/spec.md §8.1). It asks

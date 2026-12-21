@@ -310,3 +310,39 @@ fn files_go_once_misread_are_refused() {
         assert!(!loaded, "{text}");
     }
 }
+
+/// The staged Go client accepted [tui] while the Rust client refused the
+/// same file, preventing an upgrade. Compare writes as well as loads.
+#[test]
+fn tui_preferences_survive_client_upgrade_and_rollback() {
+    let Some(mut go) = go::start() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (text, expected) in [
+        ("[tui]\ntheme='dark'\nnotify=true", true),
+        ("[tui]\ntheme='light'", true),
+        ("[TUI]\nTheme='none'\nNotify=false", true),
+        ("[tui]\nnotify=false", true),
+        ("[tui]", true),
+        ("tui = 'dark'", false),
+        ("TUI = 'dark'", false),
+        ("[tui]\ntheme='typo'", false),
+        ("[tui]\nnotify=1", false),
+        ("[tui]\ntheme='dark'\nTHEME='light'", false),
+        ("[tui]\nnotify=true\n[policy]\nshell='ask'", false),
+    ] {
+        // FULL ends inside a local agent's env table. Keep top-level keys at
+        // the start of the file so they are not read as agent variables.
+        let file = if text.starts_with('[') {
+            format!("{FULL}\n{text}\n")
+        } else {
+            text.to_owned()
+        };
+        assert_eq!(
+            check(&mut go, dir.path(), file.as_bytes(), &BTreeMap::new()),
+            expected,
+            "{text}"
+        );
+    }
+}

@@ -49,6 +49,15 @@ pub(super) fn client(config: &ClientConfig) -> String {
             local_agent(&mut out, agent);
         }
     }
+    if config.tui.notify.is_some() || config.tui.theme.is_some() {
+        out.section("tui");
+        if let Some(notify) = config.tui.notify {
+            out.boolean("notify", notify);
+        }
+        if let Some(theme) = config.tui.theme {
+            out.string("theme", theme.as_str());
+        }
+    }
     out.text
 }
 
