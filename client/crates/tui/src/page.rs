@@ -24,8 +24,8 @@ use crate::settings::Settings;
 pub type Work = Pin<Box<dyn Future<Output = Reply> + Send>>;
 
 pub enum Reply {
-    /// The account after the change with this number.
-    Checked(u64, Result<MeResponse, ApiError>),
+    /// API credentials are written only by the page that requested verification.
+    Verified(Result<Secret, ApiError>),
     TranscriptKey(Result<Secret, ApiError>),
     Me(Result<MeResponse, ApiError>),
     /// Of so many days.

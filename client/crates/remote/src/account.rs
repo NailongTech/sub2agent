@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::{Method, StatusCode, redirect};
 use serde::Deserialize;
 use sub_wire::Secret;
-use sub_wire::config::{self, ClientConfig};
+use sub_wire::config;
 use sub_wire::proto::MeResponse;
 use tokio::time::Instant;
 use url::{Host, Url};
@@ -235,16 +235,21 @@ pub async fn fetch_me(server: &str, token: &Secret) -> Result<MeResponse, Accoun
     .await
     .map_err(failed)?;
     match answer.status {
-        StatusCode::OK => sub_wire::json::from_slice(&answer.body)
-            .map_err(|e| failed(format!("{ME_PATH}: {}", plain(&e.to_string())))),
-        StatusCode::UNAUTHORIZED => Err(failed("the server refused the API token".into())),
-        StatusCode::FORBIDDEN => Err(failed(answer.text())),
+        // The body may echo credentials. Only a verified, nonempty user
+        // name is eligible to appear in a sign-in confirmation.
+        StatusCode::OK => {
+            let me = sub_wire::json::from_slice::<MeResponse>(&answer.body)
+                .map_err(|_| failed(format!("{ME_PATH}: invalid account data")))?;
+            if me.user.trim().is_empty() || me.user.contains(token.expose()) {
+                return Err(failed(format!("{ME_PATH}: missing account identity")));
+            }
+            Ok(me)
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            Err(failed("the server refused the API token".into()))
+        }
         StatusCode::NOT_FOUND => Err(AccountError::NoAccountData),
-        _ => Err(failed(format!(
-            "{ME_PATH}: {}: {}",
-            answer.status_line(),
-            answer.text()
-        ))),
+        _ => Err(failed(format!("{ME_PATH}: {}", answer.status_line()))),
     }
 }
 
@@ -282,7 +287,7 @@ pub async fn acp_login(
     if server.is_empty() {
         server = old.server.clone();
     }
-    session_url(&server).map_err(|e| e.to_string())?;
+    secret_url(&server, ME_PATH)?;
     let token = (prompts.read_secret)("API key (sub_k_...): ")
         .map_err(|e| format!("sign-in cancelled: {e}"))?;
     let token = Secret::new(token.trim());
@@ -303,8 +308,7 @@ pub async fn acp_login(
         Ok(user) => user,
         Err(AccountError::NoAccountData) => {
             return Err(format!(
-                "{server} cannot verify API keys (an older sub2agentd); nothing was saved. \
-                 Use `sub init --server {server} --token ...`"
+                "{server} cannot verify API keys. Check the server address and version. Nothing was saved."
             ));
         }
         Err(e) => return Err(format!("the key was not accepted, nothing was saved: {e}")),
@@ -316,14 +320,16 @@ pub async fn acp_login(
             .unwrap_or_default();
     }
     let same_identity = old.server == server && !old_user.is_empty() && old_user == user;
-    config::update_client(config_path, |c: &mut ClientConfig| {
-        c.server = server.clone();
-        c.token = token;
-        if !same_identity {
-            c.transcript.key = Secret::default();
-        }
-    })
-    .map_err(|e| e.to_string())?;
+    let mut current = config::read_client_file(config_path).map_err(|e| e.to_string())?;
+    if current.server != old.server || current.token != old.token {
+        return Err("The sign-in changed during verification. Retry to switch accounts.".into());
+    }
+    current.server = server.clone();
+    current.token = token;
+    if !same_identity {
+        current.transcript.key = Secret::default();
+    }
+    config::write_client(config_path, &current).map_err(|e| e.to_string())?;
     let mut said = writeln!(
         out,
         "Signed in to {server} as {}. Saved to {}.",
@@ -376,6 +382,19 @@ mod tests {
                 (want, got) => assert_eq!(got.unwrap().as_str(), want, "{server}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_login_does_not_request_a_secret_for_an_insecure_remote_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let prompts = Prompts {
+            read: &mut |_| Ok("http://example.invalid".into()),
+            read_secret: &mut |_| panic!("requested a token for a plaintext remote address"),
+        };
+        let result = acp_login(&path, &mut Vec::new(), prompts).await;
+        assert!(result.unwrap_err().contains("not TLS"));
+        assert!(!path.exists());
     }
 
     #[test]

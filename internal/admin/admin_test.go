@@ -688,3 +688,19 @@ func TestPortalAddsAndRotatesVendorAPIKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestPortalGuideDoesNotSuggestTheRemovedYoloFlag(t *testing.T) {
+	p, _, _ := newPortal(t)
+	res, err := http.Get(p.srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	page, err := io.ReadAll(res.Body)
+	if err != nil || !bytes.Contains(page, []byte("Run an agent in your project")) {
+		t.Fatalf("could not read guide: %v", err)
+	}
+	if bytes.Contains(page, []byte("--yolo")) {
+		t.Fatal("the portal still recommends an unsupported flag")
+	}
+}

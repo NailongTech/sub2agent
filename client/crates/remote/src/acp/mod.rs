@@ -82,10 +82,6 @@ where
     }
     let log = options.log.clone();
     let path = options.config_path.clone();
-    let reload = |config: &mut ClientConfig| match (options.reload)() {
-        Ok(fresh) => *config = fresh,
-        Err(e) => log(&format!("sub2agent: reading config: {e}")),
-    };
 
     let mut editor = Editor {
         out: Arc::new(AsyncMutex::new(Box::new(output))),
@@ -98,6 +94,27 @@ where
     loop {
         let (line, more) = read_line(&mut reader).await;
         if let Some(m) = request(&line) {
+            // A sign-in may have changed while a client was looking at
+            // its login options. Never fall back to previous credentials or
+            // local policy after a failed reload.
+            if init_params.is_some() || m.method == "authenticate" {
+                match (options.reload)() {
+                    Ok(fresh) => config = fresh,
+                    Err(e) => {
+                        log(&format!("sub2agent: reading config: {e}"));
+                        let reply = rpc::error_response(
+                            m.id.0.as_ref(),
+                            INTERNAL,
+                            "Could not reload the client config. Fix the config and retry.",
+                        );
+                        editor.write(&reply).await;
+                        if more {
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             match m.method.as_str() {
                 "initialize" => {
                     init_params = Some(m.params.0.clone().unwrap_or_default());
@@ -120,7 +137,6 @@ where
                     editor.write(&reply).await;
                 }
                 "authenticate" => {
-                    reload(&mut config);
                     editor
                         .write(&authenticate_reply(&m, &config, path.as_deref()))
                         .await;
@@ -138,7 +154,6 @@ where
                         }
                         return Ok(());
                     };
-                    reload(&mut config);
                     if !configured(&config) {
                         let reply = rpc::error_response(
                             m.id.0.as_ref(),

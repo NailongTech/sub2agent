@@ -575,8 +575,7 @@ fn settings_are_changed_and_written() {
     app.keys("\x1b[200~sub_k_verysecretkey\n\x1b[201~");
     app.see("•••••••••••••••");
     app.keys("\r");
-    app.see("sub_k_ve••••••");
-    app.see("Saved, but no connection to the server");
+    app.see("Not saved: no connection to the server");
     assert!(!app.text().contains("secretkey"), "{}", app.text());
     app.keys(DOWN);
     app.keys("\x1b[C");
@@ -584,11 +583,11 @@ fn settings_are_changed_and_written() {
     let text = std::fs::read_to_string(&file).expect("config");
     for line in [
         r#"server = "http://127.0.0.1:1""#,
-        r#"token = "sub_k_verysecretkey""#,
         r#"default_agent = "codex""#,
     ] {
         assert!(text.contains(line), "{text}");
     }
+    assert!(!text.contains("sub_k_verysecretkey"));
     // Esc leaves the edit first, then the settings.
     app.keys(UP);
     app.keys(UP);
@@ -751,7 +750,8 @@ fn a_refused_password_changes_nothing() {
     app.keys(UP);
     app.see("enter sign in");
     app.keys("\rnope\r");
-    app.see("the password was refused: wrong password");
+    app.see("the password was refused");
+    assert!(!app.text().contains("wrong password"));
     assert_eq!(std::fs::read_to_string(&file).expect("config"), before);
 }
 
@@ -803,4 +803,215 @@ fn keys_for_the_settings_never_reach_a_question_or_a_message() {
     app.keys(ESC);
     app.see("kept");
     app.until("an empty composer", |s| cursor_row(s) == "❯");
+}
+
+#[test]
+fn settings_server_change_drops_prior_sign_in_before_contacting_new_server() {
+    let (address, requests) = server(vec![("/v1/me", json!({"user":"ignored"}))]);
+    let mut app = App::mock(Value::Null);
+    let path = configure(&app, "ws://127.0.0.1:1");
+    let mut cfg = sub_wire::config::read_client_file(&path).expect("read");
+    cfg.transcript.key = sub_wire::Secret::new("prior-transcript-key");
+    sub_wire::config::write_client(&path, &cfg).expect("write");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(&format!("\r\x15{address}\r"));
+    app.see("Saved server");
+    let cfg = sub_wire::config::read_client_file(&path).expect("read");
+    assert_eq!(cfg.server, address);
+    assert!(cfg.token.is_empty() && cfg.transcript.key.is_empty());
+    assert!(requests.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn settings_refused_api_key_preserves_the_previous_sign_in() {
+    let (address, requests) = server(vec![("/v1/me", json!("refused sub_k_new_test_key"))]);
+    let mut app = App::mock(Value::Null);
+    let file = configure(&app, &address);
+    let before = std::fs::read(&file).expect("read");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(DOWN);
+    app.keys("\rsub_k_new_test_key\r");
+    app.see("refused");
+    assert!(!app.text().contains("sub_k_new_test_key"));
+    assert_eq!(std::fs::read(&file).expect("read"), before);
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn settings_rotated_key_only_saves_after_verification_and_resets_cloud_sync() {
+    let (address, requests) = server(vec![("/v1/me", json!({"user":"new-user"}))]);
+    let mut app = App::mock(Value::Null);
+    let path = configure(&app, &address);
+    let mut cfg = sub_wire::config::read_client_file(&path).expect("read");
+    cfg.transcript.key = sub_wire::Secret::new("previous-sync-key");
+    sub_wire::config::write_client(&path, &cfg).expect("save");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(DOWN);
+    app.keys("\rsub_k_new_key\r");
+    app.see("signed in");
+    let after = sub_wire::config::read_client_file(&path).expect("read");
+    assert_eq!(after.token.expose(), "sub_k_new_key");
+    assert!(after.transcript.key.is_empty());
+    let sent = requests.lock().expect("lock");
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]
+            .to_lowercase()
+            .contains("authorization: bearer sub_k_new_key")
+    );
+}
+
+#[test]
+fn settings_never_sends_sync_password_for_an_overridden_sign_in() {
+    let (address, requests) = server(vec![(
+        "/v1/transcript-key",
+        json!({"key":"MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="}),
+    )]);
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = App::mock_in(
+        dir,
+        Value::Null,
+        &[("SUB2AGENT_TOKEN", "sub_k_override".into())],
+    );
+    let file = configure(&app, &address);
+    let before = std::fs::read(&file).expect("read");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(UP);
+    app.see("enter sign in");
+    app.keys("\rprivate-password\r");
+    app.see("Not signed in: remove server and token overrides");
+    assert!(requests.lock().expect("lock").is_empty());
+    assert_eq!(before, std::fs::read(&file).expect("read"));
+}
+
+/// Hold the loopback response until after an independent change to config.toml
+/// or the user closing the settings page. No timing assumptions about the UI.
+fn pending_settings_request(
+    app: &mut App,
+    sync: bool,
+) -> (std::path::PathBuf, std::net::TcpStream) {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = format!("ws://{}", listener.local_addr().expect("loopback"));
+    let file = configure(app, &address);
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(if sync { UP } else { DOWN });
+    app.keys("\rsub_k_changed\r");
+    let (accepted, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("request");
+        let mut input = BufReader::new(stream);
+        let mut head = String::new();
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            let count = input.read_line(&mut line).expect("head");
+            assert_ne!(count, 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+                size = length.trim().parse().expect("length");
+            }
+            head.push_str(&line);
+        }
+        input.read_exact(&mut vec![0; size]).expect("body");
+        assert!(head.contains(if sync { "/v1/transcript-key" } else { "/v1/me" }));
+        accepted.send(input.into_inner()).expect("socket");
+    });
+    (
+        file,
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("pending verification"),
+    )
+}
+
+fn answer_settings(mut socket: std::net::TcpStream, body: Value) {
+    let body = body.to_string();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("answer");
+}
+
+#[test]
+fn settings_declines_a_transcript_key_if_the_account_changed_during_sign_in() {
+    let mut app = App::mock(Value::Null);
+    let (file, socket) = pending_settings_request(&mut app, true);
+    configure(&app, "ws://127.0.0.1:1");
+    let current = std::fs::read(&file).expect("read");
+    answer_settings(
+        socket,
+        json!({"key":"MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="}),
+    );
+    app.see("sign-in changed");
+    assert_eq!(std::fs::read(file).expect("read"), current);
+}
+
+#[test]
+fn settings_does_not_pair_a_new_key_with_a_different_server_during_verification() {
+    let mut app = App::mock(Value::Null);
+    let (file, socket) = pending_settings_request(&mut app, false);
+    configure(&app, "ws://127.0.0.1:1");
+    let current = std::fs::read(&file).expect("read");
+    answer_settings(socket, json!({"user":"old-endpoint"}));
+    app.see("sign-in changed");
+    assert_eq!(std::fs::read(file).expect("read"), current);
+}
+
+#[test]
+fn settings_closing_during_verification_cancels_the_key_change() {
+    let mut app = App::mock(Value::Null);
+    let (file, socket) = pending_settings_request(&mut app, false);
+    app.keys(ESC);
+    app.see("for shortcuts");
+    answer_settings(socket, json!({"user":"prior-login"}));
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(ESC);
+    app.send("/exit");
+    assert!(app.ended());
+    let cfg = sub_wire::config::read_client_file(&file).expect("read");
+    assert_eq!(cfg.token.expose(), "sub_k_test");
+}
+
+#[test]
+fn settings_preserves_other_edits_while_a_new_key_is_verified() {
+    let mut app = App::mock(Value::Null);
+    let (file, socket) = pending_settings_request(&mut app, false);
+    let mut config = sub_wire::config::read_client_file(&file).expect("read");
+    assert_eq!(config.token.expose(), "sub_k_test");
+    config.default_agent = "codex".into();
+    sub_wire::config::write_client(&file, &config).expect("unrelated edit");
+    answer_settings(socket, json!({"user":"new-login"}));
+    app.see("signed in");
+    let after = sub_wire::config::read_client_file(&file).expect("read");
+    assert_eq!(after.default_agent, "codex");
+    assert_eq!(after.token.expose(), "sub_k_changed");
+}
+
+#[test]
+fn settings_empty_token_input_keeps_the_key_until_explicit_sign_out() {
+    let mut app = App::mock(Value::Null);
+    let file = configure(&app, "ws://127.0.0.1:1");
+    let before = std::fs::read(&file).expect("read");
+    app.send("/settings");
+    app.see("default_agent");
+    app.keys(DOWN);
+    app.keys("\r");
+    app.see("enter save");
+    app.keys("\r");
+    app.see("x sign out");
+    assert_eq!(std::fs::read(&file).expect("read"), before);
+    app.keys("x");
+    app.see("Saved token = (not set)");
+    let after = sub_wire::config::read_client_file(&file).expect("read");
+    assert!(after.token.is_empty());
 }

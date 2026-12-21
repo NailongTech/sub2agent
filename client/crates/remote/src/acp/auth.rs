@@ -37,13 +37,14 @@ fn login_method(terminal: bool) -> Value {
     json!({
         "id": LOGIN_METHOD_ID,
         "name": "Sign in to sub2agent",
-        "description": "Run `sub init --server https://<your server> --token sub_k_...` in a terminal, then retry.",
+        "description": "Run `sub acp --login` in a terminal, then retry.",
     })
 }
 
 /// The message for protected work without a usable key.
 pub fn setup_hint(path: Option<&Path>) -> String {
-    let mut message = "Authentication required: sign in to sub2agent. Run `sub init --server https://<your server> --token sub_k_...`".to_string();
+    let mut message =
+        "Authentication required: sign in to sub2agent. Run `sub acp --login`".to_string();
     if let Some(path) = path {
         message += &format!(" (writes {})", path.display());
     }

@@ -84,15 +84,14 @@ async fn the_transcript_key_is_checked_and_never_in_an_error() {
     assert!(!error.to_string().contains("topsecret"), "{error}");
 }
 
-#[tokio::test]
-async fn the_password_is_not_sent_in_the_clear() {
+#[test]
+fn the_password_is_not_sent_in_the_clear() {
     let api = Api::new(&ClientConfig {
         server: "ws://192.0.2.1".to_string(),
         token: Secret::new("k"),
         ..ClientConfig::default()
-    })
-    .unwrap();
-    let error = api.transcript_key(&Secret::new("p")).await.unwrap_err();
+    });
+    let error = api.unwrap_err();
     assert!(matches!(error, ApiError::Clear(_)), "{error}");
 }
 
@@ -110,4 +109,45 @@ async fn refusals_are_told_apart_and_redirects_not_followed() {
     assert_eq!(requests.try_iter().count(), 1);
     let (api, _requests) = serve("200 OK", &" ".repeat(2 << 20));
     assert!(matches!(api.me().await, Err(ApiError::Answer(_))));
+}
+
+#[tokio::test]
+async fn empty_or_reflected_identity_cannot_verify_an_api_key() {
+    for invalid in [
+        r#"{}"#,
+        r#"{"user":"  "}"#,
+        r#"{"user":"user-sub_k_secret"}"#,
+    ] {
+        let (api, _requests) = serve("200 OK", invalid);
+        let error = api.me().await.expect_err("no verified identity");
+        assert!(!error.to_string().contains("sub_k_secret"));
+    }
+}
+
+#[tokio::test]
+async fn verification_errors_never_echo_submitted_secrets() {
+    for code in ["403 Forbidden", "500 Internal Server Error"] {
+        let (api, _requests) = serve(code, "denied sub_k_secret and private_password");
+        let verification = api.me().await.unwrap_err().to_string();
+        let sync = api
+            .transcript_key(&Secret::new("private_password"))
+            .await
+            .unwrap_err()
+            .to_string();
+        for message in [verification, sync] {
+            assert!(!message.contains("sub_k_secret") && !message.contains("private_password"));
+        }
+    }
+}
+
+#[test]
+fn remote_plaintext_credentials_are_refused_before_opening_any_connection() {
+    for server in ["ws://192.0.2.1", "http://localhost.example.invalid"] {
+        let config = ClientConfig {
+            server: server.into(),
+            token: Secret::new("never-sent"),
+            ..ClientConfig::default()
+        };
+        assert!(matches!(Api::new(&config), Err(ApiError::Clear(_))));
+    }
 }

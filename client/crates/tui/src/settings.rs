@@ -1,5 +1,5 @@
 //! The screen behind `/settings`: every setting of the `config.toml` that the
-//! Go client's launcher shows too. Each change is written at once.
+//! Go client's launcher shows too. Verify secrets before saving them.
 
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::choices::one_line;
 use crate::composer;
-use crate::editor::{self, Editor};
+use crate::editor::Editor;
 use crate::page::{Panel, Reply, Work};
 use crate::theme;
 
@@ -70,7 +70,7 @@ const FIELDS: &[Field] = &[
                 |c| c.server.clone(),
                 |c, v| {
                     config::valid_server(v).map_err(|e| e.to_string())?;
-                    c.server = v.to_string();
+                    c.override_identity(Some(v.into()), None);
                     Ok(())
                 },
             ),
@@ -88,7 +88,7 @@ const FIELDS: &[Field] = &[
                     if v.contains(char::is_whitespace) {
                         return Err("a key has no spaces".to_string());
                     }
-                    c.token = Secret::new(v);
+                    c.override_identity(None, Some(v.into()));
                     Ok(())
                 },
             ),
@@ -281,9 +281,8 @@ pub struct Settings {
     at: usize,
     editor: Option<Editor>,
     note: Option<(String, Style)>,
-    /// Counts the changes: an answer about an earlier one is dropped.
-    changes: u64,
-    /// The password is on its way to the server.
+    /// While waiting for a credential check, the page is read-only. Esc
+    /// closes it and the page ID prevents its late result from being saved.
     signing_in: bool,
     pub work: Vec<Work>,
 }
@@ -298,7 +297,6 @@ impl Settings {
             at: 0,
             editor: None,
             note: None,
-            changes: 0,
             signing_in: false,
             work: Vec::new(),
         })
@@ -356,7 +354,11 @@ impl Settings {
                     return;
                 }
                 let value = editor.text().trim().to_string();
-                if self.save(&value) {
+                if matches!(self.field().kind, Kind::Secret(..)) {
+                    // Empty input cannot erase a working sign-in. Use x to clear it.
+                    self.editor = None;
+                    self.verify_key(Secret::new(value));
+                } else if self.save(&value) {
                     self.editor = None;
                 }
             } else {
@@ -375,6 +377,12 @@ impl Settings {
             KeyCode::Left => self.cycle(false),
             KeyCode::Right => self.cycle(true),
             KeyCode::Enter | KeyCode::Char(' ') => self.enter(),
+            KeyCode::Char('x')
+                if matches!(self.field().kind, Kind::Secret(..))
+                    && !self.config.token.is_empty() =>
+            {
+                self.save("");
+            }
             KeyCode::Char('x')
                 if matches!(self.field().kind, Kind::Sync)
                     && !self.config.transcript.key.is_empty() =>
@@ -420,17 +428,55 @@ impl Settings {
         self.save(choices[next]);
     }
 
-    fn api(&self) -> Result<Api, String> {
-        // With the environment, which a session would use too.
-        let config = config::load_client(&self.path).map_err(|e| e.to_string())?;
-        Api::new(&config).map_err(|e| e.to_string())
+    /// Read the latest file before sending any secret and again on commit.
+    /// An unrelated edit survives, a different sign-in aborts the operation.
+    fn current(&self) -> Result<ClientConfig, String> {
+        let current = config::read_client_file(&self.path).map_err(|e| e.to_string())?;
+        if current.server != self.config.server
+            || current.token != self.config.token
+            || current.transcript.key != self.config.transcript.key
+        {
+            return Err("sign-in changed. Reopen /settings and retry".into());
+        }
+        Ok(current)
+    }
+
+    fn verify_key(&mut self, token: Secret) {
+        if token.is_empty() {
+            return;
+        }
+        let candidate = self.current().and_then(|mut cfg| {
+            self.field().set(&mut cfg, token.expose())?;
+            // Verify against the address displayed in the file settings.
+            // An override must neither redirect the key nor verify another one.
+            Api::new(&cfg).map_err(|e| e.to_string())
+        });
+        match candidate {
+            Ok(api) => {
+                self.signing_in = true;
+                self.note = Some(("Verifying API key…".into(), theme::DIM));
+                self.work.push(Box::pin(async move {
+                    Reply::Verified(api.me().await.map(|_| token))
+                }));
+            }
+            Err(error) => self.note = Some((format!("Not saved: {error}"), theme::ERROR)),
+        }
     }
 
     fn sign_in(&mut self, password: Secret) {
         if password.is_empty() {
             return;
         }
-        match self.api() {
+        let candidate = self.current().and_then(|cfg| {
+            let effective = config::load_client(&self.path).map_err(|e| e.to_string())?;
+            if cfg.server != effective.server || cfg.token != effective.token {
+                return Err(
+                    "remove server and token overrides or save the active sign-in first".into(),
+                );
+            }
+            Api::new(&cfg).map_err(|e| e.to_string())
+        });
+        match candidate {
             Ok(api) => {
                 self.signing_in = true;
                 self.note = Some(("Signing in…".to_string(), theme::DIM));
@@ -443,67 +489,49 @@ impl Settings {
     }
 
     pub fn answer(&mut self, answer: Reply) {
-        match answer {
-            Reply::TranscriptKey(result) => {
-                self.signing_in = false;
-                match result {
-                    Ok(key) => {
-                        self.save(key.expose());
-                    }
-                    Err(error) => {
-                        let error = match error {
-                            ApiError::Refused(why) => format!("the password was refused: {why}"),
-                            error => error.to_string(),
-                        };
-                        self.note = Some((format!("Not signed in: {error}"), theme::ERROR));
-                    }
-                }
+        if !self.signing_in {
+            return;
+        }
+        let result = match (self.field().kind, answer) {
+            (Kind::Secret(..), Reply::Verified(result))
+            | (Kind::Sync, Reply::TranscriptKey(result)) => result,
+            _ => return,
+        };
+        self.signing_in = false;
+        match result {
+            Ok(key) => {
+                self.save(key.expose());
             }
-            Reply::Checked(change, result) if change == self.changes && !self.signing_in => {
-                self.note = Some(match result {
-                    Ok(me) => (format!("Saved · signed in as {}", me.user), theme::OK),
-                    Err(error) => (format!("Saved, but {error}"), theme::WARN),
-                });
+            Err(error) => {
+                let message = match error {
+                    ApiError::Refused(_) => "the password was refused".to_string(),
+                    other => other.to_string(),
+                };
+                self.note = Some((format!("Not saved: {message}"), theme::ERROR));
             }
-            _ => {}
         }
     }
 
-    /// Whether the server can be reached with the key, after a change.
-    fn check(&mut self) {
-        if let Ok(api) = self.api() {
-            let change = self.changes;
-            self.work.push(Box::pin(
-                async move { Reply::Checked(change, api.me().await) },
-            ));
-        }
-    }
-
-    /// Writes one setting; the others keep what the file holds now.
+    /// Writes one setting, preserving the other values from the current file.
     fn save(&mut self, value: &str) -> bool {
         let field = self.field();
-        let saved = field
-            .set(&mut self.config.clone(), value)
-            .and_then(|()| {
-                config::update_client(&self.path, |config| {
-                    // Checked above with the same value.
-                    let _ = field.set(config, value);
-                })
-                .map_err(|e| e.to_string())
-            })
-            .and_then(|()| config::read_client_file(&self.path).map_err(|e| e.to_string()));
+        let saved = self.current().and_then(|mut current| {
+            field.set(&mut current, value)?;
+            config::write_client(&self.path, &current).map_err(|e| e.to_string())?;
+            Ok(current)
+        });
         match saved {
             Ok(config) => {
                 self.config = config;
-                self.changes += 1;
-                if field.env.is_some() {
-                    self.check();
-                }
                 let shown = field.shown(&self.config);
                 self.note = Some(match overridden(field) {
                     Some(env) => (
                         format!("Saved, but {env} overrides it in this terminal"),
                         theme::WARN,
+                    ),
+                    None if matches!(field.kind, Kind::Secret(..)) && !value.is_empty() => (
+                        "Saved · signed in with the verified API key".into(),
+                        theme::OK,
                     ),
                     None => (
                         format!("Saved {} = {shown} · new sessions use it", field.label),
@@ -555,8 +583,12 @@ impl Settings {
         }
         let field = self.field();
         let keys = match (&self.editor, field.kind) {
+            _ if self.signing_in => "esc cancel",
             (Some(_), Kind::Sync) => "password of the portal · enter sign in · esc cancel",
             (Some(_), _) => "enter save · esc cancel",
+            (None, Kind::Secret(..)) if !self.config.token.is_empty() => {
+                "↑↓ move · enter edit · x sign out · esc close"
+            }
             (None, Kind::Text(..) | Kind::List(_) | Kind::Secret(..)) => {
                 "↑↓ move · enter edit · esc close"
             }
@@ -623,20 +655,8 @@ fn window(editor: &mut Editor, secret: bool, room: u16) -> (String, u16) {
         let dots = count.min(usize::from(room.saturating_sub(1)));
         return ("•".repeat(dots), u16::try_from(dots).unwrap_or(u16::MAX));
     }
-    let (_, column) = editor.cursor(u16::MAX);
-    let hidden = (column + 1).saturating_sub(room);
-    let mut skipped = 0;
-    let mut kept = String::new();
-    for grapheme in editor.text().graphemes(true) {
-        if skipped < hidden {
-            skipped += editor::grapheme_width(grapheme);
-        } else if editor::columns(&kept) + editor::grapheme_width(grapheme) <= room {
-            kept.push_str(grapheme);
-        } else {
-            break;
-        }
-    }
-    (kept, column - skipped)
+    let (text, column) = editor.window(room);
+    (text.to_string(), column)
 }
 
 #[cfg(test)]
@@ -660,5 +680,14 @@ mod tests {
         editor.home();
         let (text, column) = window(&mut editor, false, 8);
         assert_eq!((text.as_str(), column), ("/very/lo", 0));
+    }
+
+    #[test]
+    fn a_very_long_field_scrolls_to_the_true_cursor() {
+        let mut editor = Editor::default();
+        editor.set_text(&format!("{}ending", "z".repeat(65535)));
+        let (text, col) = window(&mut editor, false, 10);
+        assert!(text.ends_with("ending"), "{text}");
+        assert_eq!(col, 9);
     }
 }

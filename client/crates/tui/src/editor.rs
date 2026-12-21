@@ -265,6 +265,32 @@ impl Editor {
         (row, columns(&self.text[start..cursor]))
     }
 
+    /// Visible slice of a single-line field. Count back from the caret so
+    /// editing at the end of a long paste does not lay out its whole text.
+    pub fn window(&self, width: u16) -> (&str, u16) {
+        let mut start = self.cursor;
+        let mut column = 0;
+        for glyph in self.text[..self.cursor].graphemes(true).rev() {
+            let size = grapheme_width(glyph);
+            if size >= width - column {
+                break;
+            }
+            start -= glyph.len();
+            column += size;
+        }
+        let mut end = self.cursor;
+        let mut right = width - column;
+        for glyph in self.text[self.cursor..].graphemes(true) {
+            let size = grapheme_width(glyph);
+            if size > right {
+                break;
+            }
+            right -= size;
+            end += glyph.len();
+        }
+        (&self.text[start..end], column)
+    }
+
     /// Puts the cursor on the displayed cell, as a mouse click does.
     pub fn click(&mut self, width: u16, row: usize, col: u16) {
         let target = self.offset_at(width, row, col);
@@ -300,7 +326,7 @@ impl Editor {
         let mut used = 0;
         for g in self.text[range.clone()].graphemes(true) {
             let w = grapheme_width(g);
-            if used + w > col || (soft && offset + g.len() == range.end) {
+            if w > col.saturating_sub(used) || (soft && offset + g.len() == range.end) {
                 break;
             }
             used += w;
@@ -505,7 +531,7 @@ fn wrap(text: &str, width: u16) -> Vec<Range<usize>> {
             if w > 1 {
                 break_at = Some(offset);
             }
-            if used + w > width {
+            if w > width.saturating_sub(used) {
                 let end = break_at.filter(|at| *at > start).unwrap_or(offset);
                 rows.push(start..end);
                 start = end;
@@ -700,5 +726,11 @@ mod tests {
         assert!(e.backslash_newline());
         assert_eq!(e.text(), "one\n");
         assert!(!e.backslash_newline());
+    }
+
+    #[test]
+    fn a_row_at_maximum_width_does_not_wrap_the_column_counter() {
+        let mut e = editor(&format!("{}ab", "x".repeat(65535)));
+        assert_eq!(e.cursor(u16::MAX), (1, 2));
     }
 }

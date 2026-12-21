@@ -34,7 +34,7 @@ pub enum ApiError {
     NoKey,
     #[error("{0}")]
     Address(String),
-    #[error("{0} is not https: the password would be sent in the clear")]
+    #[error("{0} is not https: credentials would be sent in the clear")]
     Clear(String),
     #[error("{0}")]
     Connect(String),
@@ -77,16 +77,25 @@ impl Api {
         };
         let rest = rest.trim_end_matches('/');
         let rest = rest.strip_suffix(SESSION_PATH).unwrap_or(rest);
+        let loopback = is_loopback(rest.split('/').next().unwrap_or_default());
+        if !loopback && scheme != "https" {
+            return Err(ApiError::Clear(server.into()));
+        }
         Ok(Self {
             base: format!("{scheme}://{rest}"),
-            loopback: is_loopback(rest.split('/').next().unwrap_or_default()),
+            loopback,
             token: config.token.clone(),
         })
     }
 
     /// Who the key belongs to, today's spending and the agents it may run.
     pub async fn me(&self) -> Result<MeResponse, ApiError> {
-        self.call::<(), _>(Method::GET, ME_PATH, None, READ).await
+        // As for `sub init`, a successful HTTP response alone cannot verify a key.
+        let me: MeResponse = self.call::<(), _>(Method::GET, ME_PATH, None, READ).await?;
+        if me.user.trim().is_empty() || me.user.contains(self.token.expose()) {
+            return Err(ApiError::Answer("missing account identity".into()));
+        }
+        Ok(me)
     }
 
     pub async fn usage(&self, days: u32) -> Result<UsageResponse, ApiError> {
@@ -116,9 +125,6 @@ impl Api {
         #[derive(Deserialize)]
         struct Response {
             key: Secret,
-        }
-        if !self.loopback && !self.base.starts_with("https://") {
-            return Err(ApiError::Clear(self.base.clone()));
         }
         let response: Response = self
             .call(
@@ -174,8 +180,16 @@ impl Api {
                 ))
             }),
             StatusCode::UNAUTHORIZED => Err(ApiError::KeyRefused),
-            StatusCode::FORBIDDEN => Err(ApiError::Refused(first_line(&answer))),
             StatusCode::NOT_FOUND => Err(ApiError::NotOffered),
+            // Sign-in responses may quote the password or the entire key.
+            StatusCode::FORBIDDEN if path == ME_PATH => Err(ApiError::KeyRefused),
+            StatusCode::FORBIDDEN if path == TRANSCRIPT_KEY_PATH => {
+                Err(ApiError::Refused("invalid password".into()))
+            }
+            _ if matches!(path, ME_PATH | TRANSCRIPT_KEY_PATH) => {
+                Err(ApiError::Status(status.to_string()))
+            }
+            StatusCode::FORBIDDEN => Err(ApiError::Refused(first_line(&answer))),
             _ => Err(ApiError::Status(
                 format!("{status}: {}", first_line(&answer))
                     .trim_end_matches([':', ' '])
