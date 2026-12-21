@@ -133,6 +133,11 @@ pub fn grep(
     if pattern.is_empty() {
         return Err("pattern is required".into());
     }
+    // Both backends must distinguish an invalid search root from no hits.
+    if loc.kind == Kind::Missing {
+        let errno = if loc.under_file { 20 } else { 2 };
+        return Err(failed("stat", &base, &io::Error::from_raw_os_error(errno)));
+    }
     if loc.kind == Kind::Other {
         return Err(format!("{} is not a regular file", base.display()));
     }
@@ -186,10 +191,6 @@ fn ripgrep(
     filter: &str,
     cancel: &Cancel,
 ) -> Result<String, String> {
-    if loc.kind == Kind::Missing {
-        let errno = if loc.under_file { 20 } else { 2 };
-        return Err(failed("stat", base, &io::Error::from_raw_os_error(errno)));
-    }
     let mut cmd = Command::new(rg);
     // The user's ripgrep settings could make it follow links or run programs.
     cmd.args(["--no-config", "--line-number", "--color=never"]);
@@ -408,6 +409,26 @@ fn plain_grep(
 mod tests {
     use super::*;
     use crate::gate::{Policy, Shell};
+
+    #[test]
+    fn grep_missing_base_is_an_error_with_or_without_ripgrep() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = home.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("file"), "one").unwrap();
+        let policy = Policy {
+            shell: Shell::Deny,
+            deny_paths: vec![],
+            add_dirs: vec![],
+        };
+        let gate = Gate::new(&ws, Some(home.path()), policy).unwrap();
+        for path in ["not-there", "file/child"] {
+            let base = ws.join(path);
+            let expected = failed("stat", &base, &std::fs::metadata(&base).unwrap_err());
+            let err = grep(&gate, path, "one", "", &Cancel::default()).unwrap_err();
+            assert_eq!(err, expected);
+        }
+    }
 
     /// The search used when ripgrep is missing must keep the same secrets.
     #[test]
