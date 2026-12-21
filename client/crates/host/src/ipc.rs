@@ -6,6 +6,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,8 @@ pub struct Listener {
     socket: Socket,
     paths: Paths,
     lock: Mutex<Option<File>>,
+    /// Set by [`Listener::wake`]: a blocked accept returns `Interrupted`.
+    woken: AtomicBool,
 }
 
 /// Claims the Host endpoint of `paths`. The startup lock serializes
@@ -112,6 +115,7 @@ pub fn listen(paths: &Paths) -> Result<Listener, IpcError> {
         socket,
         paths: paths.clone(),
         lock: Mutex::new(Some(lock)),
+        woken: AtomicBool::new(false),
     };
     #[cfg(unix)]
     {
@@ -123,16 +127,52 @@ pub fn listen(paths: &Paths) -> Result<Listener, IpcError> {
 }
 
 impl Listener {
+    /// Waits for a client. Returns `Interrupted` once [`wake`](Self::wake)
+    /// was called.
     pub fn accept(&self) -> io::Result<Socket> {
-        Ok(self.socket.accept()?.0)
+        #[cfg(unix)]
+        loop {
+            // The socket file may be gone (a cleared run folder), so a wake
+            // cannot rely on connecting to it: look at the flag every so often.
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            if self.woken.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
+            let tick = Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000,
+            };
+            match poll(&mut fds, Some(&tick)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+            match self.socket.accept() {
+                Ok((socket, _)) => return Ok(socket),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let accepted = self.socket.accept();
+            if self.woken.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(accepted?.0)
+        }
     }
 
     pub fn paths(&self) -> &Paths {
         &self.paths
     }
 
-    /// Wakes a blocked [`accept`](Self::accept) by connecting to it.
+    /// Wakes a blocked [`accept`](Self::accept): at once by connecting to
+    /// it, or on Unix within a moment when the socket file is gone.
     pub fn wake(&self) {
+        self.woken.store(true, Ordering::SeqCst);
         if let Ok(addr) = SockAddr::unix(&self.paths.socket)
             && let Ok(s) = Socket::new(Domain::UNIX, Type::STREAM, None)
         {

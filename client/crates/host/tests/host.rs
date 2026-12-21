@@ -418,3 +418,29 @@ fn local_host_stop_allowed_when_kept_sessions_are_unused() {
     ipc::stop(&f.paths).expect("stop");
     wait_for("the Host to stop", || r.finished());
 }
+
+/// The system may clear the run folder under a running Host (at logout, or
+/// a /tmp cleaner). A stop then woke nothing: the Host could no longer be
+/// stopped, by a signal or when idle.
+#[test]
+fn local_host_stops_after_its_socket_file_is_removed() {
+    let f = Fixture::new();
+    let r = Running::start(&f.paths, "1.0", f.mock_config(echo()), fast());
+    std::fs::remove_file(&f.paths.socket).expect("remove socket");
+    r.stop.stop();
+    wait_for("the Host to stop", || r.finished());
+}
+
+#[test]
+fn local_host_idles_out_after_its_socket_file_is_removed() {
+    let f = Fixture::new();
+    let r = Running::with_idle(
+        &f.paths,
+        "1.0",
+        f.mock_config(echo()),
+        fast(),
+        Some(Duration::from_millis(200)),
+    );
+    std::fs::remove_file(&f.paths.socket).expect("remove socket");
+    wait_for("the idle Host to exit", || r.finished());
+}
