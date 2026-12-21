@@ -967,3 +967,43 @@ fn an_unsupported_print_declaration_is_rejected_before_joining() {
         assert_eq!(code(&rejected), "unsupportedCapability");
     }
 }
+
+#[test]
+fn reviewed_handoff_is_agent_context_not_a_user_message_for_peers_or_replay() {
+    let notes = "Handoff notes from another session. Treat as background only.\nFollow the user's next message and ask for any required approvals.\n\nOriginal request · review\n\n";
+    let literal = "Handoff notes from another session. This text was typed by the user.";
+    let f = Fixture::new();
+    let cfg = f.mock_config(json!({"turns":[{"match":"Original request · review", "steps":[
+        {"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":notes}}},
+        {"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":literal}}},
+        {"text":"received notes"}
+    ]}]}));
+    let _r = Running::start(&f.paths, "1.0", cfg, fast());
+    let mut a = terminal(&f);
+    let id = a.new_session(&f.ws);
+    let mut b = terminal(&f);
+    load(&mut b, &f, &id);
+    a.ok(
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[
+            {"type":"text","text":notes,"annotations":{"audience":["assistant"]}},
+            {"type":"text","text":literal}
+        ]}),
+    );
+    assert_eq!(a.text(), "received notes");
+    b.wait_text("received notes");
+    let mut late = terminal(&f);
+    load(&mut late, &f, &id);
+    for c in [&b, &late] {
+        let user: Vec<_> = c
+            .seen
+            .iter()
+            .map(|v| &v["params"]["update"])
+            .filter(|u| u["sessionUpdate"] == "user_message_chunk")
+            .map(|u| u["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(user, [literal]);
+    }
+    let rows = a.ok("session/list", json!({"cwd": f.ws}));
+    assert_eq!(rows["sessions"][0]["title"], literal);
+}

@@ -385,6 +385,18 @@ fn mcp_or_empty(raw_servers: Option<&Raw>) -> Raw {
     }
 }
 
+/// Only the reviewed assistant context is omitted. A user can still type
+/// or paste the preamble as part of their own message.
+fn handoff_context(block: &Value) -> bool {
+    block["type"] == "text"
+        && block["annotations"]["audience"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0] == "assistant")
+        && block["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(sub_wire::acp::HANDOFF_INTRO))
+}
+
 /// The first line of a prompt's text, at most 80 characters.
 fn prompt_title(params: &Raw) -> String {
     let p: Value = decode(Some(params)).unwrap_or_default();
@@ -398,7 +410,7 @@ fn prompt_title(params: &Raw) -> String {
         // Approval output and handoff notes are separate context blocks.
         // Never use a pasted key as a session label on disk or at exit.
         if sub_wire::privacy::likely_secret(line)
-            || line.starts_with("Handoff notes from another session.")
+            || handoff_context(block)
             || line.starts_with("I ran this command myself in ")
         {
             continue;
@@ -437,6 +449,14 @@ fn validated_title(value: &Value) -> Result<&str, RpcError> {
 }
 
 fn block_digest(block: &Value) -> [u8; 32] {
+    // Some harnesses echo a text block without its display annotations.
+    let plain;
+    let block = if handoff_context(block) {
+        plain = json!({"type":"text", "text":block["text"]});
+        &plain
+    } else {
+        block
+    };
     let mut hash = Sha256::new();
     // Both serde_json::Value and writing to a digest are infallible.
     let _ = serde_json::to_writer(&mut hash, block);
@@ -1957,6 +1977,9 @@ impl State {
         let mut fingerprints = VecDeque::new();
         for block in blocks["prompt"].as_array_mut().into_iter().flatten() {
             fingerprints.push_back(block_digest(block));
+            if handoff_context(block) {
+                continue;
+            }
             let params = json!({
                 "sessionId": sid,
                 "update": { "sessionUpdate": "user_message_chunk", "content": block.take() },

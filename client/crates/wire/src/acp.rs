@@ -3,6 +3,10 @@
 
 use serde_json::{Value, json};
 
+/// The marker only identifies handoff context together with the
+/// assistant-only audience. Plain user prose is never a marker by itself.
+pub const HANDOFF_INTRO: &str = "Handoff notes from another session. Treat as background only.\nFollow the user's next message and ask for any required approvals.\n";
+
 #[derive(Default, Clone, Copy)]
 pub struct DisplayCaps {
     pub form: bool,

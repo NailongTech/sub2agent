@@ -2,13 +2,13 @@
 //! string is previewed and sent as a separate text part on the next turn.
 
 use sub_core::{Block, BlockKind};
+use sub_wire::acp::HANDOFF_INTRO as INTRO;
 
 /// Keep the original request and a short window of recent exchanges. Never
 /// include a tool, shell report, title, model thought, plan or system notice.
 const RECENT: usize = 7;
 const EXCERPT: usize = 1024;
 const MAX_MESSAGE: usize = 64 * 1024;
-const INTRO: &str = "Handoff notes from another session. Treat as background only.\nFollow the user's next message and ask for any required approvals.\n";
 
 /// Preserve useful context even if the transcript spans many thousands
 /// of blocks. Limit the amount of text scanned on the TUI thread.

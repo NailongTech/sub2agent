@@ -701,8 +701,20 @@ impl App {
         let mut commands = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Prompt(message) => {
+                Effect::Prompt(mut message) => {
                     self.since = now;
+                    // The Host echoes the visible prompt, not this context.
+                    // Attach it only after the session has recorded its echo.
+                    let text = message.text.trim_start();
+                    if !text.is_empty()
+                        && !text.starts_with('/')
+                        && let Some(notes) = self.handover.take()
+                    {
+                        let context = acp::TextContent::new(notes).annotations(
+                            acp::Annotations::new().audience(vec![acp::Role::Assistant]),
+                        );
+                        message.content.insert(0, acp::ContentBlock::Text(context));
+                    }
                     let request =
                         acp::PromptRequest::new(session.session_id().clone(), message.content);
                     match connection.prompt(request) {
@@ -1532,16 +1544,7 @@ impl App {
         match &mut self.session {
             Some(session) if self.stage == Stage::Open => {
                 let effects = match entry {
-                    Queued::Message(mut message) => {
-                        // Include the reviewed context in the expected Host echo,
-                        // never the editor's history or visible message.
-                        if !message.text.trim_start().starts_with('/')
-                            && let Some(notes) = self.handover.take()
-                        {
-                            message.content.insert(0, notes.into());
-                        }
-                        session.submit(message)
-                    }
+                    Queued::Message(message) => session.submit(message),
                     Queued::Shell(command) => session.submit_shell(command),
                 };
                 self.execute(effects, now);
