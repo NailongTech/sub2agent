@@ -269,6 +269,7 @@ impl HostProcess {
             .args(["host", "--config"])
             .arg(&f.config)
             .env("HOME", f.dir.path())
+            .env("LOCALAPPDATA", f.dir.path())
             .env("XDG_RUNTIME_DIR", run)
             .env("XDG_CONFIG_HOME", f.dir.path().join("xdg"))
             .env_remove("SUB2AGENT_CONFIG")
@@ -331,6 +332,16 @@ fn host_restart_marks_the_task_interrupted_and_never_reruns_it() {
     let text = b.text();
     assert!(!text.contains("ran:slow once"), "{text}");
     assert!(text.contains("echo:fresh"), "{text}");
+}
+
+#[test]
+fn stop_acknowledgement_survives_the_host_closing_its_socket() {
+    let f = Fixture::new();
+    let r = Running::start(&f.paths, "1.0", f.mock_config(echo()), fast());
+    let reply = ipc::stop(&f.paths).expect("read the only stop reply");
+    assert_eq!(reply.version, "1.0");
+    assert!(!f.paths.socket.exists());
+    wait_for("the stopped Host to exit", || r.finished());
 }
 
 #[test]

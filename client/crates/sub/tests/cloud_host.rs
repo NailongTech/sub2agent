@@ -148,7 +148,9 @@ impl Host {
         let Target::Local { paths, .. } = &self.target else {
             unreachable!()
         };
-        wait(|| ipc::stop(paths).is_ok());
+        // Every test has already closed its sessions. Retrying a failed
+        // acknowledgement just dials a Host that may already have exited.
+        ipc::stop(paths).expect("the exiting Host must acknowledge stop");
         wait(|| self.child.try_wait().unwrap().is_some_and(|s| s.success()));
     }
 }

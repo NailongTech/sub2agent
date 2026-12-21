@@ -131,6 +131,8 @@ pub fn listen(paths: &Paths) -> Result<Listener, IpcError> {
         std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
     }
     listener.socket.listen(128)?;
+    #[cfg(windows)]
+    listener.socket.set_nonblocking(true)?;
     Ok(listener)
 }
 
@@ -163,13 +165,23 @@ impl Listener {
                 Err(e) => return Err(e),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let accepted = self.socket.accept();
+        #[cfg(windows)]
+        loop {
+            // A removed socket name also prevents the wake-up connection
+            // on Windows. Keep shutdown independent of the directory entry.
             if self.woken.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            Ok(accepted?.0)
+            match self.socket.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false)?;
+                    return Ok(socket);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -243,8 +255,12 @@ pub fn dial(paths: &Paths, mut hello: Hello, timeout: Duration) -> Result<Connec
         .ok()
         .filter(|r| r.proto != 0)
         .ok_or_else(|| IpcError::Other("Local Host sent a bad hello".into()))?;
-    socket.set_read_timeout(None)?;
-    socket.set_write_timeout(None)?;
+    // Only ACP keeps using the connection. A ping or stop peer can close
+    // immediately after its reply, before another setsockopt can succeed.
+    if hello.op == "acp" {
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
+    }
     Ok(Connection {
         socket,
         reader,

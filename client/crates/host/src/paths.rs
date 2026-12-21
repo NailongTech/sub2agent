@@ -140,9 +140,13 @@ pub fn is_socket(meta: &fs::Metadata) -> bool {
         use std::os::unix::fs::FileTypeExt;
         meta.file_type().is_socket()
     }
-    // Windows reports AF_UNIX sockets as reparse points or plain files.
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Never unlink an ordinary file or a symlink as a stale socket.
         !meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 }
