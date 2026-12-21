@@ -1,6 +1,7 @@
 //! The `sub` command line, installed as `sub-next` until it replaces the Go client.
 
 mod local;
+mod print;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ enum Command {
     // Also, outside clap: `sub-next [pty] <agent> [flags]`, the vendor's own
     // terminal program run on the server.
     /// Open the terminal interface on any ACP agent: `sub-next run -- <command>`
+    #[command(after_help = PRINT_HELP)]
     Run(Run),
     /// Serve ACP on stdio through the Local Host: `sub-next acp local:claude`
     Acp {
@@ -52,6 +54,13 @@ struct Run {
     #[arg(short, long, value_name = "ID")]
     #[allow(clippy::option_option, reason = "what clap wants")]
     resume: Option<Option<String>>,
+    /// Send one message, print the reply and exit; piped input is added to it
+    #[arg(short, long, value_name = "PROMPT")]
+    #[allow(clippy::option_option, reason = "what clap wants")]
+    print: Option<Option<String>>,
+    /// With -p: how to print
+    #[arg(long, value_enum, default_value = "text", requires = "print")]
+    output_format: print::Format,
     /// The agent and its arguments
     #[arg(last = true, required = true)]
     agent: Vec<String>,
@@ -88,6 +97,17 @@ async fn main() -> anyhow::Result<()> {
         env_remove: Vec::new(),
         cwd: None,
     };
+    if let Some(prompt) = run.print {
+        let code = print::run(print::Print {
+            agent,
+            cwd: std::env::current_dir()?,
+            prompt,
+            format: run.output_format,
+            resume: run.resume.or(run.r#continue.then_some(None)),
+        })
+        .await;
+        std::process::exit(code);
+    }
     let start = match run.resume {
         Some(wanted) => Start::Resume(wanted),
         None if run.r#continue => Start::Continue,
@@ -103,6 +123,16 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+const PRINT_HELP: &str = "\
+With -p, nothing asks: a permission request is refused and said so on stderr.
+Exit codes with -p:
+  0    the agent finished
+  1    the agent failed, stopped early or went away
+  2    the command line or the input is wrong
+  3    the agent needs a login: run without -p and use /login
+  4    a permission request was refused
+  130  interrupted";
 
 /// Says how to come back, on the normal screen.
 fn farewell(ended: &Ended, agent: &[String]) {

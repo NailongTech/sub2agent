@@ -3104,6 +3104,7 @@ dependencies = [
  "serde_json",
  "sub-host",
  "sub-pty",
+ "sub-render",
  "sub-tui",
  "sub-wire",
  "tempfile",
