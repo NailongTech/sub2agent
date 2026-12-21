@@ -4,6 +4,7 @@ package tools
 
 import (
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -176,9 +177,42 @@ func TestHomeWithoutHOMEIsStillFound(t *testing.T) {
 // TestTimeoutReturnsWhenAChildLeftTheGroup pins a hang: a child in its own
 // session kept the output open, so the call ended only when the child did.
 func TestTimeoutReturnsWhenAChildLeftTheGroup(t *testing.T) {
-	rt, _, _ := symlinkFixture(t)
+	const child = "SUB2AGENT_TEST_HOLD_OUTPUT"
+	if os.Getenv(child) == "1" {
+		if _, err := syscall.Setsid(); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = os.Stdout.WriteString("begun\n")
+		// Release the inherited pipe as soon as the parent test finishes.
+		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+			if _, err := os.Stat("hold"); os.IsNotExist(err) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		return
+	}
+	rt, ws, _ := symlinkFixture(t)
+	// macOS has bash but no setsid executable.
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	link(t, bash, filepath.Join(bin, "bash"))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link(t, exe, filepath.Join(bin, "hold-output"))
+	t.Setenv("PATH", bin)
+	put(t, filepath.Join(ws, "hold"), "")
+	defer os.Remove(filepath.Join(ws, "hold"))
 	start := time.Now()
-	res := execTool(t, rt, "Bash", map[string]any{"command": "echo begun; setsid sleep 15; true", "timeout": 1000})
+	res := execTool(t, rt, "Bash", map[string]any{
+		"command": child + "=1 hold-output -test.run=^TestTimeoutReturnsWhenAChildLeftTheGroup$; true",
+		"timeout": 1000,
+	})
 	if took := time.Since(start); took > 8*time.Second {
 		t.Errorf("a 1s timeout took %s", took)
 	}
