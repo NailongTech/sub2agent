@@ -117,3 +117,60 @@ func TestAgentCannotUseEditorFilesOrTerminal(t *testing.T) {
 		t.Error("unknown notification passed")
 	}
 }
+
+func lockedCaps(t *testing.T, caps string) map[string]any {
+	t.Helper()
+	b, _ := json.Marshal(LockedCapabilities(json.RawMessage(caps)))
+	return decode(t, b)
+}
+
+func TestEditorCompactionAndNoticesReachTheAgent(t *testing.T) {
+	caps := lockedCaps(t, `{"session":{"compaction":{},"notices":{}}}`)
+	session, _ := caps["session"].(map[string]any)
+	if session["compaction"] == nil || session["notices"] == nil {
+		t.Fatalf("session display capabilities dropped: %v", caps)
+	}
+}
+
+func TestEditorBooleanConfigOptionsReachTheAgent(t *testing.T) {
+	caps := lockedCaps(t, `{"session":{"configOptions":{"boolean":{}}}}`)
+	session, _ := caps["session"].(map[string]any)
+	options, _ := session["configOptions"].(map[string]any)
+	if options["boolean"] == nil {
+		t.Fatalf("boolean config options dropped: %v", caps)
+	}
+}
+
+func TestEditorElicitationModesReachTheAgent(t *testing.T) {
+	caps := lockedCaps(t, `{"elicitation":{"form":{},"url":{}}}`)
+	el, _ := caps["elicitation"].(map[string]any)
+	if el["form"] == nil || el["url"] == nil {
+		t.Fatalf("elicitation modes dropped: %v", caps)
+	}
+}
+
+// Capabilities nobody reviewed stay off, at every level, and so does _meta
+// even below an allowed key.
+func TestUnknownEditorCapabilitiesAreDropped(t *testing.T) {
+	in := `{"fs":{"readTextFile":true},"terminal":true,"auth":{"terminal":true},
+		"plan":{},"subagents":{},"future":{"x":1},"_meta":{"k":1},
+		"elicitation":{"form":{"_meta":{"k":1}},"other":{}},
+		"session":{"notices":{"_meta":{}},"fork":{},"configOptions":{"boolean":{},"select":{}},"_meta":{}}}`
+	got, _ := json.Marshal(LockedCapabilities(json.RawMessage(in)))
+	want := `{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},` +
+		`"session":{"configOptions":{"boolean":{}},"notices":{}},"terminal":false}`
+	if string(got) != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A capability given as something other than an object is not one.
+func TestMalformedEditorCapabilitiesAreDropped(t *testing.T) {
+	for _, in := range []string{`null`, `[]`, `"x"`, `{"session":true}`, `{"session":{"notices":true}}`, `{"elicitation":null}`} {
+		got, _ := json.Marshal(LockedCapabilities(json.RawMessage(in)))
+		if strings.Contains(string(got), "notices") || strings.Contains(string(got), "elicitation") ||
+			strings.Contains(string(got), `"session":{"`) {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+}

@@ -8,8 +8,9 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-/// Bounds one message on either side.
-pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
+/// A 20 MiB item takes nearly 27 MiB in base64. Reserve room for
+/// the remaining fields under the remote transport's 32 MiB limit.
+pub const MAX_MESSAGE_BYTES: usize = 30 << 20;
 
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;

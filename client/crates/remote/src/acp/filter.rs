@@ -2,9 +2,8 @@
 //! editor's file system and terminal are switched off before anything leaves
 //! the machine, and the remote agent may only send what an editor needs.
 
-use std::collections::BTreeMap;
-
-use serde_json::{Value, json};
+use serde_json::Value;
+use sub_wire::acp::DisplayCaps;
 use sub_wire::json::{self as gojson, RawJson};
 
 use super::rpc::{self, METHOD_NOT_FOUND, Msg};
@@ -13,34 +12,11 @@ use super::rpc::{self, METHOD_NOT_FOUND, Msg};
 const AGENT_REQUESTS: [&str; 2] = ["session/request_permission", "elicitation/create"];
 const AGENT_NOTIFICATIONS: [&str; 2] = ["session/update", "elicitation/complete"];
 
-/// Keeps only the editor's elicitation support and turns off its file system
-/// and terminal, so all file and shell work stays on the local gate.
+/// Pass only display capabilities. Direct stdio can route both the form
+/// and URL flows (unlike a shared session, which handles forms only).
 pub fn locked_capabilities(raw: Option<&RawJson>) -> Value {
-    let mut caps = serde_json::Map::new();
-    caps.insert(
-        "fs".into(),
-        json!({"readTextFile": false, "writeTextFile": false}),
-    );
-    caps.insert("terminal".into(), Value::Bool(false));
-    let given = raw.and_then(|r| r.decode::<BTreeMap<String, RawJson>>().ok());
-    let elicitation = given
-        .as_ref()
-        .and_then(|m| m.get("elicitation"))
-        .and_then(|e| e.decode::<BTreeMap<String, RawJson>>().ok());
-    if let Some(elicitation) = elicitation {
-        let mut out = serde_json::Map::new();
-        for key in ["form", "url"] {
-            if let Some(value) = elicitation.get(key)
-                && let Ok(value) = serde_json::from_str::<Value>(value.as_str())
-            {
-                out.insert(key.into(), value);
-            }
-        }
-        if !out.is_empty() {
-            caps.insert("elicitation".into(), Value::Object(out));
-        }
-    }
-    Value::Object(caps)
+    let caps = raw.and_then(|r| r.decode().ok()).unwrap_or_default();
+    DisplayCaps::read(&caps).locked()
 }
 
 /// Rewrites an editor's `initialize` request; any other message passes as
@@ -125,6 +101,7 @@ pub fn wants_terminal_auth(params: &rpc::Field) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use serde_json::json;
 
     fn text(bytes: Option<Vec<u8>>) -> String {
         String::from_utf8(bytes.unwrap()).unwrap()
@@ -143,6 +120,27 @@ mod tests {
         // Other messages are left exactly as they were.
         let prompt = br#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{}}"#;
         assert_eq!(lock_initialize(prompt), prompt.to_vec());
+    }
+
+    #[test]
+    fn only_object_valued_display_capabilities_reach_the_remote_agent() {
+        let raw = RawJson::parse(r#"{
+            "fs":{"readTextFile":true},"terminal":true,"auth":{"terminal":true},
+            "elicitation":{"form":{"_meta":{"private":1}},"url":{},"other":{}},
+            "session":{"compaction":{},"notices":{"untrusted":true},"configOptions":{"boolean":{},"write":{}}}
+        }"#).unwrap();
+        assert_eq!(
+            locked_capabilities(Some(&raw)),
+            json!({
+                "fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,
+                "elicitation":{"form":{},"url":{}},
+                "session":{"compaction":{},"notices":{},"configOptions":{"boolean":{}}}
+            })
+        );
+        let bad =
+            RawJson::parse(r#"{"session":{"notices":true},"elicitation":{"form":true,"url":42}}"#)
+                .unwrap();
+        assert_eq!(locked_capabilities(Some(&bad)), locked_capabilities(None));
     }
 
     /// Go: TestAgentCannotUseEditorFilesOrTerminal.

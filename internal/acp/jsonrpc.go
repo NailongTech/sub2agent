@@ -12,8 +12,9 @@ import (
 	"fmt"
 )
 
-// MaxMessageBytes bounds one JSON-RPC message on either side.
-const MaxMessageBytes = 16 << 20
+// MaxMessageBytes fits one base64-encoded 20 MiB attachment, leaving
+// room for framing under the 32 MiB gateway limit.
+const MaxMessageBytes = 30 << 20
 
 // JSON-RPC error codes used here.
 const (

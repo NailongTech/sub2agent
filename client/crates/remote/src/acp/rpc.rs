@@ -7,8 +7,9 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use sub_wire::json::{self, RawJson};
 
-/// The largest message either side may send.
-pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
+/// Fits one 20 MiB attachment after base64, leaving room in the gateway's
+/// 32 MiB WebSocket frame for the envelope.
+pub const MAX_MESSAGE_BYTES: usize = 30 << 20;
 
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
@@ -238,6 +239,17 @@ mod tests {
         // Names match without case, the last one winning, as in Go.
         let m = Msg::parse(br#"{"jsonrpc":"2.0","method":"a","METHOD":"fs/x"}"#).unwrap();
         assert_eq!(m.method, "fs/x");
+    }
+
+    #[test]
+    fn twenty_mib_attachment_fits_acp() {
+        let mut raw = br#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"image","mimeType":"image/png","data":""#.to_vec();
+        let encoded = (20usize << 20).div_ceil(3) * 4;
+        raw.resize(raw.len() + encoded - 1, b'A');
+        raw.extend_from_slice(br#"="}]}}"#);
+        assert!(Msg::parse(&raw).unwrap().is_request());
+        raw.resize(MAX_MESSAGE_BYTES + 1, b' ');
+        assert!(Msg::parse(&raw).unwrap_err().contains("exceeds"));
     }
 
     #[test]

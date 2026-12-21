@@ -4,6 +4,7 @@
 //! `tests/compare` runs the Go code next to this crate on the same input.
 //! Where the two differ on purpose, the item's doc comment says so.
 
+pub mod acp;
 pub mod config;
 pub mod crypto;
 pub mod json;

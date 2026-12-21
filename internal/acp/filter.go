@@ -101,29 +101,51 @@ func (p *ServerPolicy) FilterClient(raw []byte) (fwd, reply []byte) {
 	return Encode(m), nil
 }
 
-// LockedCapabilities keeps only the editor's elicitation support and turns
-// off its file system and terminal, so all file and shell work stays on
-// Reverse-MCP behind the local gate.
-func LockedCapabilities(raw json.RawMessage) map[string]any {
-	caps := map[string]any{
-		"fs":       map[string]bool{"readTextFile": false, "writeTextFile": false},
-		"terminal": false,
-	}
+// editorCapabilities is the part of an editor's clientCapabilities a remote
+// agent may see. Each entry only changes what the agent shows the editor:
+// elicitation modes, compaction and notice updates, boolean config options.
+// Everything else is dropped, so an unknown or new capability stays off until
+// it is reviewed here: fs and terminal would move file and shell work off
+// Reverse-MCP and around the local gate, auth.terminal would run a login
+// command on the user's machine, and _meta carries anything at all.
+var editorCapabilities = capTree{
+	"elicitation": {"form": {}, "url": {}},
+	"session": {
+		"compaction":    {},
+		"notices":       {},
+		"configOptions": {"boolean": {}},
+	},
+}
+
+// capTree names the keys kept at each level of a capability object.
+type capTree map[string]capTree
+
+// keep copies the allowed keys of an object, each only when it is an object
+// itself; values below them that are not named are dropped.
+func (t capTree) keep(raw json.RawMessage) (map[string]any, bool) {
 	var in map[string]json.RawMessage
-	if json.Unmarshal(raw, &in) == nil {
-		var el map[string]json.RawMessage
-		if json.Unmarshal(in["elicitation"], &el) == nil {
-			out := map[string]any{}
-			for _, k := range []string{"form", "url"} {
-				if v, ok := el[k]; ok {
-					out[k] = v
-				}
-			}
-			if len(out) > 0 {
-				caps["elicitation"] = out
-			}
+	if json.Unmarshal(raw, &in) != nil || in == nil {
+		return nil, false
+	}
+	out := map[string]any{}
+	for key, sub := range t {
+		if v, ok := sub.keep(in[key]); ok {
+			out[key] = v
 		}
 	}
+	return out, true
+}
+
+// LockedCapabilities keeps only the editor capabilities in
+// editorCapabilities and turns off its file system and terminal, so all file
+// and shell work stays on Reverse-MCP behind the local gate.
+func LockedCapabilities(raw json.RawMessage) map[string]any {
+	caps := map[string]any{}
+	if kept, ok := editorCapabilities.keep(raw); ok {
+		caps = kept
+	}
+	caps["fs"] = map[string]bool{"readTextFile": false, "writeTextFile": false}
+	caps["terminal"] = false
 	return caps
 }
 

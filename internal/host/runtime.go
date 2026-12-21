@@ -16,7 +16,7 @@ import (
 )
 
 // maxQueued bounds what may wait for one peer: a few full ACP messages.
-const maxQueued = 4 * acp.MaxMessageBytes
+const maxQueued = 64 << 20
 
 // runtime is one running agent process: the live generation of one
 // session.

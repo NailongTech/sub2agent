@@ -28,7 +28,7 @@ use crate::Error;
 use crate::hints::explain_dial;
 use crate::proxy::ProxyEnv;
 
-/// An ACP message may have 16 MiB, plus its envelope. Anything far over that
+/// An ACP message may have 30 MiB, plus its envelope. Anything far over that
 /// is not from our server.
 const MAX_FRAME: usize = 64 << 20;
 /// How long one address family may keep the other one waiting.

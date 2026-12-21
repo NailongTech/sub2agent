@@ -1,0 +1,53 @@
+//! The display-only subset of ACP client capabilities, shared by the
+//! Local Host and direct cloud adapter. See internal/acp/filter.go.
+
+use serde_json::{Value, json};
+
+#[derive(Default, Clone, Copy)]
+pub struct DisplayCaps {
+    pub form: bool,
+    pub url: bool,
+    pub notices: bool,
+    pub compaction: bool,
+    pub boolean: bool,
+}
+
+impl DisplayCaps {
+    /// A capability is an object, even when it is just {}. Do not forward
+    /// any child fields: future features and private metadata stay local.
+    pub fn read(caps: &Value) -> Self {
+        let elicit = &caps["elicitation"];
+        let session = &caps["session"];
+        Self {
+            form: elicit["form"].is_object(),
+            url: elicit["url"].is_object(),
+            notices: session["notices"].is_object(),
+            compaction: session["compaction"].is_object(),
+            boolean: session["configOptions"]["boolean"].is_object(),
+        }
+    }
+
+    /// File and command requests are always disabled on this channel.
+    pub fn locked(self) -> Value {
+        let mut caps = json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false
+        });
+        if self.form {
+            caps["elicitation"]["form"] = json!({});
+        }
+        if self.url {
+            caps["elicitation"]["url"] = json!({});
+        }
+        if self.compaction {
+            caps["session"]["compaction"] = json!({});
+        }
+        if self.notices {
+            caps["session"]["notices"] = json!({});
+        }
+        if self.boolean {
+            caps["session"]["configOptions"]["boolean"] = json!({});
+        }
+        caps
+    }
+}
