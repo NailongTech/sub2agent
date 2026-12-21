@@ -393,6 +393,7 @@ fn transcripts_are_written_and_sent_as_in_go() {
                     "prefix_sha256": hash[usize::from(r.below(5) == 0)]});
                 send_both(&mut go, &m, &need);
             }
+            same_times(theirs, ours);
             for limit in [0, 1, 10] {
                 let mut lists = [(); 2].map(|()| Value::Null);
                 lists[0] = go.ask(
@@ -412,6 +413,83 @@ fn transcripts_are_written_and_sent_as_in_go() {
             }
         }
     }
+}
+
+/// Gives every file of our tree the time of the same file in Go's. The two
+/// trees are written a moment apart, sometimes on both sides of a second,
+/// and the listings order sessions by time.
+fn same_times(theirs: &Tree, ours: &Tree) {
+    let keys = [&theirs.ws, &ours.ws].map(|ws| claude_project_key(ws));
+    copy_times(&theirs.home, &ours.home, &keys);
+}
+
+/// Claude's folder for a project is named after the project's path, which
+/// differs between the trees.
+fn copy_times(from: &Path, to: &Path, keys: &[String; 2]) {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let target = if name.to_str() == Some(keys[0].as_str()) {
+            to.join(&keys[1])
+        } else {
+            to.join(&name)
+        };
+        let source = entry.path();
+        let Ok(md) = std::fs::symlink_metadata(&source) else {
+            continue;
+        };
+        if md.is_dir() {
+            copy_times(&source, &target, keys);
+        } else if md.is_file() {
+            let file = std::fs::File::options().append(true).open(&target);
+            if let (Ok(file), Ok(time)) = (file, md.modified()) {
+                file.set_modified(time).unwrap();
+            }
+        }
+    }
+}
+
+/// The two trees were written on both sides of a second, so the newest
+/// session differed and the listings did too.
+#[test]
+fn listings_are_compared_at_equal_times() {
+    let Some(mut go) = go::start() else { return };
+    let trees = [Tree::new(), Tree::new()];
+    let [theirs, ours] = &trees;
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    for (tree, newest) in [(theirs, "s1"), (ours, "old")] {
+        let m = TranscriptMirror::new(&tree.home, &tree.ws, "claude");
+        for sid in ["s1", "old"] {
+            let path = m.native_path("claude", sid, "").unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}\n").unwrap();
+            let age = if sid == newest { 0 } else { 10 };
+            let time = start - std::time::Duration::from_secs(age);
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+    }
+    same_times(theirs, ours);
+    let go_list = go.ask(
+        &json!({"op": "local", "home": theirs.home, "root": theirs.ws, "agent": "claude", "n": 1}),
+    );
+    let mut lists = [
+        go_list,
+        json!(local_transcripts(&ours.home, "claude", &ours.ws, 1)),
+    ];
+    for l in &mut lists {
+        for f in l.as_array_mut().unwrap() {
+            f["mtime"] = 0.into();
+        }
+    }
+    assert_eq!(lists[0], lists[1]);
+    assert_eq!(lists[0][0]["session_id"], "s1");
 }
 
 /// Adds an unfinished line to every file.
