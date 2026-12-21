@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{Value, json};
 use sub_host::ipc::{self, IpcError};
+#[cfg(unix)]
 use sub_host::paths::Paths;
 
 fn host(scenario: Value) -> (Fixture, Running) {

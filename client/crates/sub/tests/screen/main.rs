@@ -299,6 +299,22 @@ fn an_agent_that_never_answers_does_not_block_the_window() {
     assert_ends(app.agent_pid());
 }
 
+/// The pid file can be written after the screen shows the agent starting;
+/// the harness read it empty under load.
+#[test]
+fn an_agent_that_writes_its_pid_late_is_still_found() {
+    let dir = tempfile::tempdir().expect("dir");
+    let script = "sleep 0.3; echo $$ > agent.pid; exec sleep 1000";
+    let command = ["sh", "-c", script].map(str::to_string);
+    let mut app = App::start(dir, &command, 80, 24);
+    app.see("Starting sh…");
+    let pid = app.agent_pid();
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+    assert_ends(pid);
+}
+
 #[test]
 fn a_signal_restores_the_terminal_and_ends_the_agent() {
     for name in ["TERM", "HUP"] {
