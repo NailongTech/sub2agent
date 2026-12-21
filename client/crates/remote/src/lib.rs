@@ -10,6 +10,7 @@
 //! project and transcript sync, and the agent's tool calls, which all run
 //! through the local gate (`sub-gate`).
 
+pub mod account;
 pub mod acp;
 mod address;
 mod dial;
@@ -17,6 +18,7 @@ mod error;
 mod hints;
 mod link;
 mod proxy;
+pub mod push;
 mod session;
 mod tools;
 mod transcripts;

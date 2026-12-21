@@ -3096,7 +3096,9 @@ version = "0.0.0"
 dependencies = [
  "acp-client",
  "anyhow",
+ "chrono",
  "clap",
+ "crossterm",
  "portable-pty",
  "serde_json",
  "sub-remote",
@@ -3153,8 +3155,10 @@ name = "sub-remote"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures",
  "rcgen",
+ "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",
