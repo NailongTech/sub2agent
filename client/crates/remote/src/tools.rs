@@ -17,12 +17,29 @@ pub(crate) struct Tools {
 
 impl Tools {
     pub fn new(config: &ClientConfig, options: &Options) -> Result<Tools, Error> {
+        // Configs under XDG_CONFIG_HOME and explicit --config paths can
+        // lie outside the default protected location, even in a project.
+        // Deny only our own files, never the project containing them.
+        let mut deny_paths = config.policy.deny_paths.clone();
+        if let Some(path) = &options.config_path {
+            let path = std::path::absolute(path).map_err(|e| Error::Setup(e.to_string()))?;
+            for private in [
+                path.with_file_name("host").join("sessions.json"),
+                path.with_file_name("host").join("host.log"),
+                path,
+            ] {
+                let name = private
+                    .to_str()
+                    .ok_or_else(|| Error::Setup("the config path is not valid Unicode".into()))?;
+                deny_paths.push(name.to_owned());
+            }
+        }
         let policy = Policy {
             shell: match config.policy.shell {
                 ShellPolicy::Allow => Shell::Allow,
                 ShellPolicy::Deny => Shell::Deny,
             },
-            deny_paths: config.policy.deny_paths.clone(),
+            deny_paths,
             add_dirs: config.policy.add_dirs.clone(),
         };
         let home = options.home.as_deref();
@@ -41,6 +58,16 @@ impl Tools {
 
     pub fn list(&self) -> Value {
         json!({"tools": self.runtime.tool_defs()})
+    }
+
+    // The runtime implements several tool profiles. Only the catalog
+    // actually registered for this workspace can be used by this agent.
+    pub fn offers(&self, name: &str) -> bool {
+        self.runtime.tool_defs().iter().any(|t| t.name == name)
+    }
+
+    pub fn execute(&self, call: ToolCall, stop: &Cancel) -> Option<ToolResult> {
+        (!stop.is_cancelled()).then(|| self.runtime.execute(&call, stop))
     }
 
     /// Reads the project's files: blocks.
@@ -85,5 +112,29 @@ impl Tools {
         self.stop.cancel();
         let runtime = self.runtime.clone();
         let _ = tokio::task::spawn_blocking(move || runtime.kill_background_jobs()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_config_and_host_state_are_private_even_when_the_project_contains_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut options = Options::new("claude", root);
+        options.home = Some(root.into());
+        options.config_path = Some(root.join("custom.toml"));
+        let tools = Tools::new(&ClientConfig::default(), &options).unwrap();
+        std::fs::create_dir_all(root.join("host")).unwrap();
+        for path in ["custom.toml", "host/sessions.json", "host/host.log"] {
+            std::fs::write(root.join(path), "fixture").unwrap();
+            let gate = tools.runtime.gate();
+            assert!(gate.check_read(path).is_err(), "{path}");
+            assert!(gate.check_write(path).is_err(), "{path}");
+        }
+        std::fs::write(root.join("main.rs"), "fixture").unwrap();
+        assert!(tools.runtime.gate().check_read("main.rs").is_ok());
     }
 }

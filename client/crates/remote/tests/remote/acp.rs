@@ -384,3 +384,116 @@ async fn acp_request_lost_with_the_connection_is_reported_and_not_resent() {
         1
     );
 }
+
+/// A real stdio MCP client inside the fake vendor. A cancellation must
+/// travel to the local process group, but unrelated work still completes.
+/// This also distinguishes the negotiated route from legacy Reverse-MCP.
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_wss_shim_cancels_a_local_tool_and_keeps_the_provider() {
+    let vendor = r#"
+import json, os, sys, subprocess, time
+def send(id, result):
+    print(json.dumps({"jsonrpc":"2.0","id":id,"result":result}),flush=True)
+for line in sys.stdin:
+    rpc = json.loads(line)
+    method, mid = rpc.get("method"), rpc.get("id")
+    if method == "initialize":
+        send(mid, {"protocolVersion":1,"agentCapabilities":{}})
+    elif method == "session/new":
+        args = rpc["params"]["mcpServers"][0]["args"]
+        send(mid, {"sessionId":"first"})
+    elif method == "session/prompt":
+        p = subprocess.Popen([SERVER_BIN]+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        def emit(m):
+            p.stdin.write(json.dumps({"jsonrpc":"2.0",**m})+'\n')
+            p.stdin.flush()
+        def call(id,name,args):
+            emit({"id":id,"method":"tools/call","params":{"name":name,"arguments":args}})
+        emit({"id":1,"method":"tools/list","params":{}})
+        names = {t["name"] for t in json.loads(p.stdout.readline())["result"]["tools"]}
+        assert "Bash" in names and "exec_command" not in names
+        call(2,"Bash",{"command":"echo $$ > live.pid; exec sleep 30"})
+        until = time.time()+8
+        local = os.path.join(DIR, "local")
+        path = os.path.join(local, "live.pid")
+        while not os.path.isfile(path) or not open(path).read().strip():
+            assert time.time() < until
+            time.sleep(0.01)
+        pid = int(open(path).read())
+        emit({"method":"notifications/cancelled","params":{"requestId":2}})
+        call(3,"Write",{"file_path":"sibling","content":"completed"})
+        r = json.loads(p.stdout.readline())
+        assert r["id"] == 3 and not r["result"]["isError"]
+        call(4,"Write",{"file_path":os.path.join(DIR,"outside"),"content":"forbidden"})
+        r = json.loads(p.stdout.readline())
+        assert r["id"] == 4 and r["result"]["isError"]
+        call(5,"exec_command",{"cmd":"echo forbidden > unlisted"})
+        r = json.loads(p.stdout.readline())
+        assert r["id"] == 5 and r["result"]["isError"]
+        assert "MCP protocol error -32602" in r["result"]["content"][0]["text"]
+        p.stdin.close()
+        assert p.wait(timeout=5) == 0
+        while True:
+            try: os.kill(pid,0)
+            except ProcessLookupError: break
+            assert time.time() < until
+            time.sleep(0.01)
+        send(mid, {"stopReason":"end_turn"})
+"#;
+    let Some(server) = Server::start_keepalive(
+        &[Agent {
+            name: "claude",
+            script: vendor,
+            acp: true,
+        }],
+        "8m",
+        "2s",
+    ) else {
+        return;
+    };
+    let (relay, ca) = Relay::start_tls(&server.address).await;
+    let mut config = server.config();
+    config.server = format!(
+        "wss://localhost:{}",
+        relay.address.split(':').nth(1).unwrap()
+    );
+    let options = server.options("claude");
+    let reloaded = config.clone();
+    let mut editor = Editor::with(
+        config,
+        AcpOptions {
+            agent: "claude".into(),
+            model: String::new(),
+            cwd: options.cwd,
+            home: options.home,
+            config_path: options.config_path,
+            network: sub_remote::Network::new(|_| None, vec![ca]),
+            reload: Arc::new(move || Ok(reloaded.clone())),
+            log: Arc::new(|line| eprintln!("{line}")),
+            version: "test".into(),
+        },
+    );
+    let mut updates = Vec::new();
+    editor.send(initialize(1)).await;
+    editor.reply(1, &mut updates).await;
+    editor.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[]}})).await;
+    assert_eq!(
+        editor.reply(2, &mut updates).await["result"]["sessionId"],
+        "first"
+    );
+    editor.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"first","prompt":[{"type":"text","text":"cancel"}]}})).await;
+    let result = editor.reply(3, &mut updates).await;
+    assert_eq!(
+        result["result"]["stopReason"],
+        "end_turn",
+        "{result} {:?}",
+        std::fs::read_to_string(server.path("server.log"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path("local/sibling")).unwrap(),
+        "completed"
+    );
+    assert!(!server.path("outside").exists());
+    assert!(!server.path("local/unlisted").exists());
+    assert_eq!(editor.end().await, Ok(()));
+}

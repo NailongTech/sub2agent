@@ -13,6 +13,7 @@ package shim
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -111,6 +112,11 @@ func RunMCP(args []string) error {
 		}
 	}
 
+	// The scanner owns admission. A cancellation must see the request
+	// even when its worker has not been scheduled yet.
+	var activeMu sync.Mutex
+	active := make(map[string]context.CancelFunc)
+	retained := 0
 	var wg sync.WaitGroup
 	for in.Scan() {
 		line := bytes.TrimSpace(in.Bytes())
@@ -122,11 +128,44 @@ func RunMCP(args []string) error {
 			continue
 		}
 		if len(req.ID) == 0 {
-			continue // JSON-RPC notification
+			if req.Method == "notifications/cancelled" {
+				var params struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(req.Params, &params) == nil {
+					activeMu.Lock()
+					cancel := active[requestKey(params.RequestID)]
+					activeMu.Unlock()
+					if cancel != nil {
+						cancel()
+					}
+				}
+			}
+			continue
 		}
+		key := requestKey(req.ID)
+		size := len(line)
+		activeMu.Lock()
+		if active[key] != nil || len(active) >= 64 || retained+size > 64<<20 {
+			activeMu.Unlock()
+			respond(map[string]any{"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32600, "message": "duplicate or excessive active requests"}})
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		active[key] = cancel
+		retained += size
+		activeMu.Unlock()
 		wg.Add(1)
 		go func(req rpcRequest) {
 			defer wg.Done()
+			defer cancel()
+			defer func() {
+				activeMu.Lock()
+				delete(active, key)
+				retained -= size
+				activeMu.Unlock()
+			}()
 			var result any
 			var rpcErr any
 			switch req.Method {
@@ -169,7 +208,13 @@ func RunMCP(args []string) error {
 					Name:       params.Name,
 					Arguments:  params.Arguments,
 				})
-				resp, err := client.Post(callbackURL, "application/json", bytes.NewReader(payload))
+				post, err := http.NewRequestWithContext(ctx, http.MethodPost, callbackURL, bytes.NewReader(payload))
+				if err != nil {
+					rpcErr = map[string]any{"code": -32603, "message": "invalid bridge address"}
+					break
+				}
+				post.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(post)
 				if err != nil {
 					result = map[string]any{
 						"content": []map[string]any{{"type": "text", "text": "sub2agent callback error: " + err.Error()}},
@@ -209,6 +254,9 @@ func RunMCP(args []string) error {
 				rpcErr = map[string]any{"code": -32601, "message": "method not found: " + req.Method}
 			}
 
+			if ctx.Err() != nil {
+				return // MCP cancellation does not require an answer.
+			}
 			msg := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 			if rpcErr != nil {
 				msg["error"] = rpcErr
@@ -220,4 +268,15 @@ func RunMCP(args []string) error {
 	}
 	wg.Wait()
 	return in.Err()
+}
+
+// Keep integer 1 distinct from string "1", but compare JSON strings by value.
+func requestKey(raw json.RawMessage) string {
+	if len(raw) > 0 && raw[0] == '"' {
+		var id string
+		if json.Unmarshal(raw, &id) == nil {
+			return "s:" + id
+		}
+	}
+	return string(raw)
 }

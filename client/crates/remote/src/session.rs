@@ -25,6 +25,7 @@ use crate::dial::{Network, dial};
 use crate::error::{Error, plain};
 use crate::hints::check_configured;
 use crate::link::{Dead, Link, Reader, frame};
+use crate::mcp;
 use crate::tools::Tools;
 use crate::transcripts::{self, Mirror};
 
@@ -244,8 +245,10 @@ impl Session {
             exit_code: None,
             reason: reason.into(),
         };
-        let _ = self.0.send(FrameType::Close, "", &close).await;
+        // Stop admitting work before another thread can receive the
+        // server's next frame, even if writing this one blocks.
         self.0.closing.cancel();
+        let _ = self.0.send(FrameType::Close, "", &close).await;
     }
 }
 
@@ -333,6 +336,11 @@ pub async fn connect(config: &ClientConfig, options: Options) -> Result<(Session
                 None => Mode::Acp,
             },
             tool_profile: tools.profile().into(),
+            env_meta: if options.size.is_none() {
+                [(mcp::LANE.into(), mcp::REVISION.into())].into()
+            } else {
+                Default::default()
+            },
             cols,
             rows,
             cwd: options.cwd.to_str().unwrap_or_default().into(),
@@ -345,7 +353,22 @@ pub async fn connect(config: &ClientConfig, options: Options) -> Result<(Session
         },
         options,
     };
-    let (link, reader, welcome) = dialer.open(&dialer.hello).await?;
+    let (link, mut reader, welcome) = dialer.open(&dialer.hello).await?;
+    let negotiated = mcp::negotiated(&welcome, &dialer.hello.agent, dialer.options.size.is_none())?;
+    // Complete registration before any editor traffic or uploads,
+    // keeping discovery out of both the transcript and vendor ACP.
+    let (bundle, project_error) = match project {
+        Ok(bundle) => (bundle, None),
+        Err(error) => (Default::default(), Some(error)),
+    };
+    link.send(frame(FrameType::SyncBundle, "", &bundle)?)
+        .await
+        .map_err(|_| Error::Broken("project sync failed".into()))?;
+    let provider = if negotiated {
+        Some(mcp::Provider::register(&link, &mut reader, &tools).await?)
+    } else {
+        None
+    };
 
     let shared = Arc::new(Shared {
         id: welcome.session_id.clone(),
@@ -368,6 +391,7 @@ pub async fn connect(config: &ClientConfig, options: Options) -> Result<(Session
         events: events.clone(),
         last_seq: 0,
         mirror_refused: false,
+        provider,
     };
     // From here on frames are read, so a long upload cannot look like a dead
     // connection.
@@ -376,13 +400,14 @@ pub async fn connect(config: &ClientConfig, options: Options) -> Result<(Session
     // The server waits for these before it starts the agent. When the
     // connection breaks here, the driver tells.
     let notice = |text: String| events.send(Event::Notice(text));
-    match project {
-        Ok(project) => drop(shared.send(FrameType::SyncBundle, "", &project).await),
-        Err(e) => drop(notice(format!("project files were not synced: {e}")).await),
+    if let Some(e) = project_error {
+        let _ = notice(format!("project files were not synced: {e}")).await;
     }
-    let _ = shared
-        .send(FrameType::McpToolsSync, "", &tools.list())
-        .await;
+    if !negotiated {
+        let _ = shared
+            .send(FrameType::McpToolsSync, "", &tools.list())
+            .await;
+    }
     if let Some(welcome) = welcome.transcripts
         && let Some(text) = mirror.answer(welcome, &link).await
     {
@@ -470,6 +495,7 @@ struct Driver {
     /// it, and a frame up to it was seen already: no tool call runs twice.
     last_seq: u64,
     mirror_refused: bool,
+    provider: Option<mcp::Provider>,
 }
 
 /// Why one connection's reading stopped.
@@ -484,6 +510,10 @@ impl Driver {
             let stop = self.read(&mut reader).await;
             *lock(&self.shared.link) = None;
             link.kill();
+            // Stop work before posting notices that may wait for a reader.
+            if let Some(mut provider) = self.provider.take() {
+                provider.shutdown().await;
+            }
             let why = match stop {
                 Stop::Ended(end) => break end,
                 Stop::Broken(why) => plain(&why),
@@ -546,6 +576,31 @@ impl Driver {
                     continue;
                 }
                 self.last_seq = envelope.seq;
+            }
+            let provider_message = envelope.kind == FrameType::AcpMsg && envelope.id == mcp::LANE;
+            if (provider_message || envelope.kind == FrameType::McpCall)
+                && (closing.is_cancelled() || events.is_closed())
+            {
+                return Stop::Ended(End::Closed);
+            }
+            if provider_message {
+                let (Some(provider), Some(link)) = (&mut self.provider, self.shared.link()) else {
+                    return Stop::Broken("unnegotiated ACP tool message".into());
+                };
+                if let Err(why) = provider
+                    .receive(&bytes, envelope.seq, &link, &self.tools)
+                    .await
+                {
+                    return Stop::Broken(why.into());
+                }
+                continue;
+            }
+            if self.provider.is_some()
+                && matches!(envelope.kind, FrameType::McpCall | FrameType::McpCancel)
+            {
+                return Stop::Broken(
+                    "unexpected legacy tool request after ACP registration".into(),
+                );
             }
             // A frame of a newer server is skipped, as is a broken one.
             if let Ok(payload) = envelope.open()

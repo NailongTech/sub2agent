@@ -191,11 +191,23 @@ func (b *Bridge) serveMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session ended", http.StatusGone)
 		return
 	}
+	if _, exists := b.waiting[req.ToolCallID]; exists {
+		b.mu.Unlock()
+		http.Error(w, "duplicate active tool call", http.StatusConflict)
+		return
+	}
+	if len(b.waiting) >= 64 {
+		b.mu.Unlock()
+		http.Error(w, "too many active tool calls", http.StatusTooManyRequests)
+		return
+	}
 	b.waiting[req.ToolCallID] = ch
 	b.mu.Unlock()
 
 	if b.onCall != nil {
-		go b.onCall(Call{ID: req.ToolCallID, Name: req.Name, Arguments: req.Arguments})
+		// The handler is already per call. Finish dispatch before a dropped
+		// request can cancel it, so cancellation cannot race ahead of the call.
+		b.onCall(Call{ID: req.ToolCallID, Name: req.Name, Arguments: req.Arguments})
 	}
 
 	select {
@@ -208,10 +220,13 @@ func (b *Bridge) serveMCP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(res)
 	case <-r.Context().Done():
 		b.mu.Lock()
-		delete(b.waiting, req.ToolCallID)
+		waiting := b.waiting[req.ToolCallID] == ch
+		if waiting {
+			delete(b.waiting, req.ToolCallID)
+		}
 		b.mu.Unlock()
-		if b.onDrop != nil {
-			go b.onDrop(req.ToolCallID)
+		if waiting && b.onDrop != nil {
+			b.onDrop(req.ToolCallID)
 		}
 	}
 }

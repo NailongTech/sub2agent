@@ -35,6 +35,11 @@ func (g *Gateway) validateHello(h *proto.HelloPayload) error {
 	default:
 		return fmt.Errorf("mode %q is not supported", h.Mode)
 	}
+	if requested, ok := h.EnvMeta[mcpLane]; ok {
+		if requested != mcpRevision || h.Mode != proto.ModeACP || h.SessionID != "" {
+			return fmt.Errorf("invalid MCP-over-ACP offer")
+		}
+	}
 	if h.Model != "" {
 		if err := proto.ValidModel(h.Model); err != nil {
 			return err

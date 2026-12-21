@@ -213,6 +213,10 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 				writeErrAndClose(conn, "auth", "session belongs to another user")
 				return
 			}
+			if existing.mcp != nil {
+				writeErrAndClose(conn, "gone", "ACP provider belongs to another connection")
+				return
+			}
 			existing.Attach(conn, hello.LastServerSeq, hello.Steal, true)
 			return
 		}
@@ -232,6 +236,8 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 	// before spawning the CLI so tools.json and CLAUDE.md are ready at launch.
 	var syncBundle *proto.SyncBundlePayload
 	var initialTools []proto.MCPToolDef
+	var provider *mcpProvider
+	useACPTools := hello.EnvMeta[mcpLane] == mcpRevision
 	var badUpload error
 
 	// Send welcome immediately so client knows shadow_cwd & can start streaming/tools.
@@ -273,6 +279,9 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		ShadowCwd:    view.Path(shadowDir),
 		Capabilities: welcomeCapabilities(hello.Mode),
 	}
+	if useACPTools {
+		wp.Capabilities = []string{"acp", mcpCapability, "transcript_mirror"}
+	}
 	if hello.Transcripts != nil {
 		wp.Transcripts = ts.welcome()
 	}
@@ -288,7 +297,7 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 	// Drain the pre-spawn frames sent right after the welcome: the project
 	// bundle and tools briefly, and every transcript upload the welcome
 	// asked for (dev-docs/spec.md §7.4).
-	var lost error
+	var lost, setupErr error
 	for other := 0; other < 4; {
 		wait := 2 * time.Second
 		if ts.pendingLeft() > 0 {
@@ -319,6 +328,14 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 				syncBundle = &sb
 			}
 		case proto.FrameMCPToolsSync:
+			if useACPTools {
+				if provider != nil || menv.V != proto.Version {
+					setupErr = errors.New("duplicate or invalid ACP tool registration")
+					break
+				}
+				provider, initialTools, setupErr = discoverTools(conn, menv.Payload)
+				break
+			}
 			var mt struct {
 				Tools []proto.MCPToolDef `json:"tools"`
 			}
@@ -333,7 +350,7 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 			}
 			badUpload = ts.upload(&tu)
 		}
-		if badUpload != nil {
+		if badUpload != nil || setupErr != nil {
 			break
 		}
 		if syncBundle != nil && initialTools != nil && ts.pendingLeft() == 0 {
@@ -356,7 +373,16 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := g.startSession(sessID, principal.UserID, hello, lease, view, sessRoot, shadowDir, accountHome, stageDir, syncBundle, initialTools, ts)
+	if useACPTools && (setupErr != nil || provider == nil || syncBundle == nil || ts.pendingLeft() > 0) {
+		if setupErr == nil {
+			setupErr = errors.New("incomplete ACP tool setup")
+		}
+		_ = g.cp.ReleaseLease(context.Background(), lease.LeaseID, controlplane.ReleaseNormal)
+		os.RemoveAll(sessRoot)
+		writeErrAndClose(conn, errCodeBadRequest, setupErr.Error())
+		return
+	}
+	sess, err := g.startSession(sessID, principal.UserID, hello, lease, view, sessRoot, shadowDir, accountHome, stageDir, syncBundle, initialTools, ts, provider)
 	if err != nil {
 		_ = g.cp.ReleaseLease(context.Background(), lease.LeaseID, controlplane.ReleaseError)
 		os.RemoveAll(sessRoot)
@@ -407,6 +433,7 @@ type Session struct {
 	codex        *acp.CodexBridge  // mode "acp" with codex: ACP <-> app-server
 	acpReadDone  chan struct{}     // closed once the agent's stdout is drained
 	bridge       *shim.Bridge
+	mcp          *mcpProvider // only when the ACP web socket negotiated local tools
 	tap          *drivers.Tap
 	proxyCleanup func()
 	spool        *Spool
@@ -443,6 +470,7 @@ func (g *Gateway) startSession(
 	syncBundle *proto.SyncBundlePayload,
 	initialTools []proto.MCPToolDef,
 	ts *transcripts,
+	provider *mcpProvider,
 ) (*Session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
@@ -451,6 +479,7 @@ func (g *Gateway) startSession(
 		agent:       hello.Agent,
 		model:       hello.Model,
 		mode:        hello.Mode,
+		mcp:         provider,
 		shadowDir:   shadowDir,
 		accountHome: accountHome,
 		stageDir:    stageDir,
@@ -743,6 +772,10 @@ func (s *Session) tailTranscriptsLoop() {
 }
 
 func (s *Session) onMCPCall(c shim.Call) {
+	if s.mcp != nil {
+		s.sendMCP(c)
+		return
+	}
 	s.sendControl(proto.FrameMCPCall, c.ID, proto.MCPCallPayload{
 		CallID:    c.ID,
 		Name:      c.Name,
@@ -751,6 +784,10 @@ func (s *Session) onMCPCall(c shim.Call) {
 }
 
 func (s *Session) onMCPDrop(callID string) {
+	if s.mcp != nil {
+		s.cancelMCP(callID)
+		return
+	}
 	s.sendControl(proto.FrameMCPCancel, callID, map[string]string{"call_id": callID})
 }
 
@@ -900,6 +937,13 @@ func (s *Session) Attach(conn *websocket.Conn, lastServerSeq uint64, steal, resu
 		s.handleClientFrame(env)
 	}
 
+	// This provider cannot be rebound to a new socket. The client's Local
+	// Host, not a lingering remote process, owns an unattended ACP turn.
+	if s.mcp != nil {
+		s.Shutdown(controlplane.ReleaseNormal)
+		return
+	}
+
 	// Detach & start idle hibernation linger timer.
 	s.mu.Lock()
 	if s.conn == conn {
@@ -920,6 +964,12 @@ func (s *Session) handleClientFrame(env proto.Envelope) {
 	switch env.Type {
 	case proto.FrameACPMsg:
 		if s.acpPolicy == nil {
+			return
+		}
+		if env.ID == mcpLane {
+			if s.mcp != nil && env.V == proto.Version {
+				s.answerMCP(env.Payload)
+			}
 			return
 		}
 		var p proto.ACPMsgPayload
@@ -961,6 +1011,9 @@ func (s *Session) handleClientFrame(env proto.Envelope) {
 		}
 
 	case proto.FrameMCPToolsSync:
+		if s.mcp != nil {
+			return
+		}
 		var p struct {
 			Tools []proto.MCPToolDef `json:"tools"`
 		}
@@ -969,6 +1022,9 @@ func (s *Session) handleClientFrame(env proto.Envelope) {
 		}
 
 	case proto.FrameMCPResult:
+		if s.mcp != nil {
+			return
+		}
 		var res proto.MCPResultPayload
 		if json.Unmarshal(env.Payload, &res) == nil {
 			_ = s.bridge.Answer(shim.Result{
