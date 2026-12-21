@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 acp-client = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
+crossterm = { workspace = true }
 sub-remote = { workspace = true }
 sub-tui = { workspace = true }
 sub-wire = { workspace = true }
