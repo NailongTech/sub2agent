@@ -39,9 +39,22 @@ pub struct Change {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pick {
-    Command { name: String, then: Then },
+    Command {
+        name: String,
+        then: Then,
+    },
     Change(Change),
+    /// Text in place of the word at the cursor; Tab puts `drill` instead,
+    /// to go on into a folder.
+    Insert {
+        range: std::ops::Range<usize>,
+        text: String,
+        drill: Option<String>,
+    },
 }
+
+/// No entry is selected: Enter sends the text, arrows choose one.
+pub const NONE: usize = usize::MAX;
 
 /// What follows a command's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +113,25 @@ impl Menu {
         };
         let at = chosen.or_else(start).unwrap_or(0);
         (!entries.is_empty()).then_some((entries, at))
+    }
+
+    /// Like `open`, for entries found elsewhere; selected is the one chosen
+    /// before, or else `start`.
+    pub fn follow(
+        &mut self,
+        text: &str,
+        entries: Vec<Entry>,
+        start: usize,
+    ) -> Option<(Vec<Entry>, usize)> {
+        self.sync(text);
+        if self.closed || entries.is_empty() {
+            return None;
+        }
+        let chosen = self
+            .selected
+            .as_ref()
+            .and_then(|label| entries.iter().position(|entry| entry.label == *label));
+        Some((entries, chosen.unwrap_or(start)))
     }
 
     pub fn select(&mut self, entry: &Entry) {
@@ -530,6 +562,7 @@ mod tests {
             [
                 "/settings",
                 "/account",
+                "/vim",
                 "/ok",
                 "/clear",
                 "/copy",
@@ -592,6 +625,7 @@ mod tests {
                 "/persona",
                 "/settings",
                 "/account",
+                "/vim",
                 "/fast",
                 "/clear",
                 "/copy",

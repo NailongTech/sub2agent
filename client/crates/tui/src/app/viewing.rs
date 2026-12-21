@@ -53,7 +53,7 @@ impl App {
                     let query = std::mem::take(query);
                     reading.typing = None;
                     self.transcript.mark = query;
-                    self.find(true);
+                    self.find_next(true);
                 }
                 KeyCode::Esc => reading.typing = None,
                 KeyCode::Backspace => {
@@ -73,8 +73,8 @@ impl App {
             _ if ctrl => {}
             KeyCode::Char('q') | KeyCode::Esc => self.stop_reading(),
             KeyCode::Char('/') => reading.typing = Some(String::new()),
-            KeyCode::Char('n') => self.find(true),
-            KeyCode::Char('N') => self.find(false),
+            KeyCode::Char('n') => self.find_next(true),
+            KeyCode::Char('N') => self.find_next(false),
             KeyCode::Char('j') | KeyCode::Down => self.transcript.scroll(1),
             KeyCode::Char('k') | KeyCode::Up => self.transcript.scroll(-1),
             KeyCode::Char('g') | KeyCode::Home => self.transcript.show_top(),
@@ -87,7 +87,7 @@ impl App {
         }
     }
 
-    fn find(&mut self, forward: bool) {
+    fn find_next(&mut self, forward: bool) {
         let query = self.transcript.mark.clone();
         let blocks = self.session.as_ref().unwrap_or(&self.lobby).blocks();
         let found = self.transcript.find(&query, forward, blocks);

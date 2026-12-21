@@ -61,22 +61,7 @@ impl Screen {
     }
 
     fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        let mut out = io::stdout();
-        execute!(
-            out,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableFocusChange
-        )?;
-        // Keeps the title of before, to give it back.
-        let _ = out.write_all(b"\x1b[22;0t");
-        // Lets Shift+Enter differ from Enter. Old Windows consoles refuse.
-        let _ = execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-        mouse(&mut out, true)?;
+        take_over()?;
         let batch = Batch::default();
         let terminal = Terminal::new(CrosstermBackend::new(batch.clone()))?;
         let mut screen = Self { terminal, batch };
@@ -102,6 +87,38 @@ impl Screen {
         let size = self.terminal.size()?;
         self.terminal.resize(size.into())
     }
+}
+
+impl Screen {
+    /// Gives the terminal to another program for a while.
+    pub fn leave(&mut self) {
+        restore();
+    }
+
+    pub fn come_back(&mut self) -> io::Result<()> {
+        ACTIVE.store(true, Ordering::SeqCst);
+        take_over()?;
+        self.clear()
+    }
+}
+
+fn take_over() -> io::Result<()> {
+    enable_raw_mode()?;
+    let mut out = io::stdout();
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    // Keeps the title of before, to give it back.
+    let _ = out.write_all(b"\x1b[22;0t");
+    // Lets Shift+Enter differ from Enter. Old Windows consoles refuse.
+    let _ = execute!(
+        out,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    mouse(&mut out, true)
 }
 
 impl Drop for Screen {

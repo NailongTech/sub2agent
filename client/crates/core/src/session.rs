@@ -6,7 +6,10 @@ use acp_client::{
 
 use crate::content::{block_text, can_show, elicitation_session, error_text, exit_text};
 use crate::tools::{self, ToolSlot};
-use crate::{Block, BlockId, BlockKind, Effect, Interaction, NoticeLevel, Phase, ToolCall};
+use crate::{
+    Block, BlockId, BlockKind, Effect, Interaction, Message, NoticeLevel, Phase, Queued, Shell,
+    ShellState, ToolCall,
+};
 
 /// The state of one conversation. See the crate documentation for the order
 /// in which the UI must call it.
@@ -16,7 +19,11 @@ pub struct Session {
     blocks: Vec<Block>,
     phase: Phase,
     interactions: Vec<Interaction>,
-    queue: Vec<String>,
+    queue: Vec<Queued>,
+    /// The block of the user's command that runs now.
+    shell: Option<usize>,
+    /// What commands printed since the last message, for the next one.
+    reports: Vec<String>,
 
     /// The running prompt, once the UI reported its id.
     prompt: Option<PromptId>,
@@ -77,6 +84,8 @@ impl Session {
             phase: Phase::Idle,
             interactions: Vec::new(),
             queue: Vec::new(),
+            shell: None,
+            reports: Vec::new(),
             prompt: None,
             loading: None,
             stream: None,
@@ -121,14 +130,14 @@ impl Session {
 
     /// Messages waiting for the running turn (or history load) to end. After
     /// the agent exited they stay here so that the text is not lost.
-    pub fn queue(&self) -> &[String] {
+    pub fn queue(&self) -> &[Queued] {
         &self.queue
     }
 
     /// Queued messages wait for the user, because the last turn did not end
     /// normally. [`Session::resume_queue`] continues.
     pub fn queue_paused(&self) -> bool {
-        self.phase == Phase::Idle && self.loading.is_none() && !self.queue.is_empty()
+        self.ready() && !self.queue.is_empty()
     }
 
     /// Whether `session/load` still replays the history. Messages submitted
@@ -197,35 +206,124 @@ impl Session {
         });
     }
 
-    /// Takes the newest queued message back for editing.
-    pub fn unqueue(&mut self) -> Option<String> {
-        self.queue.pop()
+    /// Takes all queued messages back for editing. Commands stay queued
+    /// unless there is nothing else; then the newest one comes back.
+    pub fn take_back(&mut self) -> Vec<Queued> {
+        let (messages, commands): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|entry| matches!(entry, Queued::Message(_)));
+        self.queue = commands;
+        if messages.is_empty() {
+            self.queue.pop().into_iter().collect()
+        } else {
+            messages
+        }
     }
 
-    /// Sends the oldest queued message of a paused queue; the others follow
-    /// as turns end.
+    /// Whether a message would be sent rather than queued.
+    fn ready(&self) -> bool {
+        self.phase == Phase::Idle && self.loading.is_none() && self.shell.is_none()
+    }
+
+    /// Sends the oldest entry of a paused queue; the others follow as turns
+    /// end.
     #[must_use]
     pub fn resume_queue(&mut self) -> Vec<Effect> {
         if self.queue_paused() {
-            let text = self.queue.remove(0);
-            self.send(text)
+            let next = self.queue.remove(0);
+            self.start(next)
         } else {
             Vec::new()
         }
     }
 
-    /// Sends `text`, or queues it while a turn or history load runs. With a
-    /// paused queue, `text` goes first and the queue follows after it.
+    /// Sends a message, or queues it while something else runs. With a
+    /// paused queue, it goes first and the queue follows after it.
+    ///
+    /// An empty message sends what commands have printed, if anything.
     #[must_use]
-    pub fn submit(&mut self, text: String) -> Vec<Effect> {
-        if text.trim().is_empty() {
+    pub fn submit(&mut self, message: Message) -> Vec<Effect> {
+        if message.text.trim().is_empty() && (self.reports.is_empty() || !self.ready()) {
             return Vec::new();
         }
-        if self.phase == Phase::Idle && self.loading.is_none() {
-            self.send(text)
+        self.start_or_queue(Queued::Message(message))
+    }
+
+    /// Runs a command of the user, or queues it like a message.
+    #[must_use]
+    pub fn submit_shell(&mut self, command: String) -> Vec<Effect> {
+        if command.trim().is_empty() {
+            return Vec::new();
+        }
+        self.start_or_queue(Queued::Shell(command))
+    }
+
+    fn start_or_queue(&mut self, entry: Queued) -> Vec<Effect> {
+        if self.ready() {
+            self.start(entry)
         } else {
-            self.queue.push(text);
+            self.queue.push(entry);
             Vec::new()
+        }
+    }
+
+    fn start(&mut self, entry: Queued) -> Vec<Effect> {
+        match entry {
+            Queued::Message(message) => self.send(message),
+            Queued::Shell(command) => {
+                self.shell = Some(self.push(BlockKind::Shell(Box::new(Shell {
+                    command: command.clone(),
+                    output: String::new(),
+                    cut: false,
+                    state: ShellState::Running,
+                }))));
+                vec![Effect::Shell(command)]
+            }
+        }
+    }
+
+    pub fn shell_running(&self) -> bool {
+        self.shell.is_some()
+    }
+
+    /// The user's command that runs now.
+    pub fn shell(&self) -> Option<&Shell> {
+        match &self.blocks.get(self.shell?)?.kind {
+            BlockKind::Shell(shell) => Some(shell),
+            _ => None,
+        }
+    }
+
+    pub fn shell_output(&mut self, text: &str) {
+        if let Some(shell) = self.shell_mut() {
+            shell.push(text);
+        }
+    }
+
+    /// Ends the user's command. `report` tells the agent about it with the
+    /// next message.
+    #[must_use]
+    pub fn shell_finished(&mut self, state: ShellState, report: String) -> Vec<Effect> {
+        let Some(shell) = self.shell_mut() else {
+            return Vec::new();
+        };
+        shell.state = state;
+        self.shell = None;
+        self.reports.push(report);
+        self.resume_queue()
+    }
+
+    /// Whether the output of commands waits for the next message.
+    pub fn has_reports(&self) -> bool {
+        !self.reports.is_empty()
+    }
+
+    fn shell_mut(&mut self) -> Option<&mut Shell> {
+        let block = self.blocks.get_mut(self.shell?)?;
+        block.rev += 1;
+        match &mut block.kind {
+            BlockKind::Shell(shell) => Some(shell),
+            _ => None,
         }
     }
 
@@ -384,16 +482,32 @@ impl Session {
         }
     }
 
-    fn send(&mut self, text: String) -> Vec<Effect> {
-        self.turn_start = self.push(BlockKind::User(text.clone()));
+    fn send(&mut self, mut message: Message) -> Vec<Effect> {
+        self.turn_start = if message.text.trim().is_empty() {
+            message.content.clear();
+            self.blocks.len()
+        } else {
+            self.push(BlockKind::User(message.text.clone()))
+        };
+        // A command must stay at the very start to be one.
+        if !message.text.starts_with('/') {
+            let reports = std::mem::take(&mut self.reports);
+            message
+                .content
+                .splice(0..0, reports.into_iter().map(Into::into));
+        }
         self.plan = None;
         self.phase = Phase::Running;
         self.prompt = None;
+        let text = message.content.iter().filter_map(|block| match block {
+            acp::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        });
         self.echo = Some(Echo {
-            text: text.clone(),
+            text: text.collect(),
             seen: 0,
         });
-        vec![Effect::Prompt(text)]
+        vec![Effect::Prompt(message)]
     }
 
     fn turn_active(&self) -> bool {
@@ -434,8 +548,13 @@ impl Session {
         if let Some((level, text)) = notice {
             self.notice(level, text);
         }
-        // Anything but a normal end may change what the user wants to say next.
-        if !cancelling && matches!(result, Ok(acp::StopReason::EndTurn)) {
+        // After an error the user may want to say something else.
+        let go_on = match &result {
+            Ok(acp::StopReason::EndTurn | acp::StopReason::Cancelled) => true,
+            Err(err) => cancelling && err.code == AcpError::REQUEST_CANCELLED,
+            Ok(_) => false,
+        };
+        if go_on {
             self.resume_queue()
         } else {
             Vec::new()
@@ -548,6 +667,10 @@ impl Session {
 
     /// Shows a user message, unless it is this turn's own one coming back.
     fn user_chunk(&mut self, chunk: acp::ContentChunk) {
+        // Of an own message, only the text is compared.
+        if self.echo.is_some() && !matches!(chunk.content, acp::ContentBlock::Text(_)) {
+            return;
+        }
         let mut text = block_text(chunk.content);
         if let Some(echo) = &mut self.echo {
             let rest = &echo.text[echo.seen..];
@@ -592,7 +715,10 @@ impl Session {
                         old.push_str(&text);
                         *open = true;
                     }
-                    BlockKind::Tool(_) | BlockKind::Plan(_) | BlockKind::Notice { .. } => {}
+                    BlockKind::Tool(_)
+                    | BlockKind::Shell(_)
+                    | BlockKind::Plan(_)
+                    | BlockKind::Notice { .. } => {}
                 }
                 block.rev += 1;
                 stream.open = true;

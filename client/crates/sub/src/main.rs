@@ -1,8 +1,10 @@
 //! The `sub` command line, installed as `sub-next` until it replaces the Go client.
 
 mod agents;
+mod cloud;
 mod local;
 mod print;
+mod prompt;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,13 +26,14 @@ enum Command {
     /// Open the terminal interface on any ACP agent: `sub-next run -- <command>`
     #[command(after_help = PRINT_HELP)]
     Run(Run),
-    /// Serve ACP on stdio through the Local Host: `sub-next acp local:claude`
-    Acp {
-        agent: String,
-        /// Path to config.toml
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
+    /// Serve ACP on stdio for an editor: a cloud agent, or local:<agent> through the Local Host
+    Acp(cloud::AcpArgs),
+    /// Point the client at a server with a key
+    Init(cloud::InitArgs),
+    /// Portal password to transcript key: sync sessions with the server, encrypted
+    Login(cloud::LoginArgs),
+    /// Upload this project's local sessions
+    Sync(cloud::SyncArgs),
     /// Run the Local Host here, or `status` / `stop` it
     Host {
         op: Option<String>,
@@ -85,7 +88,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let run = match Cli::parse().command {
         Command::Run(run) => run,
-        Command::Acp { agent, config } => return run_acp(config, &agent).await,
+        Command::Acp(args) => cloud::acp(args).await,
+        Command::Init(args) => cloud::init(args),
+        Command::Login(args) => cloud::login(args).await,
+        Command::Sync(args) => cloud::sync(args).await,
         Command::Host {
             op, config, auto, ..
         } => return run_host(config, op.unwrap_or_default(), auto).await,
@@ -167,15 +173,6 @@ fn quoted(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
     }
-}
-
-async fn run_acp(config: Option<PathBuf>, agent: &str) -> anyhow::Result<()> {
-    if !agent.starts_with("local:") {
-        anyhow::bail!("{agent}: only local:<agent> runs here yet");
-    }
-    let config = local::config_path(config)?;
-    let agent = agent.to_string();
-    tokio::task::spawn_blocking(move || local::acp(&config, &agent)).await?
 }
 
 async fn run_host(config: Option<PathBuf>, op: String, auto: bool) -> anyhow::Result<()> {

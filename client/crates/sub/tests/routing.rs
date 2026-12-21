@@ -1,4 +1,5 @@
 //! Words that are our own commands never reach the native agent path.
+#![cfg(unix)]
 
 use std::process::Command;
 

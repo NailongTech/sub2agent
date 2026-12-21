@@ -12,6 +12,9 @@ pub fn markdown(title: Option<&str>, agent: &str, blocks: &[Block]) -> String {
             BlockKind::User(text) => format!("## You\n\n{text}"),
             BlockKind::Agent { text, .. } => format!("## {agent}\n\n{text}"),
             BlockKind::Thought { .. } => continue,
+            BlockKind::Shell(shell) => {
+                format!("**!{}**{}", shell.command, fenced("", &shell.output))
+            }
             BlockKind::Tool(call) => {
                 let mut part = format!("**{}** ({})", call.title, status(call.status));
                 for content in &call.content {

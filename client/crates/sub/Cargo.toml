@@ -13,13 +13,15 @@ acp-client = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+crossterm = { workspace = true }
 serde_json = { workspace = true }
 sub-host = { workspace = true }
 sub-pty = { workspace = true }
+sub-remote = { workspace = true }
 sub-render = { workspace = true }
 sub-tui = { workspace = true }
 sub-wire = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
 
 # The tests drive the binary in a real PTY, which only Unix has.
 [target.'cfg(unix)'.dev-dependencies]

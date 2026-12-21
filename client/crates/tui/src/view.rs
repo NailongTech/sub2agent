@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use sub_core::{Phase, Session};
+use sub_core::{Phase, Queued, Session};
 
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
@@ -37,7 +37,13 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
-        draw_menu(app, frame, &mut rest);
+        if app.search.is_some() {
+            let lines = app.search_lines(rest.width, usize::from(MENU_ROWS) + 1);
+            let area = take(&mut rest, u16::try_from(lines.len()).unwrap_or(0));
+            put(frame, area, &lines);
+        } else {
+            draw_menu(app, frame, &mut rest);
+        }
         draw_queue(app, frame, &mut rest);
         draw_plan(app, frame, &mut rest);
         draw_status(app, frame, &mut rest, now);
@@ -190,6 +196,10 @@ fn draw_status(app: &App, frame: &mut Frame<'_>, rest: &mut Rect, now: Instant) 
         format!("{}m {}s", seconds / 60, seconds % 60)
     };
     let (text, note) = match (app.stage, app.phase()) {
+        _ if app.shell_running() => (
+            "Running command…".to_string(),
+            format!("{time} · esc to stop"),
+        ),
         (Stage::Connecting, _) => {
             let name = cut(&one_line(&app.agent_name()), 40);
             (format!("Starting {name}…"), time)
@@ -221,7 +231,16 @@ fn draw_queue(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let mut lines: Vec<_> = queued
         .iter()
         .take(QUEUE_ROWS)
-        .map(|text| Line::styled(format!("  ❯ {}", cut(&one_line(text), width)), theme::DIM))
+        .map(|entry| {
+            let (mark, text) = match entry {
+                Queued::Message(message) => ('❯', message.text.as_str()),
+                Queued::Shell(command) => ('!', command.as_str()),
+            };
+            Line::styled(
+                format!("  {mark} {}", cut(&one_line(text), width)),
+                theme::DIM,
+            )
+        })
         .collect();
     let more = queued.len().saturating_sub(QUEUE_ROWS);
     let paused = app
@@ -283,16 +302,26 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .cloned()
         .collect();
     let text = app.composer.editor.text();
-    let known = menu::highlight(app.known(), text);
+    let shell = app.composer.shell;
+    let (mark, mark_style) = if shell {
+        ("! ", theme::SHELL)
+    } else {
+        ("❯ ", theme::ACCENT)
+    };
+    let known = if shell {
+        None
+    } else {
+        menu::highlight(app.known(), text)
+    };
     let name = known.as_ref().map_or(0, |(length, _)| *length);
     let mut lines: Vec<_> = ranges
         .into_iter()
         .enumerate()
         .map(|(index, range)| {
-            let lead = if scroll + index == 0 { "❯ " } else { "  " };
+            let lead = if scroll + index == 0 { mark } else { "  " };
             let split = name.clamp(range.start, range.end);
             Line::from(vec![
-                Span::styled(lead, theme::ACCENT),
+                Span::styled(lead, mark_style),
                 Span::styled(text[range.start..split].to_string(), theme::ASK),
                 Span::raw(text[split..range.end].to_string()),
             ])
@@ -306,7 +335,12 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         let room = area.width.saturating_sub(used);
         line.push_span(Span::styled(cut(&one_line(&hint), room), theme::DIM));
     }
-    if text.is_empty() && app.blocks().is_empty() && app.stage != Stage::Failed {
+    if text.is_empty() && shell {
+        lines = vec![Line::from(vec![
+            Span::styled(mark, mark_style),
+            Span::styled("Run a command in this folder", theme::DIM),
+        ])];
+    } else if text.is_empty() && app.blocks().is_empty() && app.stage != Stage::Failed {
         lines = vec![Line::from(vec![
             Span::styled("❯ ", theme::ACCENT),
             Span::styled("Type a message and press enter", theme::DIM),
@@ -344,11 +378,10 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         return;
     }
     let rows = usize::from(area.height);
-    let scroll = app
-        .menu
-        .scroll
-        .min(entries.len() - rows)
-        .clamp((at + 1).saturating_sub(rows), at);
+    let scroll = app.menu.scroll.min(entries.len() - rows).clamp(
+        (at.min(entries.len() - 1) + 1).saturating_sub(rows),
+        at.min(entries.len() - 1),
+    );
     app.menu.scroll = scroll;
     app.places.menu = area;
 
@@ -381,23 +414,34 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-pub const SHORTCUTS: [(&str, &str); 17] = [
+pub const SHORTCUTS: [(&str, &str); 25] = [
     ("enter", "send, or queue while the agent works"),
+    (
+        "ctrl+enter, ctrl+x ctrl+s",
+        "send now, interrupting the agent",
+    ),
     ("shift+enter, ctrl+j, \\ enter", "new line"),
     ("/", "commands; ↑ / ↓ and enter choose, tab completes"),
+    ("!", "shell mode: run a command here"),
     ("esc", "stop the agent; twice: clear the text"),
-    ("↑ / ↓", "take back a queued message; history"),
+    ("↑ / ↓", "take back queued messages; history"),
+    ("ctrl+r", "search the history"),
+    ("ctrl+s", "stash the prompt, or bring it back"),
+    ("ctrl+g, ctrl+x ctrl+e", "edit the prompt in $EDITOR"),
+    ("ctrl+v", "paste an image"),
+    ("alt+p", "choose a model, keeping the prompt"),
     ("shift+tab", "change the mode"),
     ("ctrl+o", "transcript: all details, / to search"),
     ("ctrl+t", "show or hide the checklist"),
     ("pgup / pgdn, wheel", "scroll; click a block to fold it"),
     ("ctrl+home / ctrl+end", "top / newest output"),
-    ("ctrl+z / alt+z", "undo / redo"),
+    ("ctrl+_ / alt+z", "undo / redo"),
+    ("ctrl+z", "suspend; fg comes back"),
     (
         "ctrl+w / ctrl+u / ctrl+k",
         "delete word / to start / to end",
     ),
-    ("ctrl+y", "insert what was deleted"),
+    ("ctrl+y, alt+y", "insert what was deleted; older"),
     ("ctrl+l", "redraw"),
     (
         "drag, double click",
@@ -434,11 +478,20 @@ fn draw_footer(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
             ),
             theme::DIM,
         )
+    } else if app.composer.shell {
+        Span::styled("! for shell mode · esc to leave", theme::SHELL)
     } else {
         Span::styled("? for shortcuts", theme::DIM)
     };
-    let used = editor::columns(&left.content) + 2;
-    put(frame, area, &[Line::from(vec![Span::raw("  "), left])]);
+    let vim = match app.vim.as_ref().map(|vim| vim.mode) {
+        _ if app.composer.shell || app.hint.is_some() => "",
+        Some(crate::vim::Mode::Insert) => "-- INSERT -- ",
+        Some(crate::vim::Mode::Normal) => "-- NORMAL -- ",
+        None => "",
+    };
+    let used = editor::columns(vim) + editor::columns(&left.content) + 2;
+    let vim = Span::styled(vim, theme::DIM);
+    put(frame, area, &[Line::from(vec![Span::raw("  "), vim, left])]);
 
     // What does not fit beside the left part is left out.
     let mut right = settings(app);

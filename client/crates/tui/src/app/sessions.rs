@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use acp_client::{AcpError, AgentEvent, schema as acp};
-use sub_core::{NoticeLevel, Phase, Session};
+use sub_core::{NoticeLevel, Phase, Queued, Session};
 
 use super::{App, HINT_TIME, Stage, Task};
 use crate::commands;
@@ -250,9 +250,8 @@ impl App {
             return;
         };
         // Written for the old conversation: not sent to the new one unseen.
-        while let Some(text) = session.unqueue() {
-            self.composer.take_back(&text);
-        }
+        let texts: Vec<_> = session.take_back().iter().map(Queued::typed).collect();
+        self.composer.take_back(&texts);
         self.previous = Some(Previous {
             session,
             transcript: std::mem::take(&mut self.transcript),
@@ -271,9 +270,9 @@ impl App {
         self.transcript = previous.transcript;
         self.stage = Stage::Open;
         self.start = Start::New;
-        for text in std::mem::take(&mut self.waiting).iter().rev() {
-            self.composer.take_back(text);
-        }
+        let waiting = std::mem::take(&mut self.waiting);
+        let texts: Vec<_> = waiting.iter().map(Queued::typed).collect();
+        self.composer.take_back(&texts);
         true
     }
 

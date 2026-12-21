@@ -6,7 +6,10 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::attach::chips;
+
 const MAX_UNDO: usize = 200;
+const MAX_KILLS: usize = 20;
 const TAB: &str = "    ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +17,16 @@ enum Edit {
     Type,
     Erase,
     Other,
+}
+
+/// What the last key did, for keys that go on from there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum After {
+    #[default]
+    Other,
+    Kill,
+    /// The inserted text and its place in `kills`.
+    Yank(Range<usize>, usize),
 }
 
 #[derive(Debug, Default)]
@@ -24,7 +37,9 @@ pub struct Editor {
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
     last_edit: Option<Edit>,
-    killed: String,
+    /// Deleted texts, newest last.
+    kills: Vec<String>,
+    after: After,
     /// The column Up and Down try to keep.
     goal_col: Option<u16>,
     layout: Option<(u16, Vec<Range<usize>>)>,
@@ -50,9 +65,9 @@ impl Editor {
     /// Takes the text out and forgets the undo steps that led to it.
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
-        let killed = std::mem::take(&mut self.killed);
+        let kills = std::mem::take(&mut self.kills);
         *self = Self {
-            killed,
+            kills,
             ..Self::default()
         };
         text
@@ -70,6 +85,26 @@ impl Editor {
         self.cursor += text.len();
         // Joining marks can merge with what follows; stay on a boundary.
         self.cursor = self.snap_forward(self.cursor);
+        self.changed();
+    }
+
+    /// The byte offset of the cursor.
+    pub fn position(&self) -> usize {
+        self.cursor
+    }
+
+    /// Moves the cursor to `offset` or the next place it can be at.
+    pub fn set_position(&mut self, offset: usize) {
+        let offset = self.text.ceil_char_boundary(offset);
+        self.move_to(self.out_of_chip(self.snap_forward(offset), true));
+    }
+
+    /// Puts `text` in place of `range` and the cursor behind it.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.checkpoint(Edit::Other);
+        let text = clean(text);
+        self.text.replace_range(range.clone(), &text);
+        self.cursor = self.snap_forward(range.start + text.len());
         self.changed();
     }
 
@@ -94,6 +129,17 @@ impl Editor {
 
     pub fn kill_word_left(&mut self) {
         self.kill(self.word_left_of(self.cursor)..self.cursor);
+    }
+
+    /// Deletes back to the last blank, as shells do.
+    pub fn kill_big_word_left(&mut self) {
+        let before = self.text[..self.cursor].trim_end();
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        self.kill(start..self.cursor);
     }
 
     pub fn kill_word_right(&mut self) {
@@ -121,9 +167,29 @@ impl Editor {
         self.kill(self.cursor..end);
     }
 
+    /// Inserts what was deleted last.
     pub fn yank(&mut self) {
-        let killed = self.killed.clone();
-        self.insert(&killed);
+        self.yank_from(self.kills.len().wrapping_sub(1));
+    }
+
+    /// Right after that: the one deleted before it instead.
+    pub fn yank_older(&mut self) {
+        if let After::Yank(range, index) = self.after.clone() {
+            self.undo();
+            self.redo.clear();
+            debug_assert_eq!(self.cursor, range.start);
+            let newest = self.kills.len().wrapping_sub(1);
+            self.yank_from(index.checked_sub(1).unwrap_or(newest));
+        }
+    }
+
+    fn yank_from(&mut self, index: usize) {
+        if let Some(text) = self.kills.get(index).cloned() {
+            let start = self.cursor;
+            self.last_edit = None;
+            self.replace(start..start, &text);
+            self.after = After::Yank(start..self.cursor, index);
+        }
     }
 
     pub fn undo(&mut self) {
@@ -240,23 +306,51 @@ impl Editor {
             used += w;
             offset += g.len();
         }
-        offset
+        let before = self.out_of_chip(offset, false);
+        // Going down must not end on the same row again.
+        if before < range.start {
+            self.out_of_chip(offset, true)
+        } else {
+            before
+        }
     }
 
     fn move_to(&mut self, offset: usize) {
         self.cursor = offset;
         self.goal_col = None;
         self.last_edit = None;
+        self.after = After::Other;
     }
 
-    fn kill(&mut self, range: Range<usize>) {
-        if !range.is_empty() {
-            self.killed = self.text[range.clone()].to_string();
+    /// Deletes a range so that it can be inserted again. Deletions in a row
+    /// belong together.
+    pub fn kill(&mut self, range: Range<usize>) {
+        let range = self.around_chips(range);
+        if range.is_empty() {
+            return;
+        }
+        let text = self.text[range.clone()].to_string();
+        match self.kills.last_mut() {
+            Some(last) if self.after == After::Kill => {
+                if range.start < self.cursor {
+                    last.insert_str(0, &text);
+                } else {
+                    last.push_str(&text);
+                }
+            }
+            _ => {
+                self.kills.push(text);
+                if self.kills.len() > MAX_KILLS {
+                    self.kills.remove(0);
+                }
+            }
         }
         self.erase(range, Edit::Other);
+        self.after = After::Kill;
     }
 
     fn erase(&mut self, range: Range<usize>, edit: Edit) {
+        let range = self.around_chips(range);
         if range.is_empty() {
             return;
         }
@@ -265,6 +359,23 @@ impl Editor {
         self.text.replace_range(range, "");
         self.cursor = self.snap_forward(self.cursor);
         self.changed();
+    }
+
+    // Placeholders of pastes and images are moved over and deleted whole.
+
+    fn around_chips(&self, range: Range<usize>) -> Range<usize> {
+        if range.is_empty() {
+            return range;
+        }
+        let start = self.out_of_chip(range.start, false);
+        start..self.out_of_chip(range.end, true)
+    }
+
+    fn out_of_chip(&self, at: usize, forward: bool) -> usize {
+        chips(&self.text)
+            .into_iter()
+            .find(|chip| chip.start < at && at < chip.end)
+            .map_or(at, |chip| if forward { chip.end } else { chip.start })
     }
 
     fn checkpoint(&mut self, edit: Edit) {
@@ -282,6 +393,7 @@ impl Editor {
     fn changed(&mut self) {
         self.layout = None;
         self.goal_col = None;
+        self.after = After::Other;
     }
 
     fn line_start(&self) -> usize {
@@ -297,17 +409,19 @@ impl Editor {
     // Graphemes never span a line break, so looking at one line suffices.
     fn prev(&self, at: usize) -> usize {
         let line = self.text[..at].rfind('\n').unwrap_or(0);
-        self.text[line..at]
+        let prev = self.text[line..at]
             .graphemes(true)
             .next_back()
-            .map_or(at, |g| at - g.len())
+            .map_or(at, |g| at - g.len());
+        self.out_of_chip(prev, false)
     }
 
     fn next(&self, at: usize) -> usize {
-        self.text[at..]
+        let next = self.text[at..]
             .graphemes(true)
             .next()
-            .map_or(at, |g| at + g.len())
+            .map_or(at, |g| at + g.len());
+        self.out_of_chip(next, true)
     }
 
     fn snap_forward(&self, at: usize) -> usize {
@@ -323,27 +437,38 @@ impl Editor {
     }
 
     fn word_left_of(&self, at: usize) -> usize {
-        self.text[..at]
+        let start = self.text[..at]
             .split_word_bound_indices()
             .rev()
-            .find(|(_, word)| is_word(word))
-            .map_or(0, |(start, _)| start)
+            .find_map(|(start, part)| Some(start + runs(part).last()?.start));
+        self.out_of_chip(start.unwrap_or(0), false)
     }
 
     fn word_right_of(&self, at: usize) -> usize {
-        self.text[at..]
+        let end = self.text[at..]
             .split_word_bound_indices()
-            .find(|(_, word)| is_word(word))
-            .map_or(self.text.len(), |(start, word)| at + start + word.len())
+            .find_map(|(start, part)| Some(at + start + runs(part).next()?.end));
+        self.out_of_chip(end.unwrap_or(self.text.len()), true)
     }
 }
 
-fn is_word(word: &str) -> bool {
-    word.chars().any(|c| c.is_alphanumeric() || c == '_')
+/// The runs of letters and digits in a part between word boundaries. Such a
+/// part may hold several, as in `snake_case` or `example.com`.
+fn runs(part: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at + part[at..].find(char::is_alphanumeric)?;
+        let mark = |c: char| c.is_alphanumeric() || grapheme_width(c.encode_utf8(&mut [0; 4])) == 0;
+        let end = part[start..]
+            .find(|c| !mark(c))
+            .map_or(part.len(), |length| start + length);
+        at = end;
+        Some(start..end)
+    })
 }
 
 /// Control characters typed or pasted must never reach the screen.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     sub_render::sanitize(
         &text
             .replace("\r\n", "\n")
@@ -507,6 +632,59 @@ mod tests {
         e.end();
         e.kill_to_line_start();
         assert!(e.is_empty());
+    }
+
+    #[test]
+    fn kills_in_a_row_join_and_alt_y_goes_back_through_them() {
+        let mut e = editor("a b c d");
+        e.kill_word_left();
+        e.kill_word_left();
+        assert_eq!(e.text(), "a b ");
+        e.home();
+        e.kill_to_line_end();
+        e.yank();
+        assert_eq!(e.text(), "a b ");
+        e.yank_older();
+        assert_eq!(e.text(), "c d");
+        e.yank_older();
+        assert_eq!(e.text(), "a b ");
+        e.left();
+        e.yank_older();
+        assert_eq!(e.text(), "a b ", "only right after a yank");
+    }
+
+    #[test]
+    fn words_are_letters_and_digits() {
+        let mut e = editor("cd src/foo_bar.rs");
+        e.kill_word_left();
+        assert_eq!(e.text(), "cd src/foo_bar.");
+        e.word_left();
+        e.word_left();
+        assert_eq!(e.position(), "cd src/".len());
+        e.end();
+        e.kill_big_word_left();
+        assert_eq!(e.text(), "cd ");
+        let mut e = editor("你好世界");
+        e.word_left();
+        assert_eq!(e.position(), "你好世".len());
+    }
+
+    #[test]
+    fn placeholders_are_one_piece() {
+        let mut e = editor("a [Image #1] b");
+        e.left();
+        e.left();
+        e.left();
+        assert_eq!(e.position(), 2);
+        e.right();
+        assert_eq!(e.position(), 12);
+        e.backspace();
+        assert_eq!(e.text(), "a  b");
+        let mut e = editor("x [Pasted text #2 +3 lines]");
+        e.kill_word_left();
+        assert_eq!(e.text(), "x ");
+        e.set_position(5);
+        assert_eq!(e.position(), 2);
     }
 
     #[test]

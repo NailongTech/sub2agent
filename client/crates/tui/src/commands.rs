@@ -25,6 +25,7 @@ pub enum Run {
     Help,
     Theme,
     Agent,
+    Vim,
     Login,
     Logout,
     AddDir,
@@ -74,6 +75,13 @@ pub const OWN: &[Own] = &[
         aliases: &["usage", "cost"],
         about: "sub2agent: agents, quota and usage",
         run: Run::Account,
+        first: true,
+        ..PLAIN
+    },
+    Own {
+        name: "vim",
+        about: "Switch vim keys on or off",
+        run: Run::Vim,
         first: true,
         ..PLAIN
     },

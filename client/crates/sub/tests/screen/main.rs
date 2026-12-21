@@ -6,6 +6,7 @@
 mod agents;
 mod commands;
 mod harness;
+mod input;
 mod sessions;
 mod speed;
 mod viewing;
@@ -15,7 +16,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harness::{App, assert_ends, cursor_row, signal};
+use harness::{App, assert_ends, cursor_row, rows, signal};
 use serde_json::{Value, json};
 
 const CTRL_C: &str = "\x03";
@@ -126,24 +127,26 @@ fn all_of_a_long_request_can_be_read() {
 }
 
 #[test]
-fn messages_wait_for_the_turn_and_can_be_taken_back() {
+fn queued_messages_are_taken_back_together_and_go_out_after_an_interruption() {
     let mut app = App::mock(Value::Null);
     app.send("slow");
     app.see("Working…");
     app.keys("second\rthird\r");
     app.see("❯ third");
     app.see("queued");
+    app.keys("draft");
     app.keys(UP);
-    app.until("the message in the composer", |s| {
-        cursor_row(s) == "❯ third"
+    app.until("the messages before the draft", |s| {
+        rows(s).contains("❯ second\n  third\n  draft") && cursor_row(s) == "  draft"
     });
-    app.keys(" edited\x15");
+    app.gone("queued");
+    app.keys("\r");
+    app.see("queued");
+    app.keys("kept");
     app.keys(ESC);
     app.see("Interrupted.");
-    app.see("not sent · enter to send");
-    app.keys("\r");
     app.see("You said: second");
-    assert!(!app.text().contains("not sent"));
+    app.until("the draft", |s| cursor_row(s) == "❯ kept");
 }
 
 #[test]
@@ -296,11 +299,32 @@ fn an_agent_that_never_answers_does_not_block_the_window() {
     app.see("Starting sh…");
     app.keys("early\r");
     app.see("queued");
+    // Quitting before the agent has run would leave no process id to check.
+    let pid = app.dir.path().join("agent.pid");
+    app.until("the agent", |_| {
+        std::fs::read_to_string(&pid).is_ok_and(|t| t.ends_with('\n'))
+    });
     app.keys(CTRL_C);
     app.keys(CTRL_C);
     assert!(app.ended());
     app.assert_restored();
     assert_ends(app.agent_pid());
+}
+
+/// The pid file can be written after the screen shows the agent starting;
+/// the harness read it empty under load.
+#[test]
+fn an_agent_that_writes_its_pid_late_is_still_found() {
+    let dir = tempfile::tempdir().expect("dir");
+    let script = "sleep 0.3; echo $$ > agent.pid; exec sleep 1000";
+    let command = ["sh", "-c", script].map(str::to_string);
+    let mut app = App::start(dir, &command, 80, 24);
+    app.see("Starting sh…");
+    let pid = app.agent_pid();
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+    assert_ends(pid);
 }
 
 #[test]
@@ -506,8 +530,8 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     let mut app = App::mock(json!({"commands": commands, "config_options": [], "modes": null}));
     app.see("for shortcuts");
     app.keys("/");
-    app.see("number 05");
-    assert!(!app.text().contains("number 06"), "{}", app.text());
+    app.see("number 04");
+    assert!(!app.text().contains("number 05"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
     app.keys(&DOWN.repeat(11));

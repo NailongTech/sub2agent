@@ -20,7 +20,9 @@ use crossterm::event::{
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use sub_core::{Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall};
+use sub_core::{
+    Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Queued, Session, ToolCall,
+};
 use sub_wire::config::ConfigError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
@@ -32,9 +34,11 @@ use crate::form::Form;
 use crate::look::{self, Look};
 use crate::menu::{self, Change, Entry, Menu, Pick, Then, Typed};
 use crate::modes::{Modes, Source, Switch};
+use crate::outside::Outside;
 use crate::page::{Action, Page, Reply};
 use crate::select::Selection;
 use crate::sessions::Start;
+use crate::shell::Running;
 use crate::theme;
 use crate::transcript::Transcript;
 use sessions::Previous;
@@ -42,8 +46,13 @@ use sessions::Previous;
 pub use agents::AgentChoice;
 pub use viewing::Reading;
 
-/// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
+mod complete;
+mod input;
+pub use input::InputTask;
+
+/// How long a second Ctrl+C or Esc counts as "again".
 const AGAIN: Duration = Duration::from_secs(2);
+const CTRL_D_AGAIN: Duration = Duration::from_millis(800);
 const HINT_TIME: Duration = Duration::from_secs(6);
 const SPINNER_STEP: Duration = Duration::from_millis(120);
 const WHEEL_ROWS: isize = 3;
@@ -64,6 +73,7 @@ pub enum Task {
     Page(u64, Reply),
     /// Work done elsewhere, finished here.
     Then(Finish),
+    Input(input::InputTask),
 }
 
 pub type Finish = Box<dyn FnOnce(&mut App, Instant) + Send>;
@@ -138,7 +148,7 @@ pub struct App {
     /// Events for a session whose `session/new` answer is still on its way.
     early: Vec<AgentEvent>,
     /// Messages written before the session was open.
-    pub waiting: Vec<String>,
+    pub waiting: Vec<Queued>,
     pub dialog: Option<OpenDialog>,
     /// The login dialog while a question of the agent covers it.
     covered_auth: Option<Auth>,
@@ -180,6 +190,21 @@ pub struct App {
     pub agents: Vec<AgentChoice>,
     /// A conversation from another agent, sent with the next message.
     handover: Option<String>,
+    /// The user's command that runs, and how many were started.
+    shell: Option<Running>,
+    shells: u64,
+    /// Another program wants the terminal for a while.
+    pub outside: Option<Outside>,
+    /// Ctrl+X was pressed; a second key follows.
+    chord: bool,
+    /// The draft that Alt+P put aside for the list of models.
+    model_draft: Option<String>,
+    /// Files for `@` and the entries last found.
+    files: complete::Files,
+    /// Ctrl+R is searching the history.
+    pub search: Option<crate::search::Search>,
+    /// Vim keys, when switched on.
+    pub vim: Option<crate::vim::Vim>,
 }
 
 impl App {
@@ -190,7 +215,9 @@ impl App {
         tasks: UnboundedSender<Task>,
         now: Instant,
     ) -> Self {
+        let history = crate::history::state_dir().map(|dir| dir.join("history.jsonl"));
         Self {
+            composer: Composer::new(cwd.clone(), history),
             cwd,
             command,
             stage: Stage::Connecting,
@@ -205,7 +232,6 @@ impl App {
             waiting: Vec::new(),
             dialog: None,
             covered_auth: None,
-            composer: Composer::default(),
             menu: Menu::default(),
             page: None,
             pages: 0,
@@ -233,6 +259,14 @@ impl App {
             away: false,
             agents: Vec::new(),
             handover: None,
+            shell: None,
+            shells: 0,
+            outside: None,
+            chord: false,
+            model_draft: None,
+            files: complete::Files::default(),
+            search: None,
+            vim: crate::vim::Ui::load().vim.then(crate::vim::Vim::default),
         }
     }
 
@@ -247,6 +281,7 @@ impl App {
     }
 
     pub fn connect(&mut self) {
+        self.load_history();
         let command = self.command.clone();
         let options = ClientOptions {
             name: "sub".to_string(),
@@ -282,7 +317,7 @@ impl App {
             .unwrap_or_else(|| self.command.command.clone())
     }
 
-    pub fn queued(&self) -> &[String] {
+    pub fn queued(&self) -> &[Queued] {
         match &self.session {
             Some(session) if self.stage == Stage::Open => session.queue(),
             _ => &self.waiting,
@@ -292,6 +327,7 @@ impl App {
     /// Whether something moves on the screen without events.
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Connecting | Stage::Opening)
+            || self.shell.is_some()
             || matches!(self.phase(), Phase::Running | Phase::Cancelling)
     }
 
@@ -364,6 +400,7 @@ impl App {
             }
             Task::OptionSet(change, result) => self.option_set(&change, result, now),
             Task::Then(finish) => finish(self, now),
+            Task::Input(task) => self.input_task(task, now),
         }
         self.sync_dialog(now);
         events
@@ -589,14 +626,15 @@ impl App {
             return;
         };
         let mut answers = Vec::new();
+        let mut commands = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Prompt(text) => {
+                Effect::Prompt(message) => {
                     self.since = now;
                     // A conversation from `/agent` goes first, not in the transcript.
-                    let content = (self.handover.take().into_iter())
-                        .chain([text])
-                        .map(acp::ContentBlock::from)
+                    let content = (self.handover.take().map(acp::ContentBlock::from))
+                        .into_iter()
+                        .chain(message.content)
                         .collect();
                     let request = acp::PromptRequest::new(session.session_id().clone(), content);
                     match connection.prompt(request) {
@@ -612,10 +650,14 @@ impl App {
                         );
                     }
                 }
+                Effect::Shell(command) => commands.push(command),
                 answer => answers.push(answer),
             }
         }
         self.answer(answers);
+        for command in commands {
+            self.run_shell(&command, now);
+        }
     }
 
     fn answer(&self, effects: Vec<Effect>) {
@@ -631,7 +673,7 @@ impl App {
                 Effect::AnswerElicitation { id, response } => {
                     connection.respond_elicitation(id, response);
                 }
-                Effect::Prompt(_) | Effect::Cancel => {}
+                Effect::Prompt(_) | Effect::Shell(_) | Effect::Cancel => {}
             }
         }
     }
@@ -819,7 +861,7 @@ impl App {
                 }
                 None => match &mut self.page {
                     Some(page) => page.paste(&text),
-                    None => self.composer.editor.insert(&text),
+                    None => self.paste(&text, now),
                 },
             },
             Event::Mouse(mouse) => self.mouse(mouse, now),
@@ -888,6 +930,12 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) {
+        if self.search.is_some() {
+            return self.search_key(&key);
+        }
+        let Some(key) = self.vim_key(key) else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.selection.clear();
         if self.reading.is_some()
@@ -970,6 +1018,10 @@ impl App {
                 return;
             }
         }
+        if self.input_key(&key, now) {
+            self.restore_model_draft();
+            return;
+        }
         if self.menu_key(&key) {
             return;
         }
@@ -978,7 +1030,9 @@ impl App {
             KeyCode::Enter if pasting => self.composer.editor.insert("\n"),
             KeyCode::Enter => {
                 if self.composer.editor.backslash_newline() {
-                } else if let Some((mut entries, at)) = self.menu_entries() {
+                } else if let Some((mut entries, at)) = self.menu_entries()
+                    && at < entries.len()
+                {
                     self.pick(entries.swap_remove(at), now);
                 } else {
                     self.send(now);
@@ -989,14 +1043,19 @@ impl App {
             KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
                 self.show_plan = !self.show_plan;
             }
-            KeyCode::Char('?') if empty => self.help = true,
+            KeyCode::Char('?') if empty && !self.composer.shell => self.help = true,
             KeyCode::End if empty => self.transcript.follow(),
-            KeyCode::Up if empty && !self.queued().is_empty() => self.take_back(),
+            KeyCode::Up if !self.queued().is_empty() => {
+                if !self.composer.editor.up(width) {
+                    self.take_back();
+                }
+            }
             KeyCode::Up | KeyCode::Down => self.composer.vertical(key.code, width),
             _ => {
                 composer::edit(&mut self.composer.editor, &key);
             }
         }
+        self.restore_model_draft();
     }
 
     fn open_page(&mut self, open: fn(u64) -> Result<Page, ConfigError>, now: Instant) {
@@ -1084,6 +1143,7 @@ impl App {
             Run::Context => return self.show_context(),
             Run::Theme => return self.choose_theme(),
             Run::Agent => return self.choose_agent(),
+            Run::Vim => return self.toggle_vim(now),
             Run::Clear | Run::Resume | Run::Login | Run::Logout | Run::AddDir => {}
         }
         if self.connection.is_none() || self.agent_gone() {
@@ -1104,9 +1164,13 @@ impl App {
 
     fn send(&mut self, now: Instant) {
         // Our own commands work without an agent, too.
-        let typed = menu::typed(self.known(), self.composer.editor.text());
+        let typed = if self.composer.shell {
+            Typed::Text
+        } else {
+            menu::typed(self.known(), self.composer.editor.text())
+        };
         if let Typed::Own(command, input) = typed {
-            self.composer.submit();
+            let _ = self.composer.submit();
             return self.run(command, &input, now);
         }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {
@@ -1114,6 +1178,9 @@ impl App {
             return;
         }
         if self.composer.editor.text().trim().is_empty() {
+            if self.composer.shell || self.send_reports(now) {
+                return;
+            }
             // Enter lets a queue go on that an interruption has paused.
             if let Some(session) = &mut self.session {
                 let effects = session.resume_queue();
@@ -1129,7 +1196,7 @@ impl App {
                 return;
             }
             Typed::Change(change) => {
-                self.composer.submit();
+                let _ = self.composer.submit();
                 self.change(change);
                 return;
             }
@@ -1138,9 +1205,12 @@ impl App {
                 return;
             }
         }
-        let text = self.composer.submit();
+        let (entry, error) = self.composer.submit();
         self.transcript.follow();
-        self.submit(text, now);
+        self.submit(entry, now);
+        if let Some(error) = error {
+            self.warn(error, now);
+        }
     }
 
     // ---- the list above the composer -------------------------------------
@@ -1151,13 +1221,18 @@ impl App {
         if self.composer.recalled() {
             return None;
         }
+        if self.composer.shell {
+            return self.completion();
+        }
         // `known` would borrow the menu as well.
         let known = Known {
             session: self.session.as_ref(),
             caps: self.connection.as_ref().map(|connection| connection.caps()),
             agents: !self.agents.is_empty(),
         };
-        self.menu.open(known, self.composer.editor.text())
+        self.menu
+            .open(known, self.composer.editor.text())
+            .or_else(|| self.completion())
     }
 
     /// Moving and completing; true if the key was for the list.
@@ -1179,6 +1254,8 @@ impl App {
             Some(down) => {
                 let last = entries.len() - 1;
                 let next = match (down, at) {
+                    (true, menu::NONE) => 0,
+                    (false, menu::NONE) => last,
                     (true, at) if at == last => 0,
                     (true, at) => at + 1,
                     (false, 0) => last,
@@ -1187,9 +1264,14 @@ impl App {
                 self.menu.select(&entries[next]);
             }
             None => {
-                let text = match &entries[at].pick {
+                let text = match &entries[at.min(entries.len() - 1)].pick {
                     Pick::Command { name, .. } => format!("/{name} "),
                     Pick::Change(change) => format!("/{} {}", change.command, change.value),
+                    Pick::Insert { range, text, drill } => {
+                        let text = drill.clone().unwrap_or_else(|| format!("{text} "));
+                        self.composer.editor.replace(range.clone(), &text);
+                        return true;
+                    }
                 };
                 self.composer.editor.set_text(&text);
             }
@@ -1218,8 +1300,11 @@ impl App {
             Pick::Change(change) => {
                 let text = format!("/{} {}", change.command, change.value);
                 self.composer.editor.set_text(&text);
-                self.composer.submit();
+                let _ = self.composer.submit();
                 self.change(change);
+            }
+            Pick::Insert { range, text, .. } => {
+                self.composer.editor.replace(range, &format!("{text} "));
             }
         }
     }
@@ -1269,24 +1354,26 @@ impl App {
         }
     }
 
-    fn submit(&mut self, text: String, now: Instant) {
+    fn submit(&mut self, entry: Queued, now: Instant) {
         match &mut self.session {
             Some(session) if self.stage == Stage::Open => {
-                let effects = session.submit(text);
+                let effects = match entry {
+                    Queued::Message(message) => session.submit(message),
+                    Queued::Shell(command) => session.submit_shell(command),
+                };
                 self.execute(effects, now);
             }
-            _ => self.waiting.push(text),
+            _ => self.waiting.push(entry),
         }
     }
 
     fn take_back(&mut self) {
-        let text = match &mut self.session {
-            Some(session) if self.stage == Stage::Open => session.unqueue(),
-            _ => self.waiting.pop(),
+        let entries = match &mut self.session {
+            Some(session) if self.stage == Stage::Open => session.take_back(),
+            _ => std::mem::take(&mut self.waiting),
         };
-        if let Some(text) = text {
-            self.composer.take_back(&text);
-        }
+        let texts: Vec<_> = entries.iter().map(Queued::typed).collect();
+        self.composer.take_back(&texts);
     }
 
     fn cancel_turn(&mut self, now: Instant) {
@@ -1307,6 +1394,11 @@ impl App {
             self.help = false;
         } else if self.menu_entries().is_some() {
             self.menu.close();
+            if self.model_draft.is_some() {
+                self.composer.editor.set_text("");
+                self.restore_model_draft();
+            }
+        } else if self.stop_shell() {
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
         } else if self.stage == Stage::Opening && self.restore() {
@@ -1316,6 +1408,8 @@ impl App {
                 now,
                 HINT_TIME,
             );
+        } else if self.composer.editor.is_empty() && self.composer.shell {
+            self.composer.shell = false;
         } else if !self.composer.editor.is_empty() {
             if self.repeated(Repeat::ClearInput, now) {
                 self.composer.clear();
@@ -1335,8 +1429,9 @@ impl App {
             self.escape_dialog(now);
         } else if self.page.is_some() {
             self.close_page(now);
-        } else if !self.composer.editor.is_empty() {
+        } else if !self.composer.editor.is_empty() || self.composer.shell {
             self.composer.clear();
+        } else if self.stop_shell() {
         } else if self.phase() == Phase::Running {
             self.cancel_turn(now);
         }
@@ -1358,8 +1453,13 @@ impl App {
     }
 
     fn again_is(&self, what: Repeat, now: Instant) -> bool {
+        let window = if what == Repeat::Quit('d') {
+            CTRL_D_AGAIN
+        } else {
+            AGAIN
+        };
         self.again
-            .is_some_and(|(last, at)| last == what && now.duration_since(at) < AGAIN)
+            .is_some_and(|(last, at)| last == what && now.duration_since(at) < window)
     }
 
     /// True for the second of two equal presses.

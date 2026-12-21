@@ -127,6 +127,19 @@ impl App {
         .start()
     }
 
+    /// The mock agent in `dir`, which may hold what an earlier run left,
+    /// with more environment variables.
+    pub fn mock_in(dir: tempfile::TempDir, scenario: Value, env: &[(&str, String)]) -> Self {
+        let env = env
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.clone()));
+        Setup {
+            env: env.collect(),
+            ..Setup::new(scenario)
+        }
+        .start_in(dir)
+    }
+
     pub fn start(dir: tempfile::TempDir, agent: &[String], columns: u16, rows: u16) -> Self {
         let setup = Setup {
             columns,
@@ -137,18 +150,44 @@ impl App {
     }
 
     fn launch(dir: tempfile::TempDir, agent: &[String], setup: &Setup) -> Self {
-        let (columns, rows) = (setup.columns, setup.rows);
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
+        command.arg("run");
+        command.args(&setup.args);
+        command.arg("--");
+        command.args(agent);
+        Self::spawn(dir, command, setup.columns, setup.rows, &setup.env)
+    }
+
+    /// An interactive shell with job control, in which `sub-next` is typed.
+    pub fn in_shell() -> Self {
+        let mut command = CommandBuilder::new("bash");
+        command.args(["--norc", "--noprofile", "-i"]);
+        command.env("PS1", "shell$ ");
+        let dir = tempfile::tempdir().expect("dir");
+        let mut app = Self::spawn(dir, command, 80, 30, &[]);
+        app.see("shell$");
+        let line = format!(
+            "'{}' run -- '{}'\r",
+            env!("CARGO_BIN_EXE_sub-next"),
+            mock_agent().display(),
+        );
+        app.keys(&line);
+        app
+    }
+
+    fn spawn(
+        dir: tempfile::TempDir,
+        mut command: CommandBuilder,
+        columns: u16,
+        rows: u16,
+        env: &[(String, String)],
+    ) -> Self {
         let size = PtySize {
             rows,
             cols: columns,
             ..PtySize::default()
         };
         let pty = native_pty_system().openpty(size).expect("pty");
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
-        command.arg("run");
-        command.args(&setup.args);
-        command.arg("--");
-        command.args(agent);
         command.cwd(dir.path());
         command.env("TERM", "xterm-256color");
         // Never the settings of whoever runs the tests.
@@ -166,11 +205,11 @@ impl App {
         ] {
             command.env_remove(name);
         }
-        for (name, value) in &setup.env {
-            command.env(name, value);
-        }
         command.env_remove("SUB2AGENT_SERVER");
         command.env_remove("SUB2AGENT_TOKEN");
+        for (name, value) in env {
+            command.env(name, value);
+        }
         let mut output = pty.master.try_clone_reader().expect("reader");
         let settings = settings(&*pty.master);
         let input = pty.master.take_writer().expect("writer");
@@ -208,6 +247,11 @@ impl App {
             started,
             settings,
         }
+    }
+
+    /// Takes the folder, to start again in it.
+    pub fn take_dir(&mut self) -> tempfile::TempDir {
+        std::mem::replace(&mut self.dir, tempfile::tempdir().expect("dir"))
     }
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
@@ -293,9 +337,19 @@ impl App {
         self.child.process_id().expect("pid")
     }
 
+    /// The agent writes its pid when it starts, which can be after the
+    /// screen already shows it starting on a busy machine.
     pub fn agent_pid(&self) -> u32 {
-        let text = std::fs::read_to_string(self.dir.path().join("agent.pid")).expect("agent.pid");
-        text.trim().parse().expect("pid")
+        let path = self.dir.path().join("agent.pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in agent.pid: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Waits for `sub-next` to end; true if it reported success.
@@ -365,4 +419,11 @@ pub fn cursor_row(screen: &vt100::Screen) -> String {
     let (row, _) = screen.cursor_position();
     let text = screen.contents_between(row, 0, row, u16::MAX);
     text.trim_end().to_string()
+}
+
+/// The screen without the blanks at the end of its rows.
+pub fn rows(screen: &vt100::Screen) -> String {
+    let text = screen.contents();
+    let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+    rows.join("\n")
 }

@@ -10,7 +10,8 @@ use pretty_assertions::assert_eq;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sub_core::{
-    Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Session, ToolCall, ToolContent,
+    Block, BlockKind, Effect, Interaction, NoticeLevel, Phase, Queued, Session, Shell, ShellState,
+    ToolCall, ToolContent,
 };
 
 const SESSION: &str = "s1";
@@ -184,6 +185,7 @@ fn line(block: &Block) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        BlockKind::Shell(shell) => format!("shell: {} {:?}", shell.command, shell.state),
         BlockKind::Notice { level, text } => format!("{level:?}: {text}"),
     }
 }
@@ -583,6 +585,10 @@ fn metadata_is_kept_and_patched() {
 
 // --- Turns and queue ---
 
+fn typed(queue: &[Queued]) -> Vec<String> {
+    queue.iter().map(Queued::typed).collect()
+}
+
 #[test]
 fn queue_sends_one_message_per_turn() {
     let mut s = session();
@@ -590,18 +596,18 @@ fn queue_sends_one_message_per_turn() {
     for text in ["b", "c", "d"] {
         assert_eq!(s.submit(text.into()), vec![]);
     }
-    assert_eq!(s.unqueue(), Some("d".into()));
-    assert_eq!(s.queue(), ["b", "c"]);
+    assert_eq!(typed(s.queue()), ["b", "c", "d"]);
     assert_eq!(
         s.apply(finished(1, "end_turn")),
         vec![Effect::Prompt("b".into())]
     );
     s.prompt_sent(PromptId(2));
-    assert_eq!(s.queue(), ["c"]);
+    assert_eq!(typed(s.queue()), ["c", "d"]);
     assert_eq!(
         s.apply(finished(2, "end_turn")),
         vec![Effect::Prompt("c".into())]
     );
+    assert_eq!(typed(&s.take_back()), ["d"]);
     s.prompt_sent(PromptId(3));
     feed(&mut s, [finished(3, "end_turn")]);
     assert_eq!(outline(&s), ["user: a", "user: b", "user: c"]);
@@ -611,8 +617,7 @@ fn queue_sends_one_message_per_turn() {
 #[test]
 fn queue_waits_for_the_user_after_an_abnormal_end() {
     type End = fn() -> AgentEvent;
-    let ends: [(End, &str); 6] = [
-        (|| finished(1, "cancelled"), "Info: Interrupted."),
+    let ends: [(End, &str); 5] = [
         (
             || finished(1, "max_tokens"),
             "Warning: The agent stopped: the token limit was reached.",
@@ -646,7 +651,7 @@ fn queue_waits_for_the_user_after_an_abnormal_end() {
         feed(&mut s, [end()]);
         assert_eq!(outline(&s), ["user: a", notice]);
         assert_eq!((s.phase(), s.queue_paused()), (Phase::Idle, true));
-        assert_eq!(s.queue(), ["b"]);
+        assert_eq!(typed(s.queue()), ["b"]);
         assert_eq!(s.resume_queue(), vec![Effect::Prompt("b".into())]);
         assert_eq!((s.phase(), s.queue_paused()), (Phase::Running, false));
         assert_eq!(s.resume_queue(), vec![], "nothing to resume in a turn");
@@ -658,7 +663,7 @@ fn new_message_goes_before_a_paused_queue() {
     let mut s = session();
     start(&mut s, "a", 1);
     assert_eq!(s.submit("b".into()), vec![]);
-    feed(&mut s, [finished(1, "cancelled")]);
+    feed(&mut s, [finished(1, "refusal")]);
     start(&mut s, "now", 2);
     assert_eq!(
         s.apply(finished(2, "end_turn")),
@@ -732,9 +737,10 @@ fn cancel_is_sent_once_and_ends_open_work() {
         }]
     );
     assert_eq!(s.submit("next".into()), vec![], "queued");
-    feed(
-        &mut s,
-        [agent("bye"), resolved(7), finished(1, "cancelled")],
+    feed(&mut s, [agent("bye"), resolved(7)]);
+    assert_eq!(
+        s.apply(finished(1, "cancelled")),
+        vec![Effect::Prompt("next".into())]
     );
     assert_eq!(
         outline(&s),
@@ -743,20 +749,112 @@ fn cancel_is_sent_once_and_ends_open_work() {
             "tool: A Completed",
             "tool: Run open Failed",
             "agent: bye",
-            "Info: Interrupted."
+            "Info: Interrupted.",
+            "user: next"
         ]
     );
-    assert!(s.queue_paused());
 }
 
 #[test]
-fn cancel_that_comes_too_late_still_pauses_the_queue() {
+fn the_queue_goes_on_after_an_interruption() {
+    let cancelled = || failed(1, AcpError::new(AcpError::REQUEST_CANCELLED, "x"));
+    let ends = [
+        finished(1, "cancelled"),
+        cancelled(),
+        // The turn was over before the agent heard of it.
+        finished(1, "end_turn"),
+    ];
+    for end in ends {
+        let mut s = session();
+        start(&mut s, "a", 1);
+        assert_eq!(s.submit("b".into()), vec![]);
+        assert_eq!(s.cancel(), vec![Effect::Cancel]);
+        assert_eq!(s.apply(end), vec![Effect::Prompt("b".into())]);
+    }
+}
+
+fn report(text: &str) -> acp::ContentBlock {
+    text.to_string().into()
+}
+
+#[test]
+fn a_command_waits_for_the_turn_and_its_output_goes_with_the_next_message() {
     let mut s = session();
     start(&mut s, "a", 1);
+    assert_eq!(s.submit_shell("ls".into()), vec![]);
     assert_eq!(s.submit("b".into()), vec![]);
-    assert_eq!(s.cancel(), vec![Effect::Cancel]);
+    assert_eq!(typed(s.queue()), ["!ls", "b"]);
+    assert_eq!(
+        s.apply(finished(1, "end_turn")),
+        vec![Effect::Shell("ls".into())]
+    );
+    s.shell_output("one\n");
+    s.shell_output("two\n");
+    assert_eq!(s.shell().expect("shell").output, "one\ntwo\n");
+    let effects = s.shell_finished(ShellState::Exited(Some(0)), "ran ls".into());
+    let [Effect::Prompt(message)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(message.text, "b");
+    assert_eq!(message.content, [report("ran ls"), report("b")]);
+    s.prompt_sent(PromptId(2));
+    // The agent may send back all it got.
+    feed(&mut s, [user("ran ls"), user("b"), agent("ok")]);
+    assert_eq!(
+        outline(&s),
+        [
+            "user: a",
+            "shell: ls Exited(Some(0))",
+            "user: b",
+            "agent: ok…"
+        ]
+    );
+    assert!(!s.has_reports());
+}
+
+#[test]
+fn output_never_hides_that_a_message_is_a_command_of_the_agent() {
+    let mut s = session();
+    assert_eq!(
+        s.submit_shell("ls".into()),
+        vec![Effect::Shell("ls".into())]
+    );
+    assert_eq!(s.shell_finished(ShellState::Stopped, "r".into()), vec![]);
+    start(&mut s, "/compact", 1);
+    assert!(s.has_reports());
     feed(&mut s, [finished(1, "end_turn")]);
-    assert!(s.queue_paused());
+    // Enter without a text sends the output alone.
+    let effects = s.submit("".into());
+    let [Effect::Prompt(message)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(message.content, [report("r")]);
+    assert_eq!(outline(&s), ["shell: ls Stopped", "user: /compact"]);
+}
+
+#[test]
+fn taking_the_queue_back_leaves_commands_until_they_are_alone() {
+    let mut s = session();
+    start(&mut s, "a", 1);
+    for text in ["b", "c"] {
+        assert_eq!(s.submit(text.into()), vec![]);
+        assert_eq!(s.submit_shell(text.into()), vec![]);
+    }
+    assert_eq!(typed(&s.take_back()), ["b", "c"]);
+    assert_eq!(typed(&s.take_back()), ["!c"]);
+    assert_eq!(typed(s.queue()), ["!b"]);
+}
+
+#[test]
+fn a_flood_of_output_keeps_its_end() {
+    let mut s = session();
+    assert_eq!(s.submit_shell("yes".into()).len(), 1);
+    for _ in 0..100 {
+        s.shell_output(&"größe\n".repeat(1000));
+    }
+    let shell = s.shell().expect("shell");
+    assert!(shell.cut && shell.output.len() <= 2 * Shell::KEEP);
+    assert!(shell.output.starts_with("größe\n"));
 }
 
 #[test]
@@ -814,8 +912,7 @@ fn exit_in_the_middle_closes_everything() {
         (outline(&s), s.phase()),
         (end.map(String::from).to_vec(), Phase::Exited)
     );
-    assert_eq!(s.unqueue(), Some("c".into()), "typed text is not lost");
-    assert_eq!(s.queue(), ["b"]);
+    assert_eq!(typed(&s.take_back()), ["b", "c"], "typed text is not lost");
 }
 
 // --- Questions ---
@@ -1076,7 +1173,7 @@ impl Random {
 fn step(random: &mut Random, session: &mut Session, sent: &mut u64) -> Vec<Effect> {
     let id = random.below(12);
     let name = format!("t{}", random.below(6));
-    let event = match random.below(22) {
+    let event = match random.below(24) {
         0..=3 => agent("word "),
         4 => thought("hm "),
         5 => user("ms"),
@@ -1094,6 +1191,8 @@ fn step(random: &mut Random, session: &mut Session, sent: &mut u64) -> Vec<Effec
         18 => return session.submit("msg".into()),
         19 => return session.cancel(),
         20 => return session.resume_queue(),
+        21 => return session.submit_shell("cmd".into()),
+        22 => return session.shell_finished(ShellState::Exited(Some(1)), "r".into()),
         _ => {
             return match session.interaction() {
                 Some(Interaction::Permission { id, .. }) => {
@@ -1135,6 +1234,7 @@ fn random_streams_are_deterministic_and_keep_the_invariants() {
                         one.prompt_sent(PromptId(sent));
                         two.prompt_sent(PromptId(sent));
                     }
+                    Effect::Shell(_) => assert!(one.shell_running()),
                     Effect::Cancel => assert!(running, "seed {seed}"),
                     Effect::AnswerPermission { id, .. } | Effect::AnswerElicitation { id, .. } => {
                         assert!(answered.insert(*id), "seed {seed}: {id:?} answered twice");

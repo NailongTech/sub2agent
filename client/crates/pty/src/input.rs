@@ -67,7 +67,11 @@ mod unix {
             from: impl AsFd + Send + 'static,
             chunks: Sender<Vec<u8>>,
         ) -> io::Result<Self> {
-            let (stopped, stop) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+            // macOS has no pipe2, so close-on-exec is set after.
+            let (stopped, stop) = rustix::pipe::pipe()?;
+            for end in [&stopped, &stop] {
+                rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC)?;
+            }
             let thread = std::thread::Builder::new()
                 .name("input".into())
                 .spawn(move || read(from, &stopped, &chunks))?;

@@ -2,6 +2,7 @@
 
 mod account;
 mod app;
+mod attach;
 mod blocks;
 mod browser;
 mod changes;
@@ -12,22 +13,28 @@ mod composer;
 mod dialog;
 mod editor;
 mod export;
+mod files;
 mod form;
+mod history;
 mod look;
 mod menu;
 mod modes;
 mod notify;
+mod outside;
 mod page;
 mod picker;
 mod reader;
+mod search;
 mod select;
 mod sessions;
 mod settings;
+mod shell;
 mod signals;
 mod terminal;
 mod theme;
 mod transcript;
 mod view;
+mod vim;
 
 use std::future::poll_fn;
 use std::io::{IsTerminal, Write};
@@ -122,6 +129,16 @@ async fn event_loop(
     while !app.quit {
         if let Some(text) = app.copy.take() {
             clipboard::copy(&text);
+        }
+        if let Some(outside) = app.outside.take() {
+            // Its own reader would take keys from the other program.
+            drop(input);
+            screen.leave();
+            let back = outside::run(outside, signals).await;
+            screen.come_back()?;
+            input = EventStream::new();
+            app.came_back(back, Instant::now());
+            dirty = true;
         }
         let now = Instant::now();
         if dirty && now >= last + FRAME {

@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
+reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 serde = { workspace = true }

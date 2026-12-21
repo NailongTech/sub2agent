@@ -101,11 +101,10 @@ impl Client {
     fn run(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Prompt(text) => {
-                    let request = acp::PromptRequest::new(
-                        self.session.session_id().clone(),
-                        vec![text.into()],
-                    );
+                Effect::Shell(_) => panic!("nobody runs commands here"),
+                Effect::Prompt(message) => {
+                    let request =
+                        acp::PromptRequest::new(self.session.session_id().clone(), message.content);
                     match self.connection.prompt(request) {
                         Ok(id) => self.session.prompt_sent(id),
                         Err(err) => self.session.prompt_failed(&err.to_string()),
@@ -157,6 +156,7 @@ fn outline(session: &Session) -> Vec<String> {
             BlockKind::Thought { text, .. } => format!("thought: {text}"),
             BlockKind::Tool(tool) => format!("tool: {} {:?}", tool.title, tool.status),
             BlockKind::Plan(entries) => format!("plan: {}", entries.len()),
+            BlockKind::Shell(shell) => format!("shell: {}", shell.command),
             BlockKind::Notice { level, text } => format!("{level:?}: {text}"),
         })
         .collect()
@@ -217,7 +217,7 @@ async fn full_turn_with_permission() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancel_during_permission_pauses_the_queue() {
+async fn the_queue_goes_on_after_a_cancelled_permission() {
     let mut client = Client::mock(json!({"turns": [
         edit_turn(),
         {"match": "", "steps": [{"text": "You said {{prompt}}."}]},
@@ -235,16 +235,9 @@ async fn cancel_during_permission_pauses_the_queue() {
     client.until_idle().await;
     assert_eq!(
         outline(&client.session)[2..],
-        ["tool: Edit a.txt Failed", "Info: Interrupted."]
-    );
-    assert!(client.session.queue_paused());
-
-    let effects = client.session.resume_queue();
-    client.run(effects);
-    client.until_idle().await;
-    assert_eq!(
-        outline(&client.session)[4..],
         [
+            "tool: Edit a.txt Failed",
+            "Info: Interrupted.",
             "user: one",
             "agent: You said one.",
             "user: two",
