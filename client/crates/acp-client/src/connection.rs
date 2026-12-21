@@ -22,6 +22,7 @@ use crate::AgentCaps;
 use crate::AgentCommand;
 use crate::ClientOptions;
 use crate::ConnectError;
+use crate::HostStatus;
 use crate::process::AgentProcess;
 use crate::process::StderrTail;
 use crate::process::spawn_agent;
@@ -46,6 +47,7 @@ pub struct LoadId(pub u64);
 #[derive(Debug)]
 pub enum AgentEvent {
     SessionUpdate(acp::SessionNotification),
+    HostStatus(HostStatus),
     PermissionRequested {
         id: PendingRequestId,
         request: acp::RequestPermissionRequest,
@@ -194,8 +196,26 @@ impl AgentConnection {
         command: AgentCommand,
         options: &ClientOptions,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEvent>), ConnectError> {
+        Self::connect_inner(command, options, false).await
+    }
+
+    /// Opt into one-shot isolation before attaching to a shared Host. Other
+    /// ACP agents ignore the optional metadata and keep their ordinary API.
+    pub async fn connect_for_print(
+        command: AgentCommand,
+        options: &ClientOptions,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEvent>), ConnectError> {
+        Self::connect_inner(command, options, true).await
+    }
+
+    async fn connect_inner(
+        command: AgentCommand,
+        options: &ClientOptions,
+        print: bool,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEvent>), ConnectError> {
         let spawned = spawn_agent(&command).map_err(|source| ConnectError::Spawn {
-            command: command.display(),
+            // Arguments may contain sign-in data or shell source.
+            command: command.command.clone(),
             source,
         })?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -214,6 +234,7 @@ impl AgentConnection {
         let driver_stderr = stderr.clone();
         tokio::spawn(async move {
             let updates = Arc::clone(&driver_shared);
+            let status = Arc::clone(&driver_shared);
             let completions = Arc::clone(&driver_shared);
             let permissions = Arc::clone(&driver_shared);
             let elicitations = Arc::clone(&driver_shared);
@@ -223,6 +244,13 @@ impl AgentConnection {
                 .on_receive_notification(
                     async move |notification: acp::SessionNotification, _cx| {
                         updates.emit(AgentEvent::SessionUpdate(notification));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_notification(
+                    async move |snapshot: HostStatus, _cx| {
+                        status.emit(AgentEvent::HostStatus(snapshot));
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -300,7 +328,7 @@ impl AgentConnection {
             }
         };
         let request = acp::InitializeRequest::new(ProtocolVersion::V1)
-            .client_capabilities(options.client_capabilities())
+            .client_capabilities(options.client_capabilities(print))
             .client_info(options.client_info());
         let answer =
             tokio::time::timeout(INITIALIZE_TIMEOUT, cx.send_request(request).block_task());
@@ -474,6 +502,23 @@ impl AgentConnection {
         &self,
         request: acp::SetSessionConfigOptionRequest,
     ) -> Result<acp::SetSessionConfigOptionResponse, AcpError> {
+        Ok(self.cx.send_request(request).block_task().await?)
+    }
+
+    /// A request of an extension the agent declared, such as the Local
+    /// Host's `_com.subagent/session/status`.
+    pub async fn ext_request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, AcpError> {
+        if !method.starts_with('_') {
+            return Err(AcpError::new(
+                AcpError::INVALID_PARAMS,
+                format!("{method} is not an extension method"),
+            ));
+        }
+        let request = agent_client_protocol::UntypedMessage::new(method, params)?;
         Ok(self.cx.send_request(request).block_task().await?)
     }
 

@@ -237,3 +237,33 @@ fn print_goes_on_with_an_earlier_conversation() {
         assert_eq!(text(&output).0, "new answer in first\n");
     }
 }
+
+/// A relay can outlive an upgrade. Do not send it a load or prompt if it
+/// has not opted into isolated scripted turns.
+#[test]
+fn an_old_host_cannot_receive_a_scripted_prompt_without_print_isolation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let command = r#"
+        IFS= read -r message || exit 1
+        id=$(printf '%s' "$message" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"com.subagent/session":{"version":1}}}}}\n' "$id"
+        if IFS= read -r more; then
+            echo unexpected > sent
+        fi
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_sub-next"))
+        .args(["run", "-p", "test", "--", "sh", "-c", command])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("SUB2AGENT_CONFIG", dir.path().join("config.toml"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("isolate scripted turns"),
+        "{output:?}"
+    );
+    assert!(!dir.path().join("sent").exists());
+}

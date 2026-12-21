@@ -359,6 +359,8 @@ fn partial_update_keeps_the_other_fields() {
             locations: vec![("/a".into(), Some(3))],
             raw_input: Some(json!({"p": 1})),
             raw_output: Some(json!({"ok": true})),
+            subagent: false,
+            children: Vec::new(),
         }
     );
     feed(
@@ -1285,4 +1287,98 @@ fn long_sessions_stay_fast() {
     assert_eq!(s.blocks().len(), 1 + 3 * TOOLS);
     // Any scan over the session would need billions of steps here.
     assert!(took.as_secs() < 5, "{count} events took {took:?}");
+}
+
+#[test]
+fn cancelled_subagent_marks_only_unfinished_calls_failed() {
+    let mut s = session();
+    start(&mut s, "delegate", 1);
+    let child = |id: &str| {
+        update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": id, "title": "Read",
+            "_meta": {"claudeCode":{"parentToolUseId":"worker"}}
+        }))
+    };
+    feed(
+        &mut s,
+        [
+            update(
+                json!({"sessionUpdate":"tool_call","toolCallId":"worker","title":"Research",
+            "_meta":{"claudeCode":{"toolName":"Agent"}}}),
+            ),
+            child("one"),
+            child("two"),
+            tool_status("one", "completed"),
+            finished(1, "cancelled"),
+        ],
+    );
+    let parent = tool_block(&s, "worker");
+    assert!(parent.subagent);
+    assert_eq!(parent.status, acp::ToolCallStatus::Failed);
+    assert_eq!(
+        parent.find("one").unwrap().status,
+        acp::ToolCallStatus::Completed
+    );
+    assert_eq!(
+        parent.find("two").unwrap().status,
+        acp::ToolCallStatus::Failed
+    );
+}
+
+#[test]
+fn rejoined_running_turn_waits_for_the_host_before_sending_a_new_message() {
+    let mut s = session();
+    let status = |id: &str, task: Option<&str>| {
+        AgentEvent::HostStatus(parse(json!({
+            "sessionId":id,"activity":if task.is_some(){"running"}else{"idle"},
+            "activeTaskId":task,"runtime":"live","generation":"gen","attachments":1,
+            "background":false,"lastOutcome":"end_turn"
+        })))
+    };
+    s.load_started(LoadId(1));
+    feed(
+        &mut s,
+        [
+            user("prior"),
+            agent("working"),
+            status(SESSION, Some("t1")),
+            loaded(1, Ok(json!({}))),
+        ],
+    );
+    assert_eq!(s.phase(), Phase::Running);
+    assert!(s.submit("next".into()).is_empty());
+    feed(&mut s, [status("other", None)]);
+    assert_eq!(s.queue().len(), 1);
+    assert_eq!(
+        s.apply(status(SESSION, None)),
+        vec![Effect::Prompt("next".into())]
+    );
+    s.prompt_sent(PromptId(5));
+    feed(&mut s, [status(SESSION, None)]);
+    assert_eq!(s.phase(), Phase::Running);
+    feed(&mut s, [finished(5, "end_turn")]);
+    assert_eq!(s.phase(), Phase::Idle);
+}
+
+#[test]
+fn truncated_host_replay_is_visible_to_the_rejoining_user() {
+    let mut s = session();
+    s.load_started(LoadId(2));
+    feed(
+        &mut s,
+        [
+            agent("recent part"),
+            loaded(
+                2,
+                Ok(json!({"_meta":{"com.subagent/historyTruncated":true}})),
+            ),
+        ],
+    );
+    assert!(
+        outline(&s)
+            .iter()
+            .any(|line| line.contains("Earlier messages")),
+        "{:?}",
+        outline(&s)
+    );
 }

@@ -14,6 +14,29 @@ pub(crate) struct ToolSlot {
     pub announced: bool,
     /// The agent gave a title; until then the block shows a stand-in.
     pub titled: bool,
+    /// A subagent's call: its place among the children of the block's call.
+    pub child: Option<usize>,
+}
+
+/// What Claude's ACP adapter says of a call or a text chunk in `_meta`:
+/// the call of the subagent it belongs to, and the tool's name.
+#[derive(Debug, Default)]
+pub(crate) struct Claude {
+    pub parent: Option<acp::ToolCallId>,
+    pub subagent: bool,
+}
+
+impl Claude {
+    pub fn read(meta: Option<&acp::Meta>) -> Self {
+        let claude = meta.and_then(|meta| meta.get("claudeCode"));
+        let text = |key: &str| claude.and_then(|c| c.get(key)).and_then(|v| v.as_str());
+        Self {
+            parent: text("parentToolUseId")
+                .filter(|id| !id.is_empty())
+                .map(|id| acp::ToolCallId::new(id.to_string())),
+            subagent: matches!(text("toolName"), Some("Agent" | "Task")),
+        }
+    }
 }
 
 pub(crate) fn is_finished(status: acp::ToolCallStatus) -> bool {
@@ -34,6 +57,8 @@ pub(crate) fn unknown(id: &acp::ToolCallId) -> ToolCall {
         locations: Vec::new(),
         raw_input: None,
         raw_output: None,
+        subagent: false,
+        children: Vec::new(),
     }
 }
 

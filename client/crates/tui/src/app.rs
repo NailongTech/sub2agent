@@ -753,7 +753,7 @@ impl App {
             .iter()
             .rev()
             .find_map(|block| match &block.kind {
-                BlockKind::Tool(call) if call.id == id => Some((**call).clone()),
+                BlockKind::Tool(call) => call.find(&id).cloned(),
                 _ => None,
             })
             .unwrap_or_else(|| ToolCall {
@@ -765,6 +765,8 @@ impl App {
                 locations: Vec::new(),
                 raw_input: update.fields.raw_input.clone(),
                 raw_output: None,
+                subagent: false,
+                children: Vec::new(),
             })
     }
 

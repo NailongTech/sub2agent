@@ -106,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
     };
     if let Some(prompt) = run.print {
         let code = print::run(print::Print {
+            managed: false,
             agent,
             cwd: std::env::current_dir()?,
             prompt,

@@ -1,4 +1,16 @@
 use agent_client_protocol::v1::schema as acp;
+use serde_json::json;
+
+/// The Local Host's session extension: status, attach and detach.
+pub const HOST_SESSION: &str = "com.subagent/session";
+/// The Local Host's extension that lets a turn go on without a client.
+pub const HOST_BACKGROUND: &str = "com.subagent/background";
+/// Generation- and task-scoped stop with acknowledgement.
+pub const HOST_STOP: &str = "com.subagent/stop";
+/// A name stored in the Local Host's session list.
+pub const HOST_RENAME: &str = "com.subagent/rename";
+/// This connection is one-shot, for a script that cannot answer a human's asks.
+pub const HOST_PRINT: &str = "com.subagent/print";
 
 /// What this client advertises in `initialize`.
 #[derive(Debug, Clone)]
@@ -12,7 +24,7 @@ pub struct ClientOptions {
 }
 
 impl ClientOptions {
-    pub(crate) fn client_capabilities(&self) -> acp::ClientCapabilities {
+    pub(crate) fn client_capabilities(&self, print: bool) -> acp::ClientCapabilities {
         // fs/* and terminal/* stay unadvertised: agents then use their own
         // file system and shell, which is fully spec-compliant.
         acp::ClientCapabilities::new()
@@ -30,6 +42,15 @@ impl ClientOptions {
                         acp::SessionConfigOptionsCapabilities::new()
                             .boolean(acp::BooleanConfigOptionCapabilities::new()),
                     ),
+            )
+            // Only the Local Host reads these; other agents ignore `_meta`,
+            // and the server drops it.
+            .meta(
+                [HOST_SESSION, HOST_BACKGROUND, HOST_STOP, HOST_RENAME]
+                    .into_iter()
+                    .chain(print.then_some(HOST_PRINT))
+                    .map(|key| (key.to_string(), json!({ "version": 1 })))
+                    .collect::<serde_json::Map<_, _>>(),
             )
     }
 
@@ -58,6 +79,43 @@ impl AgentCaps {
 
     pub fn load_session(&self) -> bool {
         self.init.agent_capabilities.load_session
+    }
+
+    /// Whether the agent declares this extension of the Local Host, in the
+    /// version this client speaks.
+    pub fn host_extension(&self, key: &str) -> bool {
+        self.init
+            .agent_capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(key))
+            .and_then(|ext| ext.get("version"))
+            == Some(&json!(1))
+    }
+
+    /// Several clients share a session and can join live work.
+    pub fn host_session(&self) -> bool {
+        self.host_extension(HOST_SESSION)
+    }
+
+    /// A noninteractive client may submit one turn to an idle session.
+    pub fn host_print(&self) -> bool {
+        self.host_session() && self.host_extension(HOST_PRINT)
+    }
+
+    /// A turn can go on after the client leaves.
+    pub fn host_background(&self) -> bool {
+        self.host_session() && self.host_extension(HOST_BACKGROUND)
+    }
+
+    /// The current turn can be stopped without cancelling a successor.
+    pub fn host_stop(&self) -> bool {
+        self.host_session() && self.host_extension(HOST_STOP)
+    }
+
+    /// The Host can persist an attached session's name locally.
+    pub fn host_rename(&self) -> bool {
+        self.host_session() && self.host_extension(HOST_RENAME)
     }
 
     pub fn resume_session(&self) -> bool {

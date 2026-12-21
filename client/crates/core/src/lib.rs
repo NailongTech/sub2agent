@@ -75,6 +75,21 @@ pub struct ToolCall {
     pub locations: Vec<(String, Option<u32>)>,
     pub raw_input: Option<serde_json::Value>,
     pub raw_output: Option<serde_json::Value>,
+    /// Starts a subagent (Claude's Agent or Task tool); its result is this
+    /// call's content.
+    pub subagent: bool,
+    /// The calls of the subagent this call started, in order.
+    pub children: Vec<ToolCall>,
+}
+
+impl ToolCall {
+    /// This call or one of its subagent's.
+    pub fn find(&self, id: &str) -> Option<&ToolCall> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children.iter().find(|child| child.id == id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

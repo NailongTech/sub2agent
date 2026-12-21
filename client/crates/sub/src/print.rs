@@ -29,6 +29,8 @@ pub enum Format {
 
 pub struct Print {
     pub agent: AgentCommand,
+    /// Even an old Host lacking session metadata must fail closed.
+    pub managed: bool,
     pub cwd: PathBuf,
     pub prompt: Option<String>,
     pub format: Format,
@@ -104,14 +106,21 @@ async fn turn(print: &Print, text: &str, run: &mut Run) -> Outcome {
     let options = ClientOptions {
         name: "sub".to_string(),
         title: Some("sub".to_string()),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: sub_host::VERSION.to_string(),
         terminal_auth: false,
     };
     let (connection, mut events) =
-        match AgentConnection::connect(print.agent.clone(), &options).await {
+        match AgentConnection::connect_for_print(print.agent.clone(), &options).await {
             Ok(connected) => connected,
             Err(error) => return Outcome::failed(FAILED, error.to_string()),
         };
+    if (print.managed || connection.caps().host_session()) && !connection.caps().host_print() {
+        connection.shutdown().await;
+        return Outcome::failed(
+            FAILED,
+            "The Local Host cannot isolate scripted turns. Finish active work and run sub host stop before retrying.",
+        );
+    }
     let session_id = match open(&connection, &mut events, print).await {
         Ok(id) => id,
         Err(error) => {
@@ -267,7 +276,10 @@ fn error_outcome(error: &AcpError, session_id: Option<&str>) -> Outcome {
     let (code, text) = if error.is_auth_required() {
         (
             LOGIN,
-            "Log in first: run sub-next run -- <agent> and use /login".to_string(),
+            format!(
+                "Log in first: run {} run -- <agent> and use /login",
+                crate::cloud::prog()
+            ),
         )
     } else {
         (FAILED, error.to_string())

@@ -18,6 +18,9 @@ pub struct Session {
     session_id: acp::SessionId,
     blocks: Vec<Block>,
     phase: Phase,
+    /// A Host prompt may belong to a different terminal. Such a turn has
+    /// no local PromptId and ends with an ordered status notification.
+    host: Option<acp_client::HostStatus>,
     interactions: Vec<Interaction>,
     queue: Vec<Queued>,
     /// The block of the user's command that runs now.
@@ -82,6 +85,7 @@ impl Session {
             session_id,
             blocks: Vec::new(),
             phase: Phase::Idle,
+            host: None,
             interactions: Vec::new(),
             queue: Vec::new(),
             shell: None,
@@ -112,6 +116,10 @@ impl Session {
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    pub fn host_status(&self) -> Option<&acp_client::HostStatus> {
+        self.host.as_ref()
     }
 
     pub fn phase(&self) -> Phase {
@@ -429,6 +437,30 @@ impl Session {
             return Vec::new();
         }
         match event {
+            AgentEvent::HostStatus(status) => {
+                if status.session_id != self.session_id {
+                    return Vec::new();
+                }
+                let running = status.running();
+                let ended = status.last_outcome.as_deref() == Some("end_turn");
+                let previous = self.host.replace(status);
+                // Our own requests always get PromptFinished. In particular
+                // an idle snapshot must not end a freshly submitted prompt.
+                if self.prompt.is_none() {
+                    if running && self.phase == Phase::Idle {
+                        self.phase = Phase::Running;
+                    } else if !running
+                        && previous.is_some_and(|s| s.running())
+                        && self.turn_active()
+                    {
+                        self.end_turn(!ended);
+                        if ended {
+                            return self.resume_queue();
+                        }
+                    }
+                }
+                Vec::new()
+            }
             AgentEvent::SessionUpdate(notification) => {
                 if notification.session_id == self.session_id {
                     self.update(notification.update);
@@ -515,7 +547,7 @@ impl Session {
     }
 
     fn awaits_prompt_id(&self) -> bool {
-        self.turn_active() && self.prompt.is_none()
+        self.turn_active() && self.prompt.is_none() && self.echo.is_some()
     }
 
     fn prompt_finished(&mut self, result: Result<acp::StopReason, AcpError>) -> Vec<Effect> {
@@ -566,12 +598,16 @@ impl Session {
         self.close_stream();
         if aborted {
             for block in &mut self.blocks[self.turn_start..] {
-                if let BlockKind::Tool(tool) = &mut block.kind
-                    && !tools::is_finished(tool.status)
-                {
-                    // The protocol has no status for "cancelled".
-                    tool.status = acp::ToolCallStatus::Failed;
-                    block.rev += 1;
+                if let BlockKind::Tool(tool) = &mut block.kind {
+                    let calls = std::iter::once(&mut tool.status)
+                        .chain(tool.children.iter_mut().map(|child| &mut child.status));
+                    for status in calls {
+                        if !tools::is_finished(*status) {
+                            // The protocol has no status for "cancelled".
+                            *status = acp::ToolCallStatus::Failed;
+                            block.rev += 1;
+                        }
+                    }
                 }
             }
             for (index, running) in self.compactions.values_mut() {
@@ -591,9 +627,23 @@ impl Session {
 
     fn load_finished(&mut self, result: Result<acp::LoadSessionResponse, AcpError>) -> Vec<Effect> {
         self.loading = None;
-        self.close_stream();
+        if !self.turn_active() {
+            self.close_stream();
+        }
         match result {
             Ok(response) => {
+                if response
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("com.subagent/historyTruncated"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    self.notice(
+                        NoticeLevel::Warning,
+                        "Earlier messages are unavailable in this replay.",
+                    );
+                }
                 if let Some(modes) = response.modes {
                     self.set_modes(modes);
                 }
@@ -615,6 +665,11 @@ impl Session {
     fn update(&mut self, update: acp::SessionUpdate) {
         match update {
             acp::SessionUpdate::UserMessageChunk(chunk) => self.user_chunk(chunk),
+            // A subagent's text is its own working; its result is the
+            // content of the call that started it.
+            acp::SessionUpdate::AgentMessageChunk(chunk)
+            | acp::SessionUpdate::AgentThoughtChunk(chunk)
+                if self.subagents(chunk.meta.as_ref()) => {}
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
                 self.append(Voice::Agent, chunk.message_id, block_text(chunk.content));
             }
@@ -663,6 +718,12 @@ impl Session {
             // context, not part of the conversation. Others: unknown kinds.
             _ => {}
         }
+    }
+
+    /// Whether text belongs to a subagent whose call is shown.
+    fn subagents(&self, meta: Option<&acp::Meta>) -> bool {
+        let parent = tools::Claude::read(meta).parent;
+        self.subagent_block(parent.as_ref()).is_some()
     }
 
     /// Shows a user message, unless it is this turn's own one coming back.
@@ -774,23 +835,29 @@ impl Session {
     fn tool_call(&mut self, call: acp::ToolCall) {
         self.close_stream();
         let id = call.tool_call_id.clone();
+        let claude = tools::Claude::read(call.meta.as_ref());
         let mut slot = match self.tools.remove(&id) {
             Some(slot) if !self.is_reused(&slot) => slot,
-            _ => self.new_tool(&id),
+            _ => self.new_tool(&id, claude.parent.as_ref()),
         };
-        self.change_tool(slot.index, |tool| tools::merge_call(tool, &mut slot, call));
+        self.change_tool(&slot.clone(), |tool| {
+            let subagent = claude.subagent && !std::mem::replace(&mut tool.subagent, true);
+            tools::merge_call(tool, &mut slot, call) || subagent
+        });
         self.tools.insert(id, slot);
     }
 
     fn tool_update(&mut self, update: acp::ToolCallUpdate) {
         self.close_stream();
         let id = update.tool_call_id;
+        let claude = tools::Claude::read(update.meta.as_ref());
         let mut slot = match self.tools.remove(&id) {
             Some(slot) => slot,
-            None => self.new_tool(&id),
+            None => self.new_tool(&id, claude.parent.as_ref()),
         };
-        self.change_tool(slot.index, |tool| {
-            tools::merge_update(tool, &mut slot.titled, update.fields)
+        self.change_tool(&slot.clone(), |tool| {
+            let subagent = claude.subagent && !std::mem::replace(&mut tool.subagent, true);
+            tools::merge_update(tool, &mut slot.titled, update.fields) || subagent
         });
         self.tools.insert(id, slot);
     }
@@ -803,19 +870,48 @@ impl Session {
                 BlockKind::Tool(tool) if tools::is_finished(tool.status))
     }
 
-    fn new_tool(&mut self, id: &acp::ToolCallId) -> ToolSlot {
+    /// A new block, or a new call inside the shown call of the subagent
+    /// that made it.
+    fn new_tool(&mut self, id: &acp::ToolCallId, parent: Option<&acp::ToolCallId>) -> ToolSlot {
+        if let Some(index) = self.subagent_block(parent)
+            && let BlockKind::Tool(tool) = &mut self.blocks[index].kind
+        {
+            tool.children.push(tools::unknown(id));
+            return ToolSlot {
+                index,
+                announced: false,
+                titled: false,
+                child: Some(tool.children.len() - 1),
+            };
+        }
         ToolSlot {
             index: self.push(BlockKind::Tool(Box::new(tools::unknown(id)))),
             announced: false,
             titled: false,
+            child: None,
         }
     }
 
-    fn change_tool(&mut self, index: usize, change: impl FnOnce(&mut ToolCall) -> bool) {
-        let block = &mut self.blocks[index];
-        if let BlockKind::Tool(tool) = &mut block.kind
-            && change(tool)
-        {
+    /// The block of a shown call that is no subagent's call itself:
+    /// subagents do not nest further on screen.
+    fn subagent_block(&self, parent: Option<&acp::ToolCallId>) -> Option<usize> {
+        let slot = self.tools.get(parent?)?;
+        slot.child.is_none().then_some(slot.index)
+    }
+
+    fn change_tool(&mut self, slot: &ToolSlot, change: impl FnOnce(&mut ToolCall) -> bool) {
+        let block = &mut self.blocks[slot.index];
+        let BlockKind::Tool(tool) = &mut block.kind else {
+            return;
+        };
+        let tool = match slot.child {
+            Some(child) => match tool.children.get_mut(child) {
+                Some(child) => child,
+                None => return,
+            },
+            None => tool,
+        };
+        if change(tool) {
             block.rev += 1;
         }
     }
