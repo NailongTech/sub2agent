@@ -96,6 +96,8 @@ jobs:
 
   # The Rust client tests compare the port with Go on the same input.
   rust:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +121,8 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: tests
-        run: cargo test --locked
+        timeout-minutes: 35
+        run: cargo test --locked --no-fail-fast
 
   # The client runs on users' Macs and Windows machines: run its tests there
   # and install the npm packages the linux job built, byte for byte.
