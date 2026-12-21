@@ -233,7 +233,7 @@ fn clipboard(dir: &std::path::Path) -> String {
     format!(
         "{}:{}",
         bin.display(),
-        std::env::var("PATH").unwrap_or_default()
+        crate::harness::path_without_agents().to_string_lossy()
     )
 }
 

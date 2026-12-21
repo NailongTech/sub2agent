@@ -40,7 +40,7 @@ fn desktop(scenario: Value) -> (App, tempfile::TempDir) {
     let path = format!(
         "{}:{}",
         bin.display(),
-        std::env::var("PATH").unwrap_or_default()
+        crate::harness::path_without_agents().to_string_lossy()
     );
     let mut setup = Setup::new(scenario);
     setup.env = vec![

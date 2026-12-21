@@ -109,3 +109,33 @@ fn agent_is_hidden_without_other_agents() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!app.text().contains("/agent"), "{}", app.text());
 }
+
+/// A client killed outright must not leave its Host relay behind: the relay
+/// would keep the session attached, and the Host would never stop or idle.
+#[test]
+fn a_killed_client_leaves_no_session_attached() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir).start_in(dir);
+    app.see("Mock Fast");
+    switch(&mut app, "fresh");
+    app.send("next question");
+    app.see("Second here");
+    crate::harness::signal("KILL", app.pid());
+    assert!(!app.ended(), "sub-next exited on its own");
+    let start = std::time::Instant::now();
+    loop {
+        let output = Command::new(env!("CARGO_BIN_EXE_sub-next"))
+            .args(["host", "stop", "--config"])
+            .arg(app.dir.path().join("config/config.toml"))
+            .env("HOME", app.dir.path())
+            .env("XDG_RUNTIME_DIR", app.dir.path().join("run"))
+            .output()
+            .expect("sub-next host stop");
+        if output.status.success() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(start.elapsed().as_secs() < 10, "host stop: {text}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}

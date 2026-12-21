@@ -207,6 +207,8 @@ impl App {
         }
         command.env_remove("SUB2AGENT_SERVER");
         command.env_remove("SUB2AGENT_TOKEN");
+        // Never the agents of whoever runs the tests: `/agent` would list them.
+        command.env("PATH", path_without_agents());
         for (name, value) in env {
             command.env(name, value);
         }
@@ -390,6 +392,17 @@ impl Drop for App {
 
 fn settings(master: &dyn MasterPty) -> String {
     format!("{:?}", master.get_termios().expect("termios"))
+}
+
+/// The tests' PATH without the folders that hold an agent program.
+pub fn path_without_agents() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept = std::env::split_paths(&path).filter(|dir| {
+        ["claude", "claude-agent-acp", "codex"]
+            .iter()
+            .all(|agent| !dir.join(agent).exists())
+    });
+    std::env::join_paths(kept).expect("PATH")
 }
 
 pub fn signal(name: &str, pid: u32) {
