@@ -99,13 +99,16 @@ async fn edit(text: &str) -> Result<String, String> {
 
 #[cfg(unix)]
 async fn suspend() {
-    use rustix::process::{Signal, kill_current_process_group};
+    use rustix::process::{Signal, getpid, kill_process};
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut resumed) = signal(SignalKind::from_raw(rustix::process::Signal::CONT.as_raw()))
     else {
         return;
     };
-    if kill_current_process_group(Signal::TSTP).is_ok() {
+    // A newly forked agent can still be in our process group when the
+    // signal is sent, but already in its own by the time it stops. The
+    // shell's `fg` would then resume only us and leave the agent frozen.
+    if kill_process(getpid(), Signal::TSTP).is_ok() {
         // Without a shell to come back to, the stop is ignored.
         let _ = tokio::time::timeout(std::time::Duration::from_millis(300), resumed.recv()).await;
     }

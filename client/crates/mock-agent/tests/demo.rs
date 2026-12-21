@@ -100,6 +100,24 @@ async fn demo_keywords_drive_tools_plans_and_stop_reasons() {
         .await;
 }
 
+/// The demo streams thought and text chunks before it requests permission.
+/// Apply the per-message deadline to each update, then to the request for
+/// the announced edit. The whole connection still has its own deadline.
+async fn pending_edit(
+    conn: &mut common::Conn,
+    id: &acp::SessionId,
+) -> (Vec<acp::SessionUpdate>, common::PendingPermission) {
+    let updates = conn
+        .collect_until(|update| matches!(update, acp::SessionUpdate::ToolCall(_)))
+        .await;
+    let edit = tool_call(&updates, "_edit");
+    assert_eq!(edit.status, Pending);
+    let (request, responder) = conn.next_permission().await;
+    assert_eq!(request.session_id, *id);
+    assert_eq!(request.tool_call.tool_call_id, edit.tool_call_id);
+    (updates, (request, responder))
+}
+
 #[tokio::test]
 async fn demo_edit_asks_permission_unless_the_mode_accepts_edits() {
     let agent = MockAgent::new(None);
@@ -115,7 +133,7 @@ async fn demo_edit_asks_permission_unless_the_mode_accepts_edits() {
 
             // reject_once: the edit fails.
             let prompt = conn.send_prompt(&id, "edit it");
-            let (request, responder) = conn.next_permission().await;
+            let (mut updates, (request, responder)) = pending_edit(&mut conn, &id).await;
             assert!(request.tool_call.tool_call_id.0.ends_with("_edit"));
             let options: Vec<String> = request
                 .options
@@ -125,7 +143,7 @@ async fn demo_edit_asks_permission_unless_the_mode_accepts_edits() {
             assert_eq!(options, vec!["allow_once", "allow_always", "reject_once"]);
             responder.respond(select("reject_once"))?;
             assert_eq!(prompt.await?.stop_reason, acp::StopReason::EndTurn);
-            let updates = conn.drain();
+            updates.extend(conn.drain());
             let edit = tool_call(&updates, "_edit");
             assert_eq!(edit.kind, acp::ToolKind::Edit);
             assert!(
@@ -141,10 +159,10 @@ async fn demo_edit_asks_permission_unless_the_mode_accepts_edits() {
 
             // allow_once: the edit is applied.
             let prompt = conn.send_prompt(&id, "edit it");
-            let (_request, responder) = conn.next_permission().await;
+            let (mut updates, (_request, responder)) = pending_edit(&mut conn, &id).await;
             responder.respond(select("allow_once"))?;
-            prompt.await?;
-            let updates = conn.drain();
+            assert_eq!(prompt.await?.stop_reason, acp::StopReason::EndTurn);
+            updates.extend(conn.drain());
             assert_eq!(
                 statuses_of(&updates, "_edit"),
                 vec![Some(Pending), Some(InProgress), Some(Completed)]
