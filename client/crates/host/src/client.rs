@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::VERSION;
 use crate::host::{
     EXT_AGENTS, EXT_BACKGROUND, EXT_RENAME, EXT_SESSION, EXT_STOP, Host, META_AGENT_ID,
-    METHOD_AGENT_LIST, METHOD_DETACH, METHOD_STATUS,
+    META_STATUS, METHOD_AGENT_LIST, METHOD_ATTACH, METHOD_DETACH, METHOD_STATUS, METHOD_STOP,
 };
 use crate::ipc::{self, IpcError};
 use crate::paths::Paths;
@@ -59,6 +59,8 @@ pub enum ClientError {
     Closed,
     #[error("no answer to {0}")]
     Timeout(String),
+    #[error("{0}")]
+    State(&'static str),
 }
 
 impl ClientError {
@@ -215,6 +217,7 @@ pub struct HostClient {
     stream: Stream,
     next_id: i64,
     inbox: VecDeque<Value>,
+    can_stop: bool,
 }
 
 impl HostClient {
@@ -224,10 +227,11 @@ impl HostClient {
             stream: Stream::open(target, agent)?,
             next_id: 0,
             inbox: VecDeque::new(),
+            can_stop: false,
         };
         let v1 = json!({ "version": 1 });
         let meta = json!({ EXT_AGENTS: v1, EXT_SESSION: v1, EXT_BACKGROUND: v1, EXT_STOP: v1, EXT_RENAME: v1 });
-        client.call(
+        let init = client.call(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -235,6 +239,8 @@ impl HostClient {
                 "clientInfo": { "name": "sub", "version": VERSION },
             }),
         )?;
+        let meta = &init["agentCapabilities"]["_meta"];
+        client.can_stop = meta[EXT_SESSION]["version"] == 1 && meta[EXT_STOP]["version"] == 1;
         Ok(client)
     }
 
@@ -333,6 +339,53 @@ impl HostClient {
     /// The session's status: runtime, activity, attachments, generation...
     pub fn status(&mut self, id: &str) -> Result<Value, ClientError> {
         self.call(METHOD_STATUS, json!({ "sessionId": id }))
+    }
+
+    /// Stop exactly one live turn from a short-lived control connection.
+    /// Never use session/load here: a stop must not launch a new runtime.
+    /// Dropping this client releases the temporary attachment without
+    /// responding to any permissions or forms in its inbox.
+    pub fn stop_turn(mut self, cwd: &Path, id: &str) -> Result<u64, ClientError> {
+        use ClientError::State;
+        if !self.can_stop {
+            return Err(State("This Local Host cannot stop an individual task"));
+        }
+        let row = self
+            .list(Some(cwd))?
+            .into_iter()
+            .find(|row| row["sessionId"] == id && row["cwd"].as_str() == cwd.to_str())
+            .ok_or(State("No matching session ID in this folder"))?;
+        let generation = row["_meta"][META_STATUS]["generation"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(State("That session is not live"))?;
+        let before = self.status(id)?;
+        if before["generation"] != generation || before["runtime"] != "live" {
+            return Err(State("The session changed. Check sub sessions"));
+        }
+        let task = before["activeTaskId"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(State("That session has no active turn"))?;
+        let joined = self.call(
+            METHOD_ATTACH,
+            json!({"sessionId": id, "generation": generation}),
+        )?;
+        if joined["generation"] != generation || joined["activeTaskId"] != task {
+            return Err(State("The active turn changed. Check sub sessions"));
+        }
+        let answer = self.call(
+            METHOD_STOP,
+            json!({
+                "sessionId": id, "generation": generation, "taskId": task,
+                "operationId": crate::host::random_id("stop-"),
+            }),
+        )?;
+        let unknown = State("Stop unconfirmed. Check sub sessions before retrying");
+        if answer["taskId"] != task || answer["disposition"] != "stopping" {
+            return Err(unknown);
+        }
+        answer["discarded"].as_u64().ok_or(unknown)
     }
 
     /// Leaves a session: it goes on for the other terminals, or ends when

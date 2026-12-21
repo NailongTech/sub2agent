@@ -695,6 +695,118 @@ fn opening_a_new_conversation_does_not_append_a_second_copy_of_the_input_history
     stop_host(app.dir.path());
 }
 
+fn project_command(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_sub-next"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("SUB2AGENT_CONFIG", config(dir))
+        .env_remove("SUB2AGENT_SERVER")
+        .env_remove("SUB2AGENT_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("project command")
+}
+
+#[test]
+fn stop_targets_one_background_turn_in_the_requested_workspace_without_answering_approvals() {
+    let dir = tempfile::tempdir().expect("project");
+    let (setup, _) = setup(dir.path());
+    let example = json!({"turns":[
+        {"match":"ask first","steps":[{"permission":{
+            "tool_call":{"toolCallId":"edit","title":"Wait for a human","kind":"edit"},
+            "on":{"allow_once":[{"text":"wrong approval"}],"reject_once":[{"text":"wrong refusal"}]}
+        }}]},
+        {"match":"other work","steps":[{"text":"Still working"},{"wait_for_cancel":true}]},
+        {"match":"","steps":[{"text":"Another round"}]}
+    ]});
+    std::fs::write(dir.path().join("host-scenario.json"), example.to_string()).expect("scenario");
+    std::fs::create_dir(dir.path().join("other")).expect("other workspace");
+    let absent = project_command(dir.path(), &["stop", "s_absent"]);
+    assert!(!absent.status.success());
+    assert!(
+        String::from_utf8_lossy(&absent.stderr).contains("no Local Host"),
+        "{absent:?}"
+    );
+    assert!(!dir.path().join("config/host/host.log").exists());
+    let mut other = Setup::new(Value::Null);
+    other.env.clone_from(&setup.env);
+    let mut app = setup.args(&["--agent", "local:mock"]).start_bare(dir);
+    app.see("Mock Fast");
+    app.send("ask first");
+    app.question("Wait for a human");
+    app.keys(&crate::CTRL_D.repeat(2));
+    app.see("Continue in background");
+    app.keys("background\r");
+    assert!(app.ended());
+    let mut app = {
+        let dir = app.take_dir();
+        other.args(&["--agent", "local:mock"]).start_bare(dir)
+    };
+    app.see("Mock Fast");
+    app.send("other work");
+    app.see("Still working");
+    let dir = app.dir.path();
+    let sessions = || {
+        let out = project_command(dir, &["sessions", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Vec<Value>>(&out.stdout).expect("session rows")
+    };
+    let first = sessions()
+        .into_iter()
+        .find(|row| row["title"] == "ask first")
+        .expect("first");
+    let id = first["session_id"].as_str().expect("id");
+    assert_eq!(first["status"], "waiting");
+    assert_eq!(first["background"], true);
+    for args in [
+        vec!["stop", id, "-C", "other"],
+        vec!["stop", "ask first"],
+        vec!["stop", &id[..8]],
+    ] {
+        let out = project_command(dir, &args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+    }
+    assert!(sessions().iter().any(|row| row["status"] == "waiting"));
+    let result = project_command(dir, &["stop", id]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Stopping"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = sessions();
+        assert!(
+            rows.iter()
+                .any(|r| r["title"] == "other work" && r["status"] == "running"),
+            "{rows:?}"
+        );
+        if rows.iter().any(|r| {
+            r["session_id"] == id
+                && r["background"] == false
+                && r["status"] != "waiting"
+                && r["status"] != "running"
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!project_command(dir, &["stop", id]).status.success());
+    app.keys(crate::ESC);
+    app.gone("esc to interrupt");
+    app.send("/attach");
+    app.see("ask first");
+    app.keys("\r");
+    app.see("❯ ask first");
+    assert!(!app.text().contains("wrong"), "{}", app.text());
+    app.send("follow up");
+    app.see("Another round");
+    app.gone("esc to interrupt");
+    app.send("/exit");
+    assert!(app.ended());
+    stop_host(app.dir.path());
+}
+
 /// The user may open the session list while a clipboard program still has
 /// the image. The eventual result must stay in the originating draft.
 #[cfg(target_os = "linux")]

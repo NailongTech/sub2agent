@@ -53,11 +53,12 @@ pub fn has_turn(info: &acp::SessionInfo) -> bool {
     })
 }
 
-pub fn state(info: &acp::SessionInfo) -> String {
+/// Stable activity for machine-readable output, separate from placement.
+pub fn state_label(info: &acp::SessionInfo) -> &'static str {
     let Some(s) = status(info) else {
-        return String::new();
+        return "";
     };
-    let label = match s["runtime"].as_str() {
+    match s["runtime"].as_str() {
         Some("starting") => "starting",
         Some("live") => match s["activity"].as_str() {
             Some("running") => "running",
@@ -70,7 +71,11 @@ pub fn state(info: &acp::SessionInfo) -> String {
             Some("interrupted" | "cancelled") => "interrupted",
             _ => "history",
         },
-    };
+    }
+}
+
+pub fn state(info: &acp::SessionInfo) -> String {
+    let label = state_label(info);
     if background(info) {
         format!("{label}, in background")
     } else {

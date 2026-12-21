@@ -176,3 +176,34 @@ fn session_list_selects_the_requested_workspace_and_config() {
     assert!(!other.status.success());
     assert!(String::from_utf8_lossy(&other.stderr).contains("this folder"));
 }
+
+#[test]
+fn parent_components_in_cwd_do_not_hide_the_existing_workspace() {
+    let project = Project::new();
+    std::fs::create_dir(project.0.path().join("nested")).unwrap();
+    let result: Value = serde_json::from_str(&project.ok(&[
+        "-C",
+        "nested",
+        "-p",
+        "first",
+        "--output-format",
+        "json",
+    ]))
+    .unwrap();
+    let id = &result["session_id"];
+    let dir = "nested/../nested";
+    let rows: Value =
+        serde_json::from_str(&project.ok(&["sessions", "-C", dir, "--json"])).unwrap();
+    assert_eq!(&rows[0]["session_id"], id, "{rows}");
+    let next: Value = serde_json::from_str(&project.ok(&[
+        "-C",
+        dir,
+        "-c",
+        "-p",
+        "second",
+        "--output-format",
+        "json",
+    ]))
+    .unwrap();
+    assert_eq!(&next["session_id"], id);
+}

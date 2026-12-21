@@ -52,8 +52,12 @@ impl Project {
             Some(dir) => std::path::absolute(dir)?,
             None => std::env::current_dir()?,
         };
-        anyhow::ensure!(cwd.is_dir(), "Not a directory: {}", cwd.display());
-        Ok(cwd)
+        // The Host returns this exact spelling in session/list. Comparing
+        // it to an uncleaned -C path would hide the matching sessions.
+        let path = cwd.to_str().context("workspace path must be UTF-8")?;
+        sub_host::workspace::workspace(path)
+            .map(Into::into)
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -133,11 +137,20 @@ pub async fn show(project: Project, json: bool) -> anyhow::Result<()> {
     with_config(&project)?;
     let rows = list(&project.folder()?, "").await?;
     if json {
-        let summaries:Vec<_>=rows.iter().map(|info| serde_json::json!({
-            "session_id":info.session_id, "agent":sessions::agent_id(info),
-            "title":info.title, "updated_at":info.updated_at, "status":sessions::state(info),
-            "live":sessions::generation(info).is_some(), "background":sessions::background(info)
-        })).collect();
+        let summaries: Vec<_> = rows
+            .iter()
+            .map(|info| {
+                serde_json::json!({
+                    "session_id": info.session_id,
+                    "agent": sessions::agent_id(info),
+                    "title": info.title,
+                    "updated_at": info.updated_at,
+                    "status": sessions::state_label(info),
+                    "live": sessions::generation(info).is_some(),
+                    "background": sessions::background(info),
+                })
+            })
+            .collect();
         writeln!(
             std::io::stdout().lock(),
             "{}",
@@ -161,6 +174,26 @@ pub async fn show(project: Project, json: bool) -> anyhow::Result<()> {
             text(info.title.as_deref().unwrap_or("Untitled"))
         )?;
     }
+    Ok(())
+}
+
+/// Contact only the existing Host of the selected configuration.
+pub async fn stop(project: Project, id: String) -> anyhow::Result<()> {
+    use sub_host::client::{HostClient, Target};
+    let config = std::path::absolute(crate::local::config_path(project.config.clone())?)?;
+    let target = Target::Local {
+        paths: sub_host::paths::Paths::for_config(&config)?,
+        config,
+        exe: None,
+    };
+    let cwd = project.folder()?;
+    let discarded =
+        tokio::task::spawn_blocking(move || HostClient::open(&target, "")?.stop_turn(&cwd, &id))
+            .await??;
+    writeln!(
+        std::io::stdout().lock(),
+        "Stopping the current turn. Queued messages discarded: {discarded}"
+    )?;
     Ok(())
 }
 

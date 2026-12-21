@@ -48,6 +48,12 @@ enum Command {
         #[command(flatten)]
         project: managed::Project,
     },
+    /// Stop this session's active turn for all terminals and discard its queue
+    Stop {
+        id: String,
+        #[command(flatten)]
+        project: managed::Project,
+    },
     /// Open a conversation by ID or title, or choose from the list
     Resume {
         id: Option<String>,
@@ -169,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
     let run = match command {
         Command::Ui(ui) => return managed::open(ui, false).await,
         Command::Sessions { project, json } => return managed::show(project, json).await,
+        Command::Stop { id, project } => return managed::stop(project, id).await,
         Command::Attach { id, project } => {
             return managed::open(managed::Ui::resume(project, Some(id)), true).await;
         }
