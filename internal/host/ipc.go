@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yama-lei/sub2agent/internal/acp"
+	"github.com/yama-lei/sub2agent/internal/config"
 )
 
 // ProtocolVersion is the IPC hello's version; a peer of another version is
@@ -57,6 +58,10 @@ func PathsFor(configPath string) (Paths, error) {
 	if err != nil {
 		return Paths{}, err
 	}
+	state, err := config.ClientStateDir(abs)
+	if err != nil {
+		return Paths{}, err
+	}
 	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
 	name := hex.EncodeToString(sum[:8])
 	run, err := runDir()
@@ -67,7 +72,7 @@ func PathsFor(configPath string) (Paths, error) {
 		RunDir: run,
 		Socket: filepath.Join(run, name+".sock"),
 		Lock:   filepath.Join(run, name+".lock"),
-		State:  filepath.Join(filepath.Dir(abs), "host"),
+		State:  filepath.Join(state, "host"),
 	}
 	if len(p.Socket) > maxSocketPath {
 		return Paths{}, fmt.Errorf("Local Host socket path %s is longer than %d bytes: set XDG_RUNTIME_DIR to a shorter directory", p.Socket, maxSocketPath)

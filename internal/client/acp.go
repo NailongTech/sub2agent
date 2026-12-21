@@ -29,7 +29,7 @@ type ACPOptions struct {
 	In    io.Reader
 	Out   io.Writer
 	Log   io.Writer // diagnostics; never Out, which belongs to the protocol
-	// ConfigPath names the config file in setup and connection hints.
+	// ConfigPath identifies the settings and state protected from remote tools.
 	ConfigPath string
 	// Reload reads the config again after a sign-in in another process
 	// (the terminal login an ACP client runs). Nil re-reads ConfigPath.
@@ -196,6 +196,10 @@ func (tn *tunnel) sendACP(raw []byte) {
 // dialTunnel connects, says hello and reads the welcome. The status is
 // the HTTP status of a refused upgrade (401: the key was refused).
 func dialTunnel(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) (*tunnel, int, error) {
+	policy, err := cfg.Policy.ProtectClientState(opts.ConfigPath)
+	if err != nil {
+		return nil, 0, err
+	}
 	hdr := http.Header{}
 	if cfg.Token != "" {
 		hdr.Set("Authorization", "Bearer "+cfg.Token)
@@ -212,7 +216,7 @@ func dialTunnel(ctx context.Context, cfg config.ClientConfig, opts ACPOptions) (
 		}
 		return nil, status, explainDial(err, sessionURL, status, opts.ConfigPath)
 	}
-	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, cfg.Policy)
+	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, policy)
 	tn := &tunnel{ctx: ctx, cfg: cfg, opts: opts, conn: conn, rt: rt}
 	fail := func(err error) (*tunnel, int, error) {
 		rt.KillBackgroundJobs()

@@ -395,3 +395,70 @@ fn vim_keys_edit_the_draft_and_stay_on_after_a_restart() {
     let app = App::mock_in(dir, Value::Null, &[]);
     app.see("-- INSERT --");
 }
+
+#[test]
+fn sibling_configs_do_not_mix_tui_history_or_palette() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = dir.path().join("config");
+    let first = config.join("work.toml").display().to_string();
+    let second = config.join("home.toml").display().to_string();
+
+    // Old releases kept a shared history and UI state here. Leave it for
+    // config.toml and never guess which custom profile wrote it.
+    let original = [
+        (
+            config.join("tui/history.jsonl"),
+            r#"{"text":"old","cwd":"/"}"#,
+        ),
+        (config.join("tui/ui.json"), r#"{"vim":true}"#),
+        (
+            dir.path().join("state/sub2agent/tui.json"),
+            r#"{"theme":"none"}"#,
+        ),
+    ];
+    for (file, content) in &original {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("create");
+        std::fs::write(file, content).expect("seed");
+    }
+
+    let mut app = App::mock_in(dir, Value::Null, &[("SUB2AGENT_CONFIG", first.clone())]);
+    app.see("Mock Fast");
+    app.gone("-- INSERT --");
+    app.send("/theme");
+    app.see("Dark ✔");
+    app.keys("\x1b[B\r");
+    app.see("Theme: Light");
+    app.send("/vim");
+    app.see("-- INSERT --");
+    app.send("first profile message");
+    app.see("You said: first profile message");
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+
+    let mut app = App::mock_in(app.take_dir(), Value::Null, &[("SUB2AGENT_CONFIG", second)]);
+    app.see("Mock Fast");
+    app.gone("-- INSERT --");
+    app.send("/theme");
+    app.see("Dark ✔");
+    app.keys(ESC);
+    app.send("second profile message");
+    app.see("You said: second profile message");
+    app.keys(CTRL_C);
+    app.keys(CTRL_C);
+    assert!(app.ended());
+
+    let mut app = App::mock_in(app.take_dir(), Value::Null, &[("SUB2AGENT_CONFIG", first)]);
+    app.see("-- INSERT --");
+    app.see("Mock Fast");
+    app.keys(UP);
+    app.until("first profile history", |s| {
+        cursor_row(s) == "❯ first profile message"
+    });
+    app.keys(CTRL_U);
+    app.send("/theme");
+    app.see("Light ✔");
+    for (file, content) in original {
+        assert_eq!(std::fs::read_to_string(file).expect("untouched"), content);
+    }
+}

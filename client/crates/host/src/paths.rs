@@ -33,9 +33,12 @@ impl Paths {
     /// the user's.
     pub fn in_run_dir(config: &Path, run_dir: PathBuf) -> io::Result<Self> {
         let abs = sub_gate::clean_path(&std::path::absolute(config)?);
-        let sum = Sha256::digest(abs.to_string_lossy().as_bytes());
+        let text = abs.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "expected a UTF-8 config path")
+        })?;
+        let sum = Sha256::digest(text.as_bytes());
         let name: String = sum[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let state = abs.parent().unwrap_or(Path::new("/")).join("host");
+        let state = sub_wire::config::client_state_dir(&abs)?.join("host");
         let paths = Self {
             socket: run_dir.join(format!("{name}.sock")),
             lock: run_dir.join(format!("{name}.lock")),

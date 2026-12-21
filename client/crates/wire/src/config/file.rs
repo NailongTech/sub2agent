@@ -3,8 +3,35 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use super::{ClientConfig, ConfigError, read, write};
 use crate::secret::Secret;
+
+/// All sibling profile state goes under one root the tool gate can protect.
+pub const CUSTOM_STATE_DIR: &str = ".sub2agent-state";
+
+/// The Host and TUI use the same state root for a config. Keep the
+/// standard name's historical paths. No old record identifies which
+/// custom profile created it, so never import the shared files implicitly.
+pub fn client_state_dir(config: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(config)?;
+    let name = abs
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a UTF-8 config filename",
+            )
+        })?;
+    if name == "config.toml" {
+        return Ok(abs.with_file_name(""));
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let scope: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(abs.with_file_name(CUSTOM_STATE_DIR).join(scope))
+}
 
 /// `SUB2AGENT_CONFIG`, or `sub2agent/config.toml` in `XDG_CONFIG_HOME` or
 /// `~/.config`, on every platform. Without a home directory this is an error,

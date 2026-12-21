@@ -444,3 +444,19 @@ fn local_host_idles_out_after_its_socket_file_is_removed() {
     std::fs::remove_file(&f.paths.socket).expect("remove socket");
     wait_for("the idle Host to exit", || r.finished());
 }
+
+#[test]
+fn sibling_configs_never_share_a_session_index_or_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut used = std::collections::HashSet::new();
+    for name in ["config.toml", "work.toml", "home.toml", "工作.toml"] {
+        let p =
+            sub_host::paths::Paths::in_run_dir(&dir.path().join(name), "/tmp/run".into()).unwrap();
+        for path in [p.log(), p.index(), p.socket, p.lock] {
+            assert!(used.insert(path.clone()), "another profile uses {path:?}");
+        }
+        if name == "config.toml" {
+            assert_eq!(p.state, dir.path().join("host"));
+        }
+    }
+}

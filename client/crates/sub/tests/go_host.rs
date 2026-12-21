@@ -429,3 +429,55 @@ fn rust_client_names_a_go_host_of_another_version() {
     assert!(err.contains("sub host stop"), "{err}");
     env.stop(go, served);
 }
+
+/// Two config names can share a directory and workspace. The old shared
+/// file has no way to attribute a record to a particular config.
+#[test]
+fn sibling_configs_keep_their_index_across_go_and_rust_restarts() {
+    let Some(go) = go_client() else {
+        return;
+    };
+    let rust = Path::new(sub());
+    let mut env = Env::new();
+    let standard = env.config.clone();
+    let mut expected = std::collections::HashMap::new();
+    for name in ["work.toml", "本地.toml"] {
+        std::fs::copy(&standard, standard.with_file_name(name)).expect("profile");
+    }
+    for (name, exe) in [
+        ("config.toml", rust),
+        ("work.toml", go),
+        ("本地.toml", rust),
+        ("config.toml", go),
+        ("work.toml", rust),
+        ("本地.toml", go),
+    ] {
+        env.config = standard.with_file_name(name);
+        let serving = env.host(exe);
+        let mut client = env.acp(rust);
+        client.init();
+        let list = client.ok("session/list", json!({"cwd":env.ws}));
+        let ids: Vec<_> = list["sessions"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|row| row["sessionId"].clone())
+            .collect();
+        if let Some(id) = expected.get(name) {
+            assert_eq!(
+                ids.as_slice(),
+                std::slice::from_ref(id),
+                "wrong session for {name}"
+            );
+        } else {
+            assert!(ids.is_empty(), "foreign session in {name}: {ids:?}");
+            let created = client.ok("session/new", json!({"cwd":env.ws,"mcpServers":[]}));
+            let id = created["sessionId"].as_str().expect("id");
+            client.prompt(id, name);
+            client.ok("session/close", json!({"sessionId":id}));
+            expected.insert(name, created["sessionId"].clone());
+        }
+        client.close();
+        env.stop(exe, serving);
+    }
+}

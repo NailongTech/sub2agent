@@ -44,6 +44,10 @@ pub fn no_color() -> bool {
 }
 
 fn file() -> Option<PathBuf> {
+    let config = sub_wire::config::default_client_path().ok()?;
+    if config.file_name()? != "config.toml" {
+        return Some(crate::history::state_dir()?.join("theme.json"));
+    }
     let state = std::env::var_os("XDG_STATE_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)

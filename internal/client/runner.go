@@ -38,7 +38,7 @@ type RunOptions struct {
 	In       io.Reader
 	Out      io.Writer
 	Notices  io.Writer // where session notices go once the terminal is restored; nil means stderr
-	// ConfigPath names the config file in setup and connection hints.
+	// ConfigPath identifies the settings and state protected from remote tools.
 	ConfigPath string
 }
 
@@ -94,7 +94,11 @@ func Run(ctx context.Context, cfg config.ClientConfig, opts RunOptions) (int, er
 		}
 	}()
 
-	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, cfg.Policy)
+	policy, err := cfg.Policy.ProtectClientState(opts.ConfigPath)
+	if err != nil {
+		return 1, err
+	}
+	rt := tools.NewRuntime(opts.Cwd, opts.Agent, cfg.Tools.Profile, policy)
 	defer rt.KillBackgroundJobs()
 
 	syncBundle, _ := tools.CollectProjectSync(opts.Cwd, opts.Agent, cfg.Project, rt.Denied)

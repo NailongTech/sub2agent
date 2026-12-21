@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::attach::{Paste, without_images};
+use sub_wire::privacy::likely_secret;
 
 /// Beyond this size the older half goes.
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -49,8 +50,11 @@ pub fn now() -> u64 {
 /// The folder for what this interface remembers, beside the configuration.
 pub fn state_dir() -> Option<PathBuf> {
     let config = sub_wire::config::default_client_path().ok()?;
-    let config = std::path::absolute(config).ok()?;
-    Some(config.parent()?.join("tui"))
+    Some(
+        sub_wire::config::client_state_dir(&config)
+            .ok()?
+            .join("tui"),
+    )
 }
 
 /// Opens a file in the state folder that only its owner can read.
@@ -90,6 +94,11 @@ pub fn load(path: &Path) -> Vec<Entry> {
 }
 
 pub fn append(path: &Path, entry: &Entry) -> io::Result<()> {
+    // Skip the whole entry. A collapsed paste is serialized separately
+    // and can contain material absent from the visible prompt.
+    if likely_secret(&entry.text) || entry.pastes.iter().any(|p| likely_secret(&p.text)) {
+        return Ok(());
+    }
     let mut entry = entry.clone();
     // An image cannot be sent again by a later program.
     entry.text = without_images(&entry.text);
@@ -123,6 +132,36 @@ fn trim(file: &mut File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_in_prompts_commands_and_collapsed_pastes_never_reach_disk() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.jsonl");
+        let entry = |text: &str| Entry::new(Path::new("/w"), text.into(), Vec::new());
+        append(&path, &entry("ordinary question")).expect("save");
+        for private in [
+            "review this\nAuthorization: Bearer private-value",
+            "!sub init --token private-value",
+            "check https://user:private-value@example.com/",
+            "GITHUB_TOKEN=private-value",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-value",
+            "密码：private-value",
+            "sub_k_private-value",
+            "sk-ant-private-value",
+        ] {
+            append(&path, &entry(private)).expect("skip");
+        }
+        let mut pasted = entry("inspect [Pasted text #2]");
+        pasted.pastes.push(Paste {
+            number: 2,
+            text: "first line\nAPI_KEY=private-value".into(),
+        });
+        append(&path, &pasted).expect("skip paste");
+        let saved = std::fs::read_to_string(&path).expect("history");
+        assert!(saved.contains("ordinary question"));
+        assert!(!saved.contains("private-value"));
+        assert_eq!(saved.lines().count(), 1);
+    }
 
     #[test]
     fn entries_survive_and_a_big_file_loses_its_older_half() {

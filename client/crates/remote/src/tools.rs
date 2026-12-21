@@ -24,6 +24,10 @@ impl Tools {
         if let Some(path) = &options.config_path {
             let path = std::path::absolute(path).map_err(|e| Error::Setup(e.to_string()))?;
             for private in [
+                path.with_file_name("config.toml"),
+                path.with_file_name(sub_wire::config::CUSTOM_STATE_DIR),
+                path.with_file_name("tui").join("history.jsonl"),
+                path.with_file_name("tui").join("ui.json"),
                 path.with_file_name("host").join("sessions.json"),
                 path.with_file_name("host").join("host.log"),
                 path,
@@ -127,14 +131,32 @@ mod tests {
         options.home = Some(root.into());
         options.config_path = Some(root.join("custom.toml"));
         let tools = Tools::new(&ClientConfig::default(), &options).unwrap();
-        std::fs::create_dir_all(root.join("host")).unwrap();
-        for path in ["custom.toml", "host/sessions.json", "host/host.log"] {
+        for path in [
+            "custom.toml",
+            "config.toml",
+            "host/sessions.json",
+            "host/host.log",
+            "tui/history.jsonl",
+            "tui/ui.json",
+            ".sub2agent-state/others/host/sessions.json",
+            ".sub2agent-state/others/tui/history.jsonl",
+            "main.rs",
+        ] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             std::fs::write(root.join(path), "fixture").unwrap();
-            let gate = tools.runtime.gate();
-            assert!(gate.check_read(path).is_err(), "{path}");
-            assert!(gate.check_write(path).is_err(), "{path}");
+            for name in ["Read", "Write"] {
+                let call = ToolCall {
+                    call_id: "test".into(),
+                    name: name.into(),
+                    arguments: json!({"file_path":path,"content":"new"}),
+                };
+                let result = tools.execute(call, &Cancel::default()).unwrap();
+                assert_eq!(
+                    result.is_error,
+                    path != "main.rs",
+                    "{name} {path}: {result:?}"
+                );
+            }
         }
-        std::fs::write(root.join("main.rs"), "fixture").unwrap();
-        assert!(tools.runtime.gate().check_read("main.rs").is_ok());
     }
 }
