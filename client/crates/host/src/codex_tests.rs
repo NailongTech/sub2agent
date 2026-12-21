@@ -351,3 +351,35 @@ fn codex_late_replies_are_dropped() {
         "a late turn/start error answered the prompt twice"
     );
 }
+
+#[test]
+fn codex_final_message_without_deltas_is_emitted_once() {
+    let mut r = Rig::new();
+    r.client(prompt(1, "hi"));
+    r.answer(&r.last_agent(), json!({"turn":{"id":"t1"}}));
+    let delta = |item: &str, part: &str| {
+        json!({ "method": "item/agentMessage/delta",
+            "params": { "threadId": "th1", "turnId": "t1", "itemId": item, "delta": part } })
+    };
+    let item = |method: &str, turn: &str, id: &str, body: &str| {
+        json!({ "method": method, "params": { "threadId": "th1", "turnId": turn,
+            "item": { "type": "agentMessage", "id": id, "text": body } } })
+    };
+    r.agent(delta("a", "你"));
+    r.agent(item("item/completed", "old", "b", "stale"));
+    r.agent(item("item/started", "t1", "b", "done"));
+    r.agent(item("item/completed", "t1", "a", "你好"));
+    r.agent(item("item/completed", "t1", "b", "done"));
+    r.agent(item("item/completed", "t1", "b", "done"));
+    r.agent(delta("b", "late"));
+    r.agent(delta("c", "!"));
+    r.agent(item("item/completed", "t1", "c", "!"));
+    r.agent(delta("d", "x"));
+    r.agent(item("item/completed", "t1", "d", "different"));
+    let chunks: Vec<_> = r
+        .to_client
+        .iter()
+        .map(|msg| msg["params"]["update"]["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(chunks, ["你", "好", "done", "!", "x"]);
+}

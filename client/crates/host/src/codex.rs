@@ -36,6 +36,35 @@ struct Turn {
     /// Empty until codex names the turn.
     id: String,
     cancel: bool,
+    /// Streamed text per agent message. None once the item has completed.
+    messages: HashMap<String, Option<String>>,
+}
+
+impl Turn {
+    /// Codex may deliver some or all of a message only at item/completed.
+    /// ACP chunks are append-only. Add only a verified continuation.
+    fn message_chunk<'a>(&mut self, params: &'a Value, done: bool) -> Option<&'a str> {
+        let (item, body) = if done {
+            (text(params, "/item/id"), text(params, "/item/text"))
+        } else {
+            (text(params, "/itemId"), text(params, "/delta"))
+        };
+        if item.is_empty() || (!self.id.is_empty() && self.id != text(params, "/turnId")) {
+            return None;
+        }
+        let prefix = self
+            .messages
+            .entry(item.into())
+            .or_insert_with(|| Some(String::new()));
+        if done {
+            return body.strip_prefix(&prefix.take()?);
+        }
+        let prefix = prefix.as_mut()?;
+        if prefix.len() < crate::jsonrpc::MAX_MESSAGE_BYTES {
+            prefix.push_str(body);
+        }
+        Some(body)
+    }
 }
 
 /// A question of codex that waits for the user.
@@ -168,6 +197,7 @@ impl CodexBridge {
                         prompt: id,
                         id: String::new(),
                         cancel: false,
+                        messages: HashMap::new(),
                     };
                     self.turns.insert(session, turn);
                 }
@@ -403,14 +433,26 @@ impl CodexBridge {
         if thread.is_empty() {
             return;
         }
-        let chunk = |kind: &str| {
-            let content = json!({ "type": "text", "text": text(&p, "/delta") });
+        let chunk = |kind: &str, body: &str| {
+            let content = json!({ "type": "text", "text": body });
             json!({ "sessionUpdate": kind, "content": content })
         };
+        let completed_message =
+            msg.method == "item/completed" && text(&p, "/item/type") == "agentMessage";
+        if completed_message || msg.method == "item/agentMessage/delta" {
+            if let Some(body) = self
+                .turns
+                .get_mut(thread)
+                .and_then(|turn| turn.message_chunk(&p, completed_message))
+                .filter(|s| !s.is_empty())
+            {
+                out.update(thread, chunk("agent_message_chunk", body));
+            }
+            return;
+        }
         match msg.method.as_str() {
-            "item/agentMessage/delta" => out.update(thread, chunk("agent_message_chunk")),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                out.update(thread, chunk("agent_thought_chunk"));
+                out.update(thread, chunk("agent_thought_chunk", text(&p, "/delta")));
             }
             "item/started" | "item/completed" => {
                 let done = msg.method == "item/completed";

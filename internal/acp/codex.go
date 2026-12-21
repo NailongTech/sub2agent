@@ -36,6 +36,7 @@ type codexTurn struct {
 	promptID json.RawMessage
 	turnID   string
 	cancel   bool
+	messages map[string]*strings.Builder // item -> streamed text, nil once complete
 }
 
 func (b *CodexBridge) init() {
@@ -168,19 +169,10 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			fail(&RPCError{Code: CodeInvalidRequest, Message: "a prompt is already running in this session"})
 			return
 		}
-		t := &codexTurn{promptID: m.ID}
+		t := &codexTurn{promptID: m.ID, messages: make(map[string]*strings.Builder)}
 		b.turns[p.SessionID] = t
 		b.mu.Unlock()
 		b.call("turn/start", map[string]any{"threadId": p.SessionID, "input": input}, func(r *Msg) {
-			if r.Error != nil {
-				b.mu.Lock()
-				if b.turns[p.SessionID] == t {
-					delete(b.turns, p.SessionID)
-				}
-				b.mu.Unlock()
-				fail(r.Error)
-				return
-			}
 			var res struct {
 				Turn struct {
 					ID string `json:"id"`
@@ -188,6 +180,16 @@ func (b *CodexBridge) FromClient(raw []byte) {
 			}
 			_ = json.Unmarshal(r.Result, &res)
 			b.mu.Lock()
+			if b.turns[p.SessionID] != t {
+				b.mu.Unlock()
+				return // turn/completed already answered this prompt
+			}
+			if r.Error != nil {
+				delete(b.turns, p.SessionID)
+				b.mu.Unlock()
+				fail(r.Error)
+				return
+			}
 			t.turnID = res.Turn.ID
 			interrupt := t.cancel && t.turnID != ""
 			b.mu.Unlock()
@@ -501,11 +503,43 @@ func codexRefusal(m *Msg) *Msg {
 	return ErrorResponse(m.ID, CodeMethodNotFound, "sub2agent: "+m.Method+" is not available")
 }
 
+// Codex can finish an agent message without streaming any or all of it.
+// ACP chunks are append-only, so only add a verified continuation and never
+// repeat an item, even if a delta arrives after item/completed.
+func (b *CodexBridge) messageChunk(thread, turn, item, text string, done bool) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.turns[thread]
+	if t == nil || (t.turnID != "" && turn != t.turnID) || item == "" {
+		return ""
+	}
+	prefix, seen := t.messages[item]
+	if !seen {
+		prefix = new(strings.Builder)
+		t.messages[item] = prefix
+	} else if prefix == nil {
+		return ""
+	}
+	if done {
+		t.messages[item] = nil
+		if rest, ok := strings.CutPrefix(text, prefix.String()); ok {
+			return rest
+		}
+		return ""
+	}
+	if prefix.Len() < MaxMessageBytes {
+		prefix.WriteString(text)
+	}
+	return text
+}
+
 func (b *CodexBridge) notification(m *Msg) {
 	var p struct {
-		ThreadID string          `json:"threadId"`
-		Delta    string          `json:"delta"`
-		Item     json.RawMessage `json:"item"`
+		ThreadID string    `json:"threadId"`
+		TurnID   string    `json:"turnId"`
+		ItemID   string    `json:"itemId"`
+		Delta    string    `json:"delta"`
+		Item     codexItem `json:"item"`
 		Turn     struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
@@ -521,13 +555,21 @@ func (b *CodexBridge) notification(m *Msg) {
 	if json.Unmarshal(m.Params, &p) != nil || p.ThreadID == "" {
 		return
 	}
+	emit := func(text string) {
+		if text != "" {
+			b.update(p.ThreadID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": text}})
+		}
+	}
 	switch m.Method {
 	case "item/agentMessage/delta":
-		b.update(p.ThreadID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": p.Delta}})
+		emit(b.messageChunk(p.ThreadID, p.TurnID, p.ItemID, p.Delta, false))
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 		b.update(p.ThreadID, map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]string{"type": "text", "text": p.Delta}})
 	case "item/started", "item/completed":
-		if u := codexToolUpdate(p.Item, m.Method == "item/completed"); u != nil {
+		done := m.Method == "item/completed"
+		if done && p.Item.Type == "agentMessage" {
+			emit(b.messageChunk(p.ThreadID, p.TurnID, p.Item.ID, p.Item.Text, true))
+		} else if u := codexToolUpdate(p.Item, done); u != nil {
 			b.update(p.ThreadID, u)
 		}
 	case "turn/plan/updated":
@@ -571,21 +613,23 @@ func (b *CodexBridge) notification(m *Msg) {
 	}
 }
 
+type codexItem struct {
+	Text      string          `json:"text"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	Status    string          `json:"status"`
+	Server    string          `json:"server"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+	Result    json.RawMessage `json:"result"`
+	Error     json.RawMessage `json:"error"`
+	Query     string          `json:"query"`
+	Command   string          `json:"command"`
+}
+
 // codexToolUpdate renders a tool-like thread item as an ACP tool call.
-func codexToolUpdate(raw json.RawMessage, done bool) map[string]any {
-	var it struct {
-		Type      string          `json:"type"`
-		ID        string          `json:"id"`
-		Status    string          `json:"status"`
-		Server    string          `json:"server"`
-		Tool      string          `json:"tool"`
-		Arguments json.RawMessage `json:"arguments"`
-		Result    json.RawMessage `json:"result"`
-		Error     json.RawMessage `json:"error"`
-		Query     string          `json:"query"`
-		Command   string          `json:"command"`
-	}
-	if json.Unmarshal(raw, &it) != nil || it.ID == "" {
+func codexToolUpdate(it codexItem, done bool) map[string]any {
+	if it.ID == "" {
 		return nil
 	}
 	var title, kind string

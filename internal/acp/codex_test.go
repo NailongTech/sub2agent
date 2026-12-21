@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -296,5 +297,54 @@ func TestLocalCodexHarnessApprovalAsksTheEditor(t *testing.T) {
 	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":` + string(ask.ID) + `,"result":{"outcome":{"outcome":"cancelled"}}}`))
 	if ans := r.lastAgent(t); !strings.Contains(string(ans.Result), `"decline"`) {
 		t.Fatalf("cancelled: codex got %s", ans.Result)
+	}
+}
+
+// Codex can deliver a complete answer as item/completed without a single
+// delta. The Rust client then printed an empty answer with a success status.
+func TestCodexFinalMessageWithoutDeltasIsEmittedOnce(t *testing.T) {
+	r := newCodexRig()
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"th1","prompt":[{"type":"text","text":"hi"}]}}`))
+	r.answer(r.lastAgent(t), `{"turn":{"id":"t1"}}`)
+	for _, line := range []string{
+		`{"method":"item/agentMessage/delta","params":{"threadId":"th1","turnId":"t1","itemId":"a","delta":"你"}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"old","item":{"type":"agentMessage","id":"b","text":"stale"}}}`,
+		`{"method":"item/started","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"b","text":"done"}}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"a","text":"你好"}}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"b","text":"done"}}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"b","text":"done"}}}`,
+		`{"method":"item/agentMessage/delta","params":{"threadId":"th1","turnId":"t1","itemId":"b","delta":"late"}}`,
+		`{"method":"item/agentMessage/delta","params":{"threadId":"th1","turnId":"t1","itemId":"c","delta":"!"}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"c","text":"!"}}}`,
+		`{"method":"item/agentMessage/delta","params":{"threadId":"th1","turnId":"t1","itemId":"d","delta":"x"}}`,
+		`{"method":"item/completed","params":{"threadId":"th1","turnId":"t1","item":{"type":"agentMessage","id":"d","text":"different"}}}`,
+	} {
+		r.b.FromAgent([]byte(line))
+	}
+	var got []string
+	for _, msg := range r.toClient {
+		var p struct {
+			Update struct{ Content struct{ Text string } }
+		}
+		if err := json.Unmarshal(msg.Params, &p); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, p.Update.Content.Text)
+	}
+	if !slices.Equal(got, []string{"你", "好", "done", "!", "x"}) {
+		t.Fatalf("chunks %q", got)
+	}
+}
+
+// Like the Rust translation, ignore a delayed turn/start response after a
+// terminal notification. The ACP prompt must have exactly one answer.
+func TestCodexLateTurnStartDoesNotAnswerAnEndedPrompt(t *testing.T) {
+	r := newCodexRig()
+	r.b.FromClient([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"th1","prompt":[{"type":"text","text":"hi"}]}}`))
+	turn := r.lastAgent(t)
+	r.b.FromAgent([]byte(`{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"t1","status":"failed","error":{"message":"boom"}}}}`))
+	r.b.FromAgent([]byte(`{"id":` + string(turn.ID) + `,"error":{"code":-1,"message":"late"}}`))
+	if len(r.toClient) != 1 || r.toClient[0].Error == nil || r.toClient[0].Error.Message != "boom" {
+		t.Fatalf("expected one terminal answer, got %+v", r.toClient)
 	}
 }
