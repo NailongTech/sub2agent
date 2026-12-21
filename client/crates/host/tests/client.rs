@@ -1,0 +1,105 @@
+//! The library API, against a Host on its socket and one in this process.
+
+// clippy.toml allows these in test functions only, not in their helpers.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::{Value, json};
+use sub_host::Index;
+use sub_host::client::{HostClient, Target};
+use sub_host::host::{Host, Options};
+
+fn reply_to_prompt(c: &mut HostClient) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "no answer to the prompt");
+        if let Some(v) = c.next(Duration::from_millis(100))
+            && v.get("method").is_none()
+        {
+            return v["result"].clone();
+        }
+    }
+}
+
+fn text(c: &mut HostClient) -> String {
+    let mut out = String::new();
+    while let Some(v) = c.next(Duration::from_millis(200)) {
+        out += v["params"]["update"]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+    }
+    out
+}
+
+fn exercise(a: &Target, b: &Target, ws: &Path) {
+    let mut one = HostClient::open(a, "").unwrap();
+    let agents = one.agents(ws).unwrap();
+    assert!(
+        agents
+            .iter()
+            .any(|x| x["id"] == "local:mock" && x["availability"]["available"] == true)
+    );
+    let id = one.new_session(ws, Some("local:mock")).unwrap();
+    one.prompt(&id, "hi").unwrap();
+    assert_eq!(reply_to_prompt(&mut one)["stopReason"], "end_turn");
+
+    let mut two = HostClient::open(b, "").unwrap();
+    let listed = two.list(Some(ws)).unwrap();
+    assert_eq!(listed[0]["sessionId"], json!(id));
+    two.attach(&id, ws).unwrap();
+    assert_eq!(two.status(&id).unwrap()["attachments"], 2);
+    assert!(text(&mut two).contains("echo:hi"), "history");
+
+    one.leave(&id).unwrap();
+    assert_eq!(
+        two.status(&id).unwrap()["runtime"],
+        "live",
+        "goes on for the other"
+    );
+    two.detach(&id).unwrap();
+    let e = two.status("s_nope").unwrap_err();
+    assert!(e.to_string().contains("unknown session"), "{e}");
+}
+
+#[test]
+fn library_api_through_the_socket() {
+    let f = Fixture::new();
+    let _r = Running::start(&f.paths, sub_host::VERSION, f.mock_config(echo()), fast());
+    let target = Target::Local {
+        paths: f.paths.clone(),
+        config: f.config.clone(),
+        exe: None,
+    };
+    exercise(&target, &target, Path::new(&f.ws));
+}
+
+#[test]
+fn library_api_in_process() {
+    let f = Fixture::new();
+    let cfg = f.mock_config(echo());
+    let index = Index::open(&f.paths.index()).unwrap();
+    let mut options = Options::new(sub_host::VERSION, Arc::new(move || Ok(cfg.clone())), index);
+    options.sources = vec![Arc::new(hermetic())];
+    let host = Host::new(options);
+    let target = Target::Embedded(host.clone());
+    exercise(&target, &target, Path::new(&f.ws));
+    host.shutdown();
+}
+
+#[test]
+fn library_api_reports_no_host_without_starting_one() {
+    let f = Fixture::new();
+    let target = Target::Local {
+        paths: f.paths.clone(),
+        config: f.config.clone(),
+        exe: None,
+    };
+    let e = HostClient::open(&target, "").err().expect("no Host");
+    assert!(e.to_string().contains("no Local Host is running"), "{e}");
+}

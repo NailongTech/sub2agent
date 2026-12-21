@@ -1,0 +1,337 @@
+//! The Host's local socket (spec §13.2): a hello line, then ACP. The wire
+//! is that of the Go client, so either can talk to the other's Host.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, SockAddr, Socket, Type};
+
+use crate::jsonrpc::read_line;
+use crate::paths::{Paths, check_run_dir, is_socket, private_run_dir};
+
+/// The hello's version; a peer of another is refused before any ACP.
+pub const PROTOCOL_VERSION: i64 = 1;
+/// The most a hello line may hold.
+pub const MAX_HELLO: usize = 64 << 10;
+
+/// The first line a client sends. `op` is `acp`, `ping` or `stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hello {
+    #[serde(rename = "sub2agentHost", default)]
+    pub proto: i64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub op: String,
+    /// The default agent of this connection's new sessions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+}
+
+/// The Host's answer to a hello.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HelloReply {
+    #[serde(rename = "sub2agentHost", default)]
+    pub proto: i64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub live: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IpcError {
+    #[error("a Local Host is already running for this config")]
+    Running,
+    #[error("no Local Host is running for this config")]
+    NotRunning,
+    #[error(
+        "Local Host {running} is running for this config, this sub is {mine}: run `sub host stop`, then retry"
+    )]
+    Version { running: String, mine: String },
+    #[error("{0}")]
+    Other(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// A Host's socket and the startup lock it holds for its life.
+pub struct Listener {
+    socket: Socket,
+    paths: Paths,
+    lock: Mutex<Option<File>>,
+}
+
+/// Claims the Host endpoint of `paths`. The startup lock serializes
+/// concurrent starts: the loser gets [`IpcError::Running`]. A socket left by
+/// a dead Host is removed only after it fails a liveness check under the
+/// lock.
+pub fn listen(paths: &Paths) -> Result<Listener, IpcError> {
+    private_run_dir(&paths.run_dir)?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options.open(&paths.lock)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(IpcError::Running),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    // From here on a failure drops `lock`, which releases it.
+    if let Ok(meta) = std::fs::symlink_metadata(&paths.socket) {
+        if meta.is_dir() || !is_socket(&meta) {
+            let why = format!(
+                "{} exists and is not a socket: remove it",
+                paths.socket.display()
+            );
+            return Err(IpcError::Other(why));
+        }
+        if ping(paths, Duration::from_millis(500)).is_ok() {
+            return Err(IpcError::Running);
+        }
+        std::fs::remove_file(&paths.socket)?;
+    }
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.bind(&SockAddr::unix(&paths.socket)?)?;
+    let listener = Listener {
+        socket,
+        paths: paths.clone(),
+        lock: Mutex::new(Some(lock)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+    listener.socket.listen(128)?;
+    Ok(listener)
+}
+
+impl Listener {
+    pub fn accept(&self) -> io::Result<Socket> {
+        Ok(self.socket.accept()?.0)
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Wakes a blocked [`accept`](Self::accept) by connecting to it.
+    pub fn wake(&self) {
+        if let Ok(addr) = SockAddr::unix(&self.paths.socket)
+            && let Ok(s) = Socket::new(Domain::UNIX, Type::STREAM, None)
+        {
+            let _ = s.connect_timeout(&addr, Duration::from_millis(500));
+        }
+    }
+
+    /// Removes the socket and releases the lock. Only the first call acts:
+    /// a later one must not remove a socket a newer Host has since made.
+    pub fn close(&self) {
+        let Some(lock) = self.lock.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        let _ = std::fs::remove_file(&self.paths.socket);
+        let _ = lock.unlock();
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A client's connection to a Host after the hello.
+pub struct Connection {
+    pub socket: Socket,
+    /// Holds what the Host sent after its hello reply.
+    pub reader: BufReader<Socket>,
+    pub reply: HelloReply,
+}
+
+/// Writes one line as JSON.
+pub fn write_json<T: Serialize>(socket: &Socket, value: &T) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
+    line.push(b'\n');
+    (&*socket).write_all(&line)
+}
+
+/// Connects and exchanges the hello.
+pub fn dial(paths: &Paths, mut hello: Hello, timeout: Duration) -> Result<Connection, IpcError> {
+    check_run_dir(&paths.run_dir)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    let addr = SockAddr::unix(&paths.socket)?;
+    if socket.connect_timeout(&addr, timeout).is_err() {
+        return Err(IpcError::NotRunning);
+    }
+    hello.proto = PROTOCOL_VERSION;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    write_json(&socket, &hello)?;
+    let mut reader = BufReader::with_capacity(MAX_HELLO, socket.try_clone()?);
+    let line = match read_line(&mut reader, MAX_HELLO) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Err(IpcError::Other("Local Host hello: EOF".into())),
+        Err(e) => return Err(IpcError::Other(format!("Local Host hello: {e}"))),
+    };
+    let reply = serde_json::from_slice::<HelloReply>(&line)
+        .ok()
+        .filter(|r| r.proto != 0)
+        .ok_or_else(|| IpcError::Other("Local Host sent a bad hello".into()))?;
+    socket.set_read_timeout(None)?;
+    socket.set_write_timeout(None)?;
+    Ok(Connection {
+        socket,
+        reader,
+        reply,
+    })
+}
+
+fn simple(paths: &Paths, op: &str, timeout: Duration) -> Result<HelloReply, IpcError> {
+    let hello = Hello {
+        op: op.into(),
+        ..Hello::default()
+    };
+    let reply = dial(paths, hello, timeout)?.reply;
+    if !reply.ok {
+        return Err(IpcError::Other(reply.error));
+    }
+    Ok(reply)
+}
+
+/// Checks that a Host answers; the reply has its version.
+pub fn ping(paths: &Paths, timeout: Duration) -> Result<HelloReply, IpcError> {
+    simple(paths, "ping", timeout)
+}
+
+/// Asks the Host to exit; it refuses while sessions are live.
+pub fn stop(paths: &Paths) -> Result<HelloReply, IpcError> {
+    simple(paths, "stop", Duration::from_secs(5))
+}
+
+/// Opens an ACP connection to the Host of `paths`, starting one with
+/// `start` when none answers. Concurrent callers converge on one Host.
+pub fn connect(
+    paths: &Paths,
+    version: &str,
+    agent: &str,
+    start: Option<&dyn Fn() -> io::Result<()>>,
+) -> Result<Connection, IpcError> {
+    let attempt = || {
+        let hello = Hello {
+            version: version.into(),
+            op: "acp".into(),
+            agent: agent.into(),
+            ..Hello::default()
+        };
+        let conn = dial(paths, hello, Duration::from_secs(5))?;
+        let reply = &conn.reply;
+        if !reply.ok {
+            if reply.proto != PROTOCOL_VERSION || reply.version != version {
+                return Err(IpcError::Version {
+                    running: reply.version.clone(),
+                    mine: version.into(),
+                });
+            }
+            return Err(IpcError::Other(format!("Local Host: {}", reply.error)));
+        }
+        Ok(conn)
+    };
+    let first = attempt();
+    let Some(start) = start.filter(|_| matches!(first, Err(IpcError::NotRunning))) else {
+        return first;
+    };
+    start().map_err(|e| IpcError::Other(format!("start Local Host: {e}")))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let next = attempt();
+        if !matches!(next, Err(IpcError::NotRunning)) || Instant::now() > deadline {
+            return next;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs `exe args...` as an auto-started Host that outlives this process,
+/// logging to the Host's log. On Unix the Host makes itself a session
+/// leader (see [`detach_self`]).
+pub fn start_detached(paths: &Paths, exe: &Path, args: &[&str]) -> io::Result<()> {
+    crate::private::create_dir(&paths.state)?;
+    let log = crate::private::append(&paths.log())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        const DETACHED_PROCESS: u32 = 0x8;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+    // The child is not waited for: it runs on alone.
+    drop(cmd.spawn()?);
+    Ok(())
+}
+
+/// Makes an auto-started Host its own session leader, so that it outlives
+/// the terminal that started it.
+pub fn detach_self() {
+    #[cfg(unix)]
+    let _ = rustix::process::setsid();
+}
+
+/// Relays ACP between stdio and a Host connection until either side ends:
+/// the end of stdin closes the connection's write side, and the Host's
+/// close ends the relay.
+pub fn pipe(
+    conn: Connection,
+    stdin: impl Read + Send + 'static,
+    mut stdout: impl Write,
+) -> io::Result<()> {
+    let socket = conn.socket;
+    let writer = socket.try_clone()?;
+    thread::spawn(move || {
+        let mut stdin = stdin;
+        let _ = io::copy(&mut stdin, &mut &writer);
+        let _ = writer.shutdown(std::net::Shutdown::Write);
+    });
+    let mut reader = conn.reader;
+    let result = copy_flushing(&mut reader, &mut stdout);
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    result
+}
+
+/// Copies and flushes after every read, so that each message leaves at once.
+fn copy_flushing(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return to.flush(),
+            Ok(n) => {
+                to.write_all(&buf[..n])?;
+                to.flush()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
