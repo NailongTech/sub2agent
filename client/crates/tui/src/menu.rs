@@ -203,7 +203,7 @@ fn command(text: &str) -> Option<(&str, Option<&str>)> {
 fn offers(session: &Session, name: &str) -> bool {
     Known {
         session: Some(session),
-        caps: None,
+        ..Known::default()
     }
     .offers(name)
 }
@@ -497,7 +497,7 @@ mod tests {
     fn known(session: &Session) -> Known<'_> {
         Known {
             session: Some(session),
-            caps: None,
+            ..Known::default()
         }
     }
 

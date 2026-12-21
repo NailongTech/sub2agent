@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
+mod agents;
 mod commands;
 mod harness;
 mod sessions;

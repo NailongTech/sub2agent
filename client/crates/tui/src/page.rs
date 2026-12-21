@@ -49,6 +49,9 @@ pub enum Action {
     /// Show how this file of the repository changed.
     Diff(PathBuf, String),
     Theme(Look),
+    /// The agent at this place in the list; whether the conversation goes
+    /// along, once asked.
+    Agent(usize, Option<bool>),
 }
 
 pub struct Page {

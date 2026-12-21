@@ -9,6 +9,8 @@ use sub_core::Session;
 pub struct Known<'a> {
     pub session: Option<&'a Session>,
     pub caps: Option<&'a AgentCaps>,
+    /// Other agents are configured.
+    pub agents: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub enum Run {
     Context,
     Help,
     Theme,
+    Agent,
     Login,
     Logout,
     AddDir,
@@ -129,6 +132,13 @@ pub const OWN: &[Own] = &[
         name: "status",
         about: "Version, agent, folder and settings",
         run: Run::Status,
+        ..PLAIN
+    },
+    Own {
+        name: "agent",
+        about: "Switch to another configured agent",
+        run: Run::Agent,
+        works: |known| known.agents,
         ..PLAIN
     },
     Own {

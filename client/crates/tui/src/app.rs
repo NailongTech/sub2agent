@@ -2,6 +2,7 @@
 //! slow work runs in tasks that report back as [`Task`] events.
 
 mod actions;
+mod agents;
 mod sessions;
 mod viewing;
 
@@ -37,6 +38,8 @@ use crate::sessions::Start;
 use crate::theme;
 use crate::transcript::Transcript;
 use sessions::Previous;
+
+pub use agents::AgentChoice;
 pub use viewing::Reading;
 
 /// How long a second Ctrl+C, Ctrl+D or Esc counts as "again".
@@ -173,6 +176,10 @@ pub struct App {
     watched: (bool, bool),
     /// The terminal said it lost the focus.
     pub away: bool,
+    /// What `/agent` offers.
+    pub agents: Vec<AgentChoice>,
+    /// A conversation from another agent, sent with the next message.
+    handover: Option<String>,
 }
 
 impl App {
@@ -224,6 +231,8 @@ impl App {
             dirs: Vec::new(),
             watched: (false, false),
             away: false,
+            agents: Vec::new(),
+            handover: None,
         }
     }
 
@@ -332,7 +341,10 @@ impl App {
         let mut events = None;
         match task {
             Task::Connected(Ok((connection, receiver))) => {
-                self.connection = Some(connection);
+                // After `/agent`: its events stop with the receiver replaced.
+                if let Some(old) = self.connection.replace(connection) {
+                    tokio::spawn(async move { old.shutdown().await });
+                }
                 events = Some(receiver);
                 self.begin(self.start.clone(), now);
             }
@@ -581,10 +593,12 @@ impl App {
             match effect {
                 Effect::Prompt(text) => {
                     self.since = now;
-                    let request = acp::PromptRequest::new(
-                        session.session_id().clone(),
-                        vec![acp::ContentBlock::from(text)],
-                    );
+                    // A conversation from `/agent` goes first, not in the transcript.
+                    let content = (self.handover.take().into_iter())
+                        .chain([text])
+                        .map(acp::ContentBlock::from)
+                        .collect();
+                    let request = acp::PromptRequest::new(session.session_id().clone(), content);
                     match connection.prompt(request) {
                         Ok(id) => session.prompt_sent(id),
                         Err(error) => session.prompt_failed(&error.to_string()),
@@ -1041,6 +1055,7 @@ impl App {
             }
             Action::Diff(root, path) => self.show_change(root, path),
             Action::Theme(choice) => self.set_theme(choice, now),
+            Action::Agent(at, handover) => self.agent_chosen(at, handover, now),
         }
     }
 
@@ -1048,6 +1063,7 @@ impl App {
         Known {
             session: self.session.as_ref(),
             caps: self.connection.as_ref().map(|connection| connection.caps()),
+            agents: !self.agents.is_empty(),
         }
     }
 
@@ -1067,6 +1083,7 @@ impl App {
             Run::Status => return self.show_status(),
             Run::Context => return self.show_context(),
             Run::Theme => return self.choose_theme(),
+            Run::Agent => return self.choose_agent(),
             Run::Clear | Run::Resume | Run::Login | Run::Logout | Run::AddDir => {}
         }
         if self.connection.is_none() || self.agent_gone() {
@@ -1138,6 +1155,7 @@ impl App {
         let known = Known {
             session: self.session.as_ref(),
             caps: self.connection.as_ref().map(|connection| connection.caps()),
+            agents: !self.agents.is_empty(),
         };
         self.menu.open(known, self.composer.editor.text())
     }

@@ -1,5 +1,6 @@
 //! The `sub` command line, installed as `sub-next` until it replaces the Go client.
 
+mod agents;
 mod local;
 mod print;
 
@@ -117,9 +118,12 @@ async fn main() -> anyhow::Result<()> {
         agent,
         cwd: std::env::current_dir()?,
         start,
+        agents: local::config_path(None)
+            .map(|path| agents::choices(&path))
+            .unwrap_or_default(),
     };
     if let Some(ended) = sub_tui::run(options).await? {
-        farewell(&ended, &run.agent);
+        farewell(&ended);
     }
     Ok(())
 }
@@ -135,12 +139,13 @@ Exit codes with -p:
   130  interrupted";
 
 /// Says how to come back, on the normal screen.
-fn farewell(ended: &Ended, agent: &[String]) {
+fn farewell(ended: &Ended) {
+    let agent = std::iter::once(&ended.agent.command).chain(&ended.agent.args);
     // With `=` an id that starts with a dash is still no option.
     let resume = format!("--resume={}", ended.session_id);
     let command: Vec<_> = ["sub-next", "run", &resume, "--"]
         .into_iter()
-        .chain(agent.iter().map(String::as_str))
+        .chain(agent.map(String::as_str))
         .map(quoted)
         .collect();
     let title = ended.title.as_deref().unwrap_or("This conversation");

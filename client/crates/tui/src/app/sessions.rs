@@ -243,7 +243,7 @@ impl App {
     }
 
     /// Stops and puts away the open conversation until the next one is there.
-    fn set_aside(&mut self, now: Instant) {
+    pub(super) fn set_aside(&mut self, now: Instant) {
         self.cancel_turn(now);
         // After a login the same step is taken again.
         let Some(mut session) = self.session.take() else {
@@ -317,6 +317,7 @@ impl App {
         (written && commands::can_reopen(connection.caps())).then(|| crate::Ended {
             session_id: session.session_id().to_string(),
             title: session.title().map(crate::choices::one_line),
+            agent: self.command.clone(),
         })
     }
 }
