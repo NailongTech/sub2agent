@@ -5,18 +5,28 @@ mod app;
 mod attach;
 mod blocks;
 mod browser;
+mod changes;
 mod choices;
+mod clipboard;
+mod commands;
 mod composer;
 mod dialog;
 mod editor;
+mod export;
 mod files;
 mod form;
 mod history;
+mod look;
 mod menu;
 mod modes;
+mod notify;
 mod outside;
 mod page;
+mod picker;
+mod reader;
 mod search;
+mod select;
+mod sessions;
 mod settings;
 mod shell;
 mod signals;
@@ -38,7 +48,9 @@ use crossterm::event::EventStream;
 use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+pub use app::AgentChoice;
 use app::App;
+pub use sessions::Start;
 use signals::Signals;
 use terminal::Screen;
 
@@ -47,20 +59,45 @@ const FRAME: Duration = Duration::from_millis(8);
 /// Events handled before the screen gets a chance to be drawn.
 const BATCH: usize = 256;
 
-/// Runs the interface against one ACP agent until the user quits.
-pub async fn run(agent: AgentCommand, cwd: PathBuf) -> anyhow::Result<()> {
+/// How the program was started.
+pub struct Options {
+    pub agent: AgentCommand,
+    pub cwd: PathBuf,
+    pub start: Start,
+    /// What `/agent` offers; empty hides it.
+    pub agents: Vec<AgentChoice>,
+}
+
+/// A conversation that can be reopened later.
+pub struct Ended {
+    pub session_id: String,
+    pub title: Option<String>,
+    /// The agent at the end, which `/agent` may have changed.
+    pub agent: AgentCommand,
+}
+
+/// Runs the interface until the user quits.
+pub async fn run(options: Options) -> anyhow::Result<Option<Ended>> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         anyhow::bail!("this command needs an interactive terminal");
     }
     let mut signals = Signals::new().context("signals cannot be handled")?;
     let (tasks, mut results) = unbounded_channel();
-    let mut app = App::new(agent, cwd, tasks, Instant::now());
+    let mut app = App::new(
+        options.agent,
+        options.cwd,
+        options.start,
+        tasks,
+        Instant::now(),
+    );
+    app.agents = options.agents;
     let mut screen = Screen::open().context("the terminal cannot be used")?;
     let ended = event_loop(&mut app, &mut screen, &mut signals, &mut results).await;
 
     // The user gets the terminal back before the agent has stopped.
     drop(screen);
     app.abort();
+    let farewell = app.farewell();
     if let Some(connection) = app.connection.take() {
         tokio::select! {
             () = connection.shutdown() => {}
@@ -72,7 +109,7 @@ pub async fn run(agent: AgentCommand, cwd: PathBuf) -> anyhow::Result<()> {
         // The terminal may be gone; `eprintln!` would panic then.
         let _ = writeln!(std::io::stderr(), "sub: internal error: {message}");
     }
-    ended
+    ended.map(|()| farewell)
 }
 
 async fn event_loop(
@@ -85,10 +122,14 @@ async fn event_loop(
     let mut agent: Option<UnboundedReceiver<AgentEvent>> = None;
     let mut dirty = false;
     let mut last = Instant::now();
+    let mut bell = notify::Bell::default();
     screen.draw(|frame| view::draw(app, frame, last))?;
     app.connect();
 
     while !app.quit {
+        if let Some(text) = app.copy.take() {
+            clipboard::copy(&text);
+        }
         if let Some(outside) = app.outside.take() {
             // Its own reader would take keys from the other program.
             drop(input);
@@ -106,6 +147,13 @@ async fn event_loop(
                 screen.clear()?;
             }
             screen.draw(|frame| view::draw(app, frame, now))?;
+            let mut out = std::io::stdout();
+            bell.title(&mut out, &app.title())?;
+            if let Some(news) = app.news()
+                && app.away
+            {
+                bell.ring(&mut out, &news)?;
+            }
             last = now;
             dirty = false;
         }

@@ -13,4 +13,5 @@ pub const WARN: Style = Style::new().fg(Color::Yellow);
 pub const ERROR: Style = Style::new().fg(Color::Red);
 pub const ASK: Style = Style::new().fg(Color::Blue);
 pub const SELECTED: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
+pub const FOUND: Style = Style::new().add_modifier(Modifier::REVERSED);
 pub const SHELL: Style = Style::new().fg(Color::Magenta);

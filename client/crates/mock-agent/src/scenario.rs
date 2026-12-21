@@ -40,6 +40,8 @@ pub struct Scenario {
     pub commands: Vec<AvailableCommand>,
     /// Sessions that already exist when the agent starts.
     pub sessions: Vec<SessionRecord>,
+    /// Ids of listed sessions that cannot be opened.
+    pub broken_sessions: Vec<String>,
     /// Scripted prompt turns; prompts matching none get the demo behavior.
     pub turns: Vec<Turn>,
 }
@@ -61,6 +63,7 @@ pub struct Capabilities {
     pub close: bool,
     pub delete: bool,
     pub logout: bool,
+    pub additional_directories: bool,
     pub image: bool,
     pub audio: bool,
     pub embedded_context: bool,
@@ -163,6 +166,7 @@ impl Default for Scenario {
             require_auth: false,
             require_auth_for_prompts: false,
             state_dir: None,
+            broken_sessions: Vec::new(),
             config_options: demo_config_options(),
             modes: Some(demo_modes()),
             commands: demo_commands(),
@@ -191,6 +195,7 @@ impl Default for Capabilities {
             close: true,
             delete: true,
             logout: true,
+            additional_directories: true,
             image: true,
             audio: false,
             embedded_context: true,

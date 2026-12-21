@@ -3,9 +3,13 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
+mod agents;
+mod commands;
 mod harness;
 mod input;
+mod sessions;
 mod speed;
+mod viewing;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -17,9 +21,9 @@ use serde_json::{Value, json};
 
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
-const ESC: &str = "\x1b";
+pub(crate) const ESC: &str = "\x1b";
 const UP: &str = "\x1b[A";
-const DOWN: &str = "\x1b[B";
+pub(crate) const DOWN: &str = "\x1b[B";
 const PAGE_UP: &str = "\x1b[5~";
 const PAGE_DOWN: &str = "\x1b[6~";
 const CTRL_END: &str = "\x1b[1;5F";
@@ -234,7 +238,7 @@ fn tools_fold_and_unfold() {
         .lines()
         .position(|line| line.contains("Run it"))
         .expect("title");
-    app.keys(&format!("\x1b[<0;4;{}M", row + 1));
+    app.keys(&format!("\x1b[<0;4;{0}M\x1b[<0;4;{0}m", row + 1));
     app.see("out 12");
 }
 
@@ -530,18 +534,18 @@ fn a_long_list_scrolls_and_a_click_chooses() {
     assert!(!app.text().contains("number 05"), "{}", app.text());
     app.keys(UP);
     app.see("/exit");
-    app.keys(UP);
-    app.keys("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
-    app.see("number 22");
+    app.keys(&DOWN.repeat(11));
+    app.see("number 08");
+    app.gone("number 00");
     let row = app.with(|s| {
         s.contents()
             .lines()
-            .position(|line| line.contains("number 24"))
+            .position(|line| line.contains("number 08"))
             .expect("row")
     });
     app.keys(&format!("\x1b[<0;5;{}M", row + 1));
-    app.see("❯ /cmd24");
-    app.gone("number 22");
+    app.see("❯ /cmd08");
+    app.gone("number 07");
 }
 
 #[test]

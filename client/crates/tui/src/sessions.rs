@@ -1,0 +1,151 @@
+//! Earlier conversations as a list to choose from.
+
+use std::path::PathBuf;
+
+use acp_client::{AcpError, AgentConnection, schema as acp};
+use chrono::{DateTime, Local, Utc};
+
+use crate::page::{Action, Reply};
+use crate::picker::{Item, Picker};
+
+/// A folder with more conversations than this shows the newest ones.
+const MOST: usize = 1000;
+const EMPTY: &str = "No earlier conversations in this folder";
+
+/// How the first conversation, or the next one, comes about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Start {
+    New,
+    /// The newest one of this folder.
+    Continue,
+    /// By id or title; `None` asks.
+    Resume(Option<String>),
+    /// One from the agent's list.
+    Reopen(Box<acp::SessionInfo>),
+}
+
+/// The conversations of a folder, newest first as far as times are known.
+pub async fn list(
+    connection: &AgentConnection,
+    cwd: PathBuf,
+) -> Result<Vec<acp::SessionInfo>, AcpError> {
+    let mut found: Vec<acp::SessionInfo> = Vec::new();
+    let mut request = acp::ListSessionsRequest::new().cwd(cwd.clone());
+    loop {
+        let response = connection.list_sessions(request).await?;
+        let before = found.len();
+        found.extend(response.sessions);
+        // An agent that repeats an empty page would keep us here for ever.
+        if found.len() >= MOST || found.len() == before {
+            break;
+        }
+        let Some(cursor) = response.next_cursor else {
+            break;
+        };
+        request = acp::ListSessionsRequest::new()
+            .cwd(cwd.clone())
+            .cursor(cursor);
+    }
+    // Not every agent filters.
+    found.retain(|session| session.cwd == cwd);
+    found.sort_by_key(|session| std::cmp::Reverse(time(session)));
+    found.truncate(MOST);
+    Ok(found)
+}
+
+fn time(session: &acp::SessionInfo) -> Option<DateTime<Utc>> {
+    let text = session.updated_at.as_deref()?;
+    DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc())
+}
+
+/// The one that `wanted` names by its id or, if only one has it, its title.
+pub fn find<'a>(sessions: &'a [acp::SessionInfo], wanted: &str) -> Option<&'a acp::SessionInfo> {
+    if let Some(found) = sessions.iter().find(|s| *s.session_id.0 == *wanted) {
+        return Some(found);
+    }
+    let mut named = sessions.iter().filter(|s| {
+        s.title
+            .as_deref()
+            .is_some_and(|title| title.trim().eq_ignore_ascii_case(wanted))
+    });
+    named.next().filter(|_| named.next().is_none())
+}
+
+pub fn picker(can_delete: bool, filter: &str) -> Picker {
+    let picker = Picker::new("Resume a conversation", "resume", Vec::new())
+        .note("Loading…")
+        .filtered(filter);
+    if !can_delete {
+        return picker;
+    }
+    picker.removing(|item| match &item.action {
+        Action::Reopen(session) if !item.current => {
+            Some(Action::Delete(session.session_id.clone()))
+        }
+        _ => None,
+    })
+}
+
+pub fn items(sessions: Vec<acp::SessionInfo>, current: Option<&acp::SessionId>) -> Vec<Item> {
+    sessions
+        .into_iter()
+        .map(|session| Item {
+            label: match session.title.as_deref().map(str::trim) {
+                Some(title) if !title.is_empty() => title.to_string(),
+                _ => format!("Untitled {}", session.session_id),
+            },
+            detail: time(&session).map(ago).unwrap_or_default(),
+            hidden: session.session_id.to_string(),
+            current: current == Some(&session.session_id),
+            action: Action::Reopen(Box::new(session)),
+        })
+        .collect()
+}
+
+pub fn answer(picker: &mut Picker, reply: Reply, current: Option<&acp::SessionId>) {
+    match reply {
+        Reply::Sessions(Ok(sessions)) => picker.fill(items(sessions, current), EMPTY),
+        Reply::Sessions(Err(error)) => {
+            picker.fail(format!("The conversations could not be listed: {error}"));
+        }
+        Reply::Deleted(id, Ok(())) => picker.drop_items(
+            |action| matches!(action, Action::Reopen(session) if session.session_id == id),
+        ),
+        Reply::Deleted(_, Err(error)) => picker.fail(format!("It was not deleted: {error}")),
+        _ => {}
+    }
+}
+
+fn ago(time: DateTime<Utc>) -> String {
+    let minutes = (Utc::now() - time).num_minutes();
+    match minutes {
+        ..1 => "just now".to_string(),
+        1..60 => format!("{minutes}m ago"),
+        60..1440 => format!("{}h ago", minutes / 60),
+        1440..10080 => format!("{}d ago", minutes / 1440),
+        _ => time.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, title: &str) -> acp::SessionInfo {
+        acp::SessionInfo::new(id.to_string(), "/w").title(title.to_string())
+    }
+
+    #[test]
+    fn a_title_must_be_the_only_one_of_its_kind() {
+        let all = [
+            session("a", "One"),
+            session("b", "Two"),
+            session("c", "two"),
+            session("Two", "x"),
+        ];
+        let id = |text| find(&all, text).map(|s| s.session_id.to_string());
+        assert_eq!(id("one").as_deref(), Some("a"));
+        assert_eq!(id("two"), None);
+        assert_eq!(id("Two").as_deref(), Some("Two"), "ids go first");
+    }
+}

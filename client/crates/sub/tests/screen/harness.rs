@@ -14,7 +14,73 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// Longer than a new dialog ignores keys.
 const DIALOG_OPENS: Duration = Duration::from_millis(800);
 
-type Shared = Arc<(Mutex<vt100::Parser>, Condvar)>;
+type Shared = Arc<(Mutex<vt100::Parser<Seen>>, Condvar)>;
+
+/// What the terminal was told besides the screen.
+#[derive(Default)]
+pub struct Seen {
+    pub title: String,
+    pub bells: usize,
+}
+
+impl vt100::Callbacks for Seen {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells += 1;
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = String::from_utf8_lossy(title).into_owned();
+    }
+}
+
+/// How to start `sub-next`, for tests that need more than a scenario.
+pub struct Setup {
+    /// `{dir}` in it becomes the folder the test runs in.
+    pub scenario: Value,
+    /// For `sub-next run`, before the agent.
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+impl Setup {
+    pub fn new(scenario: Value) -> Self {
+        Self {
+            scenario,
+            args: Vec::new(),
+            env: Vec::new(),
+            columns: 80,
+            rows: 30,
+        }
+    }
+
+    pub fn args(mut self, args: &[&str]) -> Self {
+        self.args.extend(args.iter().map(ToString::to_string));
+        self
+    }
+
+    pub fn start(self) -> App {
+        self.start_in(tempfile::tempdir().expect("dir"))
+    }
+
+    pub fn start_in(self, dir: tempfile::TempDir) -> App {
+        let mut agent = vec![mock_agent().display().to_string()];
+        if !self.scenario.is_null() {
+            let path = dir.path().join("scenario.json");
+            let real = dir.path().canonicalize().expect("dir");
+            let text = self.scenario.to_string();
+            let text = text.replace("{dir}", &real.display().to_string());
+            std::fs::write(&path, text).expect("scenario");
+            agent.extend(["--scenario".to_string(), path.display().to_string()]);
+        }
+        // Leaves its process id behind, to see what becomes of it.
+        let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
+        let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        command.extend(agent);
+        App::launch(dir, &command, &self)
+    }
+}
 
 pub struct App {
     screen: Shared,
@@ -53,56 +119,43 @@ impl App {
     }
 
     pub fn sized(scenario: Value, columns: u16, rows: u16) -> Self {
-        Self::mock_sized(
-            tempfile::tempdir().expect("dir"),
-            scenario,
+        Setup {
             columns,
             rows,
-            &[],
-        )
+            ..Setup::new(scenario)
+        }
+        .start()
     }
 
     /// The mock agent in `dir`, which may hold what an earlier run left,
     /// with more environment variables.
     pub fn mock_in(dir: tempfile::TempDir, scenario: Value, env: &[(&str, String)]) -> Self {
-        Self::mock_sized(dir, scenario, 80, 30, env)
-    }
-
-    fn mock_sized(
-        dir: tempfile::TempDir,
-        scenario: Value,
-        columns: u16,
-        rows: u16,
-        env: &[(&str, String)],
-    ) -> Self {
-        let mut agent = vec![mock_agent().display().to_string()];
-        if !scenario.is_null() {
-            let path = dir.path().join("scenario.json");
-            std::fs::write(&path, scenario.to_string()).expect("scenario");
-            agent.extend(["--scenario".to_string(), path.display().to_string()]);
+        let env = env
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.clone()));
+        Setup {
+            env: env.collect(),
+            ..Setup::new(scenario)
         }
-        // Leaves its process id behind, to see what becomes of it.
-        let script = r#"echo $$ > agent.pid; exec "$0" "$@""#;
-        let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        command.extend(agent);
-        Self::start_with(dir, &command, columns, rows, env)
+        .start_in(dir)
     }
 
     pub fn start(dir: tempfile::TempDir, agent: &[String], columns: u16, rows: u16) -> Self {
-        Self::start_with(dir, agent, columns, rows, &[])
+        let setup = Setup {
+            columns,
+            rows,
+            ..Setup::new(Value::Null)
+        };
+        Self::launch(dir, agent, &setup)
     }
 
-    fn start_with(
-        dir: tempfile::TempDir,
-        agent: &[String],
-        columns: u16,
-        rows: u16,
-        env: &[(&str, String)],
-    ) -> Self {
+    fn launch(dir: tempfile::TempDir, agent: &[String], setup: &Setup) -> Self {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
-        command.args(["run", "--"]);
+        command.arg("run");
+        command.args(&setup.args);
+        command.arg("--");
         command.args(agent);
-        Self::spawn(dir, command, columns, rows, env)
+        Self::spawn(dir, command, setup.columns, setup.rows, &setup.env)
     }
 
     /// An interactive shell with job control, in which `sub-next` is typed.
@@ -127,7 +180,7 @@ impl App {
         mut command: CommandBuilder,
         columns: u16,
         rows: u16,
-        env: &[(&str, String)],
+        env: &[(String, String)],
     ) -> Self {
         let size = PtySize {
             rows,
@@ -139,6 +192,19 @@ impl App {
         command.env("TERM", "xterm-256color");
         // Never the settings of whoever runs the tests.
         command.env("SUB2AGENT_CONFIG", dir.path().join("config/config.toml"));
+        command.env("XDG_STATE_HOME", dir.path().join("state"));
+        // Never the clipboard of whoever runs the tests.
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "TMUX",
+            "SSH_CONNECTION",
+            "NO_COLOR",
+            "KITTY_WINDOW_ID",
+            "TERM_PROGRAM",
+        ] {
+            command.env_remove(name);
+        }
         command.env_remove("SUB2AGENT_SERVER");
         command.env_remove("SUB2AGENT_TOKEN");
         for (name, value) in env {
@@ -151,7 +217,12 @@ impl App {
         let child = pty.slave.spawn_command(command).expect("sub-next");
 
         let screen: Shared = Arc::new((
-            Mutex::new(vt100::Parser::new(rows, columns, 0)),
+            Mutex::new(vt100::Parser::new_with_callbacks(
+                rows,
+                columns,
+                0,
+                Seen::default(),
+            )),
             Condvar::new(),
         ));
         let shared = screen.clone();
@@ -185,6 +256,10 @@ impl App {
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
         read(self.screen.0.lock().expect("lock").screen())
+    }
+
+    pub fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
+        read(self.screen.0.lock().expect("lock").callbacks())
     }
 
     pub fn text(&self) -> String {

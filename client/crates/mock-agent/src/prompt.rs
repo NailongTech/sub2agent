@@ -101,6 +101,7 @@ fn start(agent: &MockAgent, request: &acp::PromptRequest) -> Result<TurnPlan, Er
                     .is_some_and(acp::ElicitationCapabilities::supports_form),
                 auto_approve: auto_approve(session),
                 used_tokens: session.used_tokens,
+                folders: &session.folders,
             }),
         };
         let turn = TurnHandle::new();

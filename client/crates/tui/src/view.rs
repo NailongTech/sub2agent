@@ -5,8 +5,9 @@ use std::time::Instant;
 use acp_client::schema as acp;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use sub_core::{Phase, Queued};
+use sub_core::{Phase, Queued, Session};
 
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
@@ -31,6 +32,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         draw_dialog(app, frame, &mut rest, now);
     } else if app.page.is_some() {
         draw_page(app, frame, &mut rest);
+    } else if app.reading.is_some() {
+        draw_reading(app, frame, &mut rest);
     } else {
         draw_footer(app, frame, &mut rest);
         draw_composer(app, frame, &mut rest);
@@ -42,12 +45,72 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
             draw_menu(app, frame, &mut rest);
         }
         draw_queue(app, frame, &mut rest);
+        draw_plan(app, frame, &mut rest);
         draw_status(app, frame, &mut rest, now);
     }
     let header = header(app);
     let blocks = app.session.as_ref().unwrap_or(&app.lobby).blocks();
     app.transcript
         .draw(rest, frame.buffer_mut(), &header, blocks);
+    app.screen.clone_from(frame.buffer_mut());
+    app.selection.paint(frame.buffer_mut());
+    crate::look::paint(app.look, frame.buffer_mut());
+}
+
+/// The footer of the transcript mode.
+fn draw_reading(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let Some(reading) = &app.reading else {
+        return;
+    };
+    let area = take(rest, 1);
+    let mark = one_line(&app.transcript.mark);
+    let (text, style) = match (&reading.typing, reading.found) {
+        (Some(query), _) => {
+            let text = format!("/{}", one_line(query));
+            let x = area.x + editor::columns(&text).min(area.width.saturating_sub(1));
+            frame.set_cursor_position(Position { x, y: area.y });
+            (text, Style::new())
+        }
+        (None, Some(false)) => (
+            format!("Not found: \"{mark}\" · / search · q to go back"),
+            theme::WARN,
+        ),
+        (None, Some(true)) => (
+            format!("\"{mark}\" · n next · N previous · / search · q to go back"),
+            theme::DIM,
+        ),
+        (None, None) => (
+            "Transcript · / search · j/k scroll · g/G top/end · q to go back".to_string(),
+            theme::DIM,
+        ),
+    };
+    put(frame, area, &[Line::styled(cut(&text, area.width), style)]);
+}
+
+/// The newest checklist of the agent, while Ctrl+T shows it.
+fn draw_plan(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    if !app.show_plan || rest.height < 8 {
+        return;
+    }
+    let plan = app
+        .blocks()
+        .iter()
+        .rev()
+        .find(|block| matches!(block.kind, sub_core::BlockKind::Plan(_)));
+    let lines = match plan {
+        Some(block) => crate::blocks::render(&block.kind, rest.width, true),
+        None => vec![Line::styled(
+            "  No checklist yet (ctrl+t hides this)",
+            theme::DIM,
+        )],
+    };
+    let rows = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .min(rest.height / 3);
+    let area = take(rest, rows);
+    // The unfinished part matters most when it does not all fit.
+    let skip = lines.len().saturating_sub(usize::from(rows));
+    put(frame, area, &lines[skip..]);
 }
 
 /// Cuts `rows` off the bottom of `rest`.
@@ -88,6 +151,17 @@ pub fn cut(text: &str, width: u16) -> String {
         kept.push('…');
     }
     kept
+}
+
+/// A rule with the conversation's title near its right end.
+fn titled_rule(app: &App, width: u16) -> Line<'static> {
+    let title = app.session.as_ref().and_then(Session::title);
+    let title = cut(&one_line(title.unwrap_or("")), width / 2);
+    if title.is_empty() {
+        return Line::styled(rule(width), theme::DIM);
+    }
+    let left = width.saturating_sub(editor::columns(&title) + 4);
+    Line::styled(format!("{} {title} ──", rule(left)), theme::DIM)
 }
 
 fn header(app: &App) -> Vec<Line<'static>> {
@@ -205,8 +279,8 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     }
     let area = take(rest, u16::try_from(height).unwrap_or(1));
     if with_rules {
-        let area = take(rest, 1);
-        put(frame, area, &line);
+        let top = take(rest, 1);
+        put(frame, top, &[titled_rule(app, rest.width)]);
     }
     if area.is_empty() {
         return;
@@ -237,7 +311,7 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let known = if shell {
         None
     } else {
-        menu::highlight(app.session.as_ref(), text)
+        menu::highlight(app.known(), text)
     };
     let name = known.as_ref().map_or(0, |(length, _)| *length);
     let mut lines: Vec<_> = ranges
@@ -340,7 +414,7 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-const SHORTCUTS: [(&str, &str); 23] = [
+pub const SHORTCUTS: [(&str, &str); 25] = [
     ("enter", "send, or queue while the agent works"),
     (
         "ctrl+enter, ctrl+x ctrl+s",
@@ -357,8 +431,9 @@ const SHORTCUTS: [(&str, &str); 23] = [
     ("ctrl+v", "paste an image"),
     ("alt+p", "choose a model, keeping the prompt"),
     ("shift+tab", "change the mode"),
-    ("ctrl+o", "fold or unfold all; click for one"),
-    ("pgup / pgdn, wheel", "scroll"),
+    ("ctrl+o", "transcript: all details, / to search"),
+    ("ctrl+t", "show or hide the checklist"),
+    ("pgup / pgdn, wheel", "scroll; click a block to fold it"),
     ("ctrl+home / ctrl+end", "top / newest output"),
     ("ctrl+_ / alt+z", "undo / redo"),
     ("ctrl+z", "suspend; fg comes back"),
@@ -368,7 +443,11 @@ const SHORTCUTS: [(&str, &str); 23] = [
     ),
     ("ctrl+y, alt+y", "insert what was deleted; older"),
     ("ctrl+l", "redraw"),
-    ("shift+mouse", "select text"),
+    (
+        "drag, double click",
+        "select and copy; shift+drag: the terminal's own",
+    ),
+    ("ctrl+click", "open a link"),
     ("ctrl+c or ctrl+d twice", "quit"),
 ];
 
@@ -461,9 +540,21 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let foot = take(rest, 2);
     put(frame, foot, &panel.foot);
     let wanted = u16::try_from(panel.lines.len()).unwrap_or(u16::MAX);
-    let area = take(rest, wanted.min(rest.height.saturating_sub(1)));
+    let fixed = u16::try_from(panel.head.len()).unwrap_or(0) + 1;
+    let area = take(rest, wanted.min(rest.height.saturating_sub(fixed)));
+    let head = take(rest, fixed - 1);
+    put(frame, head, &panel.head);
     let top = take(rest, 1);
     put(frame, top, &[Line::styled(rule(top.width), theme::ASK)]);
+    if let Some(column) = panel.cursor
+        && !head.is_empty()
+    {
+        let x = (head.x + column).min(head.right() - 1);
+        frame.set_cursor_position(Position {
+            x,
+            y: head.bottom() - 1,
+        });
+    }
     if area.is_empty() {
         return;
     }
@@ -483,7 +574,9 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
         frame.buffer_mut().set_line(area.x, y, line, area.width);
         app.places.page.extend(index.map(|index| (y, index)));
     }
-    if let (Some(column), Some(focus)) = (panel.cursor, panel.focus) {
+    if let (Some(column), Some(focus)) = (panel.cursor, panel.focus)
+        && panel.head.is_empty()
+    {
         let y = area.y + u16::try_from(focus - page.scroll).unwrap_or(0);
         let x = (area.x + column).min(area.right() - 1);
         frame.set_cursor_position(Position { x, y });
@@ -556,6 +649,24 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
 
     let area = take(rest, u16::try_from(lines.len()).unwrap_or(u16::MAX));
     put(frame, area, &lines);
+    // Rows that answer when clicked; a long answer's wrapped rows too.
+    let mut digit = None;
+    for (y, line) in (area.y..)
+        .zip(&lines)
+        .skip(answers_top)
+        .take(answers_height)
+    {
+        let text = crate::transcript::text_of(line);
+        let mut chars = text
+            .trim_start()
+            .trim_start_matches('❯')
+            .trim_start()
+            .chars();
+        if let (Some(c @ '1'..='9'), Some('.')) = (chars.next(), chars.next()) {
+            digit = Some(c);
+        }
+        app.places.answers.extend(digit.map(|digit| (y, digit)));
+    }
     if let Some((row, column)) = panel.cursor
         && (first..first + answers_height).contains(&row)
     {

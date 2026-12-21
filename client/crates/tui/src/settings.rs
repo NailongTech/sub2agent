@@ -569,6 +569,7 @@ impl Settings {
             None => (field.help.to_string(), theme::DIM),
         };
         Panel {
+            head: Vec::new(),
             lines,
             focus,
             cursor,

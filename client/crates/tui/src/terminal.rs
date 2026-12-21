@@ -8,8 +8,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -105,7 +105,14 @@ impl Screen {
 fn take_over() -> io::Result<()> {
     enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    // Keeps the title of before, to give it back.
+    let _ = out.write_all(b"\x1b[22;0t");
     // Lets Shift+Enter differ from Enter. Old Windows consoles refuse.
     let _ = execute!(
         out,
@@ -120,14 +127,15 @@ impl Drop for Screen {
     }
 }
 
-/// Buttons and wheel only: motion reports would wake us for nothing.
+/// Buttons, wheel and moves with a button down, to select text; plain
+/// motion reports would wake us for nothing.
 fn mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
         out.write_all(if on {
-            b"\x1b[?1000h\x1b[?1006h"
+            b"\x1b[?1002h\x1b[?1006h"
         } else {
-            b"\x1b[?1006l\x1b[?1000l"
+            b"\x1b[?1006l\x1b[?1002l"
         })?;
         out.flush()
     }
@@ -152,7 +160,8 @@ pub fn restore() {
     let _ = execute!(out, EndSynchronizedUpdate);
     let _ = mouse(&mut out, false);
     let _ = execute!(out, PopKeyboardEnhancementFlags);
-    let _ = execute!(out, DisableBracketedPaste);
+    let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
+    let _ = out.write_all(b"\x1b[23;0t");
     let _ = execute!(out, LeaveAlternateScreen, cursor::Show);
     let _ = disable_raw_mode();
 }

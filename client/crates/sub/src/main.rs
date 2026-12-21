@@ -1,12 +1,16 @@
 //! The `sub` command line, installed as `sub-next` until it replaces the Go client.
 
+mod agents;
 mod cloud;
 mod local;
+mod print;
 mod prompt;
 
+use std::io::Write;
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use sub_tui::{Ended, Options, Start};
 
 #[derive(Parser)]
 #[command(name = "sub-next", version, about)]
@@ -20,10 +24,8 @@ enum Command {
     // Also, outside clap: `sub-next [pty] <agent> [flags]`, the vendor's own
     // terminal program run on the server.
     /// Open the terminal interface on any ACP agent: `sub-next run -- <command>`
-    Run {
-        #[arg(last = true, required = true)]
-        agent: Vec<String>,
-    },
+    #[command(after_help = PRINT_HELP)]
+    Run(Run),
     /// Serve ACP on stdio for an editor: a cloud agent, or local:<agent> through the Local Host
     Acp(cloud::AcpArgs),
     /// Point the client at a server with a key
@@ -47,6 +49,27 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+struct Run {
+    /// Go on with the newest conversation of this folder
+    #[arg(short, long, conflicts_with = "resume")]
+    r#continue: bool,
+    /// Go on with a conversation, by id or title; without either, choose one
+    #[arg(short, long, value_name = "ID")]
+    #[allow(clippy::option_option, reason = "what clap wants")]
+    resume: Option<Option<String>>,
+    /// Send one message, print the reply and exit; piped input is added to it
+    #[arg(short, long, value_name = "PROMPT")]
+    #[allow(clippy::option_option, reason = "what clap wants")]
+    print: Option<Option<String>>,
+    /// With -p: how to print
+    #[arg(long, value_enum, default_value = "text", requires = "print")]
+    output_format: print::Format,
+    /// The agent and its arguments
+    #[arg(last = true, required = true)]
+    agent: Vec<String>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // `sub <agent>` and `sub pty <agent>`: the vendor's own terminal program,
@@ -63,8 +86,8 @@ async fn main() -> anyhow::Result<()> {
         let rest = args.split_off(if first == "pty" { 2 } else { 1 });
         std::process::exit(sub_pty::cli::main(&prog, rest).await);
     }
-    let agent = match Cli::parse().command {
-        Command::Run { agent } => agent,
+    let run = match Cli::parse().command {
+        Command::Run(run) => run,
         Command::Acp(args) => cloud::acp(args).await,
         Command::Init(args) => cloud::init(args),
         Command::Login(args) => cloud::login(args).await,
@@ -73,15 +96,83 @@ async fn main() -> anyhow::Result<()> {
             op, config, auto, ..
         } => return run_host(config, op.unwrap_or_default(), auto).await,
     };
-    let mut words = agent.into_iter();
-    let command = acp_client::AgentCommand {
+    let mut words = run.agent.iter().cloned();
+    let agent = acp_client::AgentCommand {
         command: words.next().unwrap_or_default(),
         args: words.collect(),
         env: Vec::new(),
         env_remove: Vec::new(),
         cwd: None,
     };
-    sub_tui::run(command, std::env::current_dir()?).await
+    if let Some(prompt) = run.print {
+        let code = print::run(print::Print {
+            agent,
+            cwd: std::env::current_dir()?,
+            prompt,
+            format: run.output_format,
+            resume: run.resume.or(run.r#continue.then_some(None)),
+        })
+        .await;
+        std::process::exit(code);
+    }
+    let start = match run.resume {
+        Some(wanted) => Start::Resume(wanted),
+        None if run.r#continue => Start::Continue,
+        None => Start::New,
+    };
+    let options = Options {
+        agent,
+        cwd: std::env::current_dir()?,
+        start,
+        agents: local::config_path(None)
+            .map(|path| agents::choices(&path))
+            .unwrap_or_default(),
+    };
+    if let Some(ended) = sub_tui::run(options).await? {
+        farewell(&ended);
+    }
+    Ok(())
+}
+
+const PRINT_HELP: &str = "\
+With -p, nothing asks: a permission request is refused and said so on stderr.
+Exit codes with -p:
+  0    the agent finished
+  1    the agent failed, stopped early or went away
+  2    the command line or the input is wrong
+  3    the agent needs a login: run without -p and use /login
+  4    a permission request was refused
+  130  interrupted";
+
+/// Says how to come back, on the normal screen.
+fn farewell(ended: &Ended) {
+    let agent = std::iter::once(&ended.agent.command).chain(&ended.agent.args);
+    // With `=` an id that starts with a dash is still no option.
+    let resume = format!("--resume={}", ended.session_id);
+    let command: Vec<_> = ["sub-next", "run", &resume, "--"]
+        .into_iter()
+        .chain(agent.map(String::as_str))
+        .map(quoted)
+        .collect();
+    let title = ended.title.as_deref().unwrap_or("This conversation");
+    // The terminal may be gone; `println!` would panic then.
+    let _ = writeln!(
+        std::io::stdout(),
+        "{title}\nResume it with:\n  {}",
+        command.join(" ")
+    );
+}
+
+/// A word as a POSIX shell needs it. Ids come from the agent, so control
+/// characters go and nothing in them can run.
+fn quoted(word: &str) -> String {
+    let word: String = word.chars().filter(|c| !c.is_control()).collect();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }
 
 async fn run_host(config: Option<PathBuf>, op: String, auto: bool) -> anyhow::Result<()> {

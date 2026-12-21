@@ -168,6 +168,7 @@ impl Account {
             }
         }
         Panel {
+            head: Vec::new(),
             lines: lines.into_iter().map(|line| (None, line)).collect(),
             focus: None,
             cursor: None,
