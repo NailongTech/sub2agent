@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -154,6 +155,15 @@ func RealPath(p string) (string, bool) {
 		}
 		fi, err := os.Lstat(next)
 		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			if runtime.GOOS == "windows" {
+				// EvalSymlinks expands 8.3 aliases in the existing root.
+				// Normalize the existing prefix the same way for new files.
+				parent, err := filepath.EvalSymlinks(at)
+				if err != nil {
+					return "", false
+				}
+				next = filepath.Join(parent, c)
+			}
 			at, missing = next, true
 			continue
 		}

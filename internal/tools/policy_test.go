@@ -2,8 +2,31 @@ package tools
 
 import (
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
+
+func TestNewFileUnderShortWorkspaceNameUsesSameResolvedRoot(t *testing.T) {
+	rt, root, _ := symlinkFixture(t)
+	// Windows runner temp paths include an 8.3 name. Exercise a noncanonical
+	// spelling even on Windows volumes without short names.
+	if runtime.GOOS == "windows" {
+		root = filepath.Join(filepath.Dir(root), strings.ToUpper(filepath.Base(root)))
+		rt.Root = root
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(root, "new", "file.txt")
+	if got, ok := RealPath(dst); !ok || got != filepath.Join(realRoot, "new", "file.txt") {
+		t.Fatalf("new file resolved to %q, %v under %q", got, ok, realRoot)
+	}
+	if !rt.allowedDir(dst) || rt.allowedDir(filepath.Join(filepath.Dir(root), "other", "new.txt")) {
+		t.Fatal("expected only the new file inside the workspace to be writable")
+	}
+}
 
 func TestInsideDirAndSensitivePath(t *testing.T) {
 	root := t.TempDir()
