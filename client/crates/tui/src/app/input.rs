@@ -17,8 +17,8 @@ use crate::shell::{self, Running};
 use crate::theme;
 use crate::vim::{Done, Mode, Ui, Vim};
 
-/// Larger images are refused by most agents.
-const MAX_IMAGE: usize = 5 * 1024 * 1024;
+/// Leaves headroom for base64 and JSON in the 30 MiB ACP message.
+const MAX_IMAGE: usize = 20 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// What the input features add to [`Task`].
@@ -463,14 +463,17 @@ fn image_path(text: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 fn read_image(path: &Path) -> Result<Image, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("The image cannot be read: {error}"))?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("The image cannot be read: {error}"))?;
     image(&bytes)
 }
 
 fn image(bytes: &[u8]) -> Result<Image, String> {
     if bytes.len() > MAX_IMAGE {
-        return Err("The image is larger than 5 MB".to_string());
+        return Err("The image is larger than 20 MiB".to_string());
     }
     let mime = match bytes {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
@@ -522,6 +525,9 @@ fn clipboard_image() -> Result<Image, String> {
             .strip_prefix("«data PNGf")
             .and_then(|t| t.strip_suffix('»'))
             .ok_or_else(none)?;
+        if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+            return Err(none());
+        }
         (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
             .collect::<Result<Vec<_>, _>>()
@@ -551,6 +557,15 @@ fn clipboard_image() -> Result<Image, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_twenty_mib_attachment_is_accepted_and_one_byte_more_is_refused() {
+        let mut bytes = vec![0; 20 * 1024 * 1024];
+        bytes[..4].copy_from_slice(b"\x89PNG");
+        assert!(image(&bytes).is_ok());
+        bytes.push(0);
+        assert!(image(&bytes).is_err());
+    }
 
     #[test]
     fn images_are_known_by_their_bytes() {

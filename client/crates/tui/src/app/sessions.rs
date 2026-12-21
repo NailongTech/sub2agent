@@ -98,6 +98,9 @@ impl App {
 
     /// Shows the conversations of this folder.
     pub fn choose_session(&mut self, filter: &str) {
+        if self.managed() || self.connection.is_none() {
+            return self.workspace_sessions(false, filter);
+        }
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -136,6 +139,12 @@ impl App {
         let Some(connection) = self.connection.clone() else {
             return;
         };
+        let request = sessions::load_request(
+            &info,
+            self.cwd.clone(),
+            self.dirs.clone(),
+            connection.caps().host_session(),
+        );
         let id = info.session_id;
         self.set_aside(now);
         let mut session = Session::new(id.clone());
@@ -144,8 +153,6 @@ impl App {
         if connection.caps().load_session() {
             self.stage = Stage::Opening;
             self.since = now;
-            let request = acp::LoadSessionRequest::new(id, self.cwd.clone())
-                .additional_directories(self.dirs.clone());
             match connection.load_session(request) {
                 Ok(load) => {
                     session.load_started(load);
@@ -289,6 +296,7 @@ impl App {
         }
         let mine = match &event {
             AgentEvent::SessionUpdate(update) => update.session_id == *id,
+            AgentEvent::HostStatus(status) => status.session_id == *id,
             AgentEvent::PromptFinished { session_id, .. } => session_id == id,
             _ => false,
         };
@@ -315,6 +323,8 @@ impl App {
             .any(|block| matches!(block.kind, sub_core::BlockKind::User(_)));
         (written && commands::can_reopen(connection.caps())).then(|| crate::Ended {
             session_id: session.session_id().to_string(),
+            managed: self.managed(),
+            background: self.background,
             title: session.title().map(crate::choices::one_line),
             agent: self.command.clone(),
         })

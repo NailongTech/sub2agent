@@ -23,6 +23,7 @@ pub struct Guard {
     /// When the dialog first reached the screen.
     shown: Option<Instant>,
     last_key: Option<Instant>,
+    after_resize: bool,
 }
 
 impl Guard {
@@ -30,8 +31,17 @@ impl Guard {
         self.shown.get_or_insert(now);
     }
 
-    pub fn key(&mut self, now: Instant) {
+    /// The answers and the rows a click targets may have moved.
+    pub fn resized(&mut self) {
+        self.shown = None;
+        self.after_resize = true;
+    }
+
+    /// Only a brand-new dialog may have interrupted a draft in progress.
+    /// After a resize, early keys may contain the user's reply to a form.
+    pub fn key_for_draft(&mut self, now: Instant) -> bool {
         self.last_key = Some(now);
+        !self.after_resize
     }
 
     /// When the dialog accepts answers; `None` before it was painted.
@@ -104,6 +114,15 @@ impl Dialog {
         }
     }
 
+    pub fn choices(&mut self) -> Option<&mut Choices> {
+        match self {
+            Self::Permission(dialog) => Some(&mut dialog.choices),
+            Self::Url(dialog) => Some(&mut dialog.choices),
+            Self::Auth(dialog) if dialog.busy.is_none() => Some(&mut dialog.choices),
+            Self::Auth(_) | Self::Form(_) => None,
+        }
+    }
+
     /// `muted` while answers are not accepted yet.
     pub fn panel(&mut self, width: u16, muted: bool) -> Panel {
         match self {
@@ -164,16 +183,15 @@ impl Permission {
             None => self.lines(width),
         };
         self.detail = Some((width, detail.clone()));
-        let (choices, focus) = self.choices.lines(width, muted);
         let question = match self.call.kind {
             acp::ToolKind::Edit => "Do you want to make this change?",
             acp::ToolKind::Delete => "Do you want to delete this?",
             acp::ToolKind::Execute => "Do you want to run this command?",
             _ => "Do you want to proceed?",
         };
-        let mut answers = vec![Line::default(), Line::raw(question)];
-        let offset = answers.len();
-        answers.extend(choices);
+        let mut answers = vec![Line::default()];
+        answers.extend(sub_render::plain(question, width));
+        let focus = self.choices.append(&mut answers, width, muted);
         let mut help = "↑/↓ or a number to choose · enter to confirm · esc to cancel".to_string();
         if self.call.raw_input.is_some() && has_diff(&self.call) {
             help.push_str(" · ctrl+o raw input");
@@ -181,7 +199,7 @@ impl Permission {
         Panel {
             detail,
             answers,
-            focus: focus.map(|row| row + offset),
+            focus,
             cursor: None,
             help,
         }
@@ -272,7 +290,7 @@ impl Url {
         })
     }
 
-    fn panel(&self, width: u16, muted: bool) -> Panel {
+    fn panel(&mut self, width: u16, muted: bool) -> Panel {
         let mut detail = vec![Line::styled("Open a web page", theme::SELECTED)];
         detail.extend(sub_render::plain(&self.message, width));
         detail.push(Line::default());
@@ -280,13 +298,12 @@ impl Url {
             sub_render::plain(&self.url, width),
             theme::BOLD,
         ));
-        let (choices, focus) = self.choices.lines(width, muted);
         let mut answers = vec![Line::default()];
-        answers.extend(choices);
+        let focus = self.choices.append(&mut answers, width, muted);
         Panel {
             detail,
             answers,
-            focus: focus.map(|row| row + 1),
+            focus,
             cursor: None,
             help: "↑/↓ or a number to choose · enter to confirm · esc to cancel".to_string(),
         }
@@ -356,7 +373,7 @@ impl Auth {
         Some(Answer::Authenticate(method.id().clone()))
     }
 
-    fn panel(&self, width: u16, muted: bool) -> Panel {
+    fn panel(&mut self, width: u16, muted: bool) -> Panel {
         let title = format!("{} needs you to log in", one_line(&self.agent));
         let mut detail = blocks::styled(sub_render::plain(&title, width), theme::SELECTED);
         for method in &self.methods {
@@ -385,12 +402,11 @@ impl Auth {
                 ..Panel::default()
             };
         }
-        let (choices, focus) = self.choices.lines(width, muted);
-        answers.extend(choices);
+        let focus = self.choices.append(&mut answers, width, muted);
         Panel {
             detail,
             answers,
-            focus: focus.map(|row| row + 1),
+            focus,
             cursor: None,
             help: "↑/↓ or a number to choose · enter to confirm · ctrl+c twice to quit".to_string(),
         }
@@ -409,9 +425,9 @@ mod tests {
         assert!(!guard.open(at(10_000)), "never painted");
         guard.painted(at(0));
         assert!(!guard.open(at(599)));
-        guard.key(at(590));
+        assert!(guard.key_for_draft(at(590)));
         assert!(!guard.open(at(900)));
-        guard.key(at(900));
+        assert!(guard.key_for_draft(at(900)));
         assert!(!guard.open(at(1249)));
         assert!(guard.open(at(1250)));
     }

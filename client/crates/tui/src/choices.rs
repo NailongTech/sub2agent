@@ -1,5 +1,7 @@
 //! A numbered list where nothing is selected until the user picks.
 
+use std::ops::Range;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 
@@ -26,6 +28,10 @@ pub struct Choices {
     items: Vec<Choice>,
     /// Starts empty, so that a stray Enter approves nothing.
     selected: Option<usize>,
+    /// Rows in the answer panel occupied by each label, including wraps.
+    rows: Vec<Range<usize>>,
+    /// Which choices were completely visible on the last frame.
+    visible: Range<usize>,
 }
 
 impl Choices {
@@ -33,6 +39,8 @@ impl Choices {
         Self {
             items,
             selected: None,
+            rows: Vec::new(),
+            visible: 0..0,
         }
     }
 
@@ -43,13 +51,12 @@ impl Choices {
             KeyCode::Down => self.step(1),
             KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => self.step(-1),
             KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => self.step(1),
-            KeyCode::Enter if key.modifiers.is_empty() => return self.selected,
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                return self.selected.filter(|i| self.visible.contains(i));
+            }
             KeyCode::Char(c @ '1'..='9') if key.modifiers.is_empty() => {
                 let index = usize::from(c as u8 - b'1');
-                return self
-                    .items
-                    .get(index)
-                    .is_some_and(|item| !item.disabled)
+                return (self.visible.contains(&index) && !self.items[index].disabled)
                     .then_some(index);
             }
             _ => {}
@@ -73,15 +80,19 @@ impl Choices {
         }
     }
 
-    /// The lines, and the row of the selected item.
-    pub fn lines(&self, width: u16, muted: bool) -> (Vec<Line<'static>>, Option<usize>) {
-        let mut lines = Vec::new();
-        let mut focus = None;
+    /// Append to the answer panel and keep the exact rows of each option.
+    /// Focus its last row so that a wrapped option scrolls fully into view.
+    pub fn append(
+        &mut self,
+        lines: &mut Vec<Line<'static>>,
+        width: u16,
+        muted: bool,
+    ) -> Option<usize> {
+        self.rows.clear();
+        self.visible = 0..0;
         for (index, item) in self.items.iter().enumerate() {
             let selected = self.selected == Some(index);
-            if selected {
-                focus = Some(lines.len());
-            }
+            let start = lines.len();
             let style = if muted || item.disabled {
                 theme::DIM
             } else if selected {
@@ -90,13 +101,24 @@ impl Choices {
                 ratatui::style::Style::new()
             };
             let lead = format!("{} {}. ", if selected { "❯" } else { " " }, index + 1);
-            let label = blocks::styled(
-                sub_render::plain(&one_line(&item.label), width.saturating_sub(5).max(1)),
-                style,
-            );
+            let room = width.saturating_sub(crate::editor::columns(&lead)).max(1);
+            let label = blocks::styled(sub_render::plain(&one_line(&item.label), room), style);
             lines.extend(blocks::hang(label, Span::styled(lead, style), "     "));
+            self.rows.push(start..lines.len());
         }
-        (lines, focus)
+        self.selected.map(|index| self.rows[index].end - 1)
+    }
+
+    /// A click on any visible row of a choice is its own number. Do not
+    /// infer that number from text supplied by an agent.
+    pub fn show(&mut self, rows: Range<usize>) -> impl Iterator<Item = (usize, char)> + '_ {
+        let first = self.rows.partition_point(|r| r.start < rows.start);
+        let end = self.rows.partition_point(|r| r.end <= rows.end);
+        self.visible = first..end;
+        self.visible.clone().take_while(|i| *i < 9).flat_map(|i| {
+            let digit = char::from(b'1' + i as u8);
+            self.rows[i].clone().map(move |row| (row, digit))
+        })
     }
 }
 
@@ -115,6 +137,12 @@ mod tests {
     #[test]
     fn enter_confirms_nothing_until_something_is_selected() {
         let mut c = Choices::new(vec![Choice::new("yes"), Choice::new("no")]);
+        let mut panel = Vec::new();
+        c.append(&mut panel, 20, false);
+        assert_eq!(
+            c.show(0..panel.len()).collect::<Vec<_>>(),
+            [(0, '1'), (1, '2')]
+        );
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(c.key(&key(KeyCode::Enter)), None);
         assert_eq!(c.key(&key(KeyCode::Down)), None);

@@ -153,6 +153,17 @@ fn the_editor_changes_the_draft_and_gives_the_screen_back() {
     app.see("You said: my edited");
 }
 
+// The PTY child here is bash. Killing it while the resumed job is in
+// front can leave a stopped orphan and its agent behind.
+fn exit_job_and_shell(mut app: App) {
+    app.send("/exit");
+    app.until("the shell after sub has exited", |s| {
+        !s.alternate_screen() && cursor_row(s).ends_with("shell$")
+    });
+    app.keys("exit 0\r");
+    assert!(app.ended());
+}
+
 #[test]
 fn ctrl_z_suspends_and_fg_comes_back() {
     let mut app = App::in_shell();
@@ -167,6 +178,43 @@ fn ctrl_z_suspends_and_fg_comes_back() {
     });
     app.keys("\r");
     app.see("You said: kept draft");
+    exit_job_and_shell(app);
+}
+
+#[test]
+fn a_burst_of_keys_never_loses_the_first_key_of_the_next_batch() {
+    let mut app = App::sized(Value::Null, 600, 30);
+    app.see("for shortcuts");
+    // Cross two 256-event input batches in one PTY write.
+    let prompt = format!("{}A{}B", "x".repeat(256), "y".repeat(255));
+    app.keys(&format!("{prompt}\r"));
+    app.until("both boundary characters in the answer", |s| {
+        s.contents()
+            .replace('\n', "")
+            .contains(&format!("You said: {prompt}"))
+    });
+}
+
+#[test]
+fn ctrl_z_and_fg_repeatedly_resume_without_needing_an_extra_key() {
+    let mut app = App::in_shell();
+    app.see("for shortcuts");
+    app.keys("still here");
+    // No input while the UI is giving the terminal back. A leftover
+    // crossterm reader must not block the redraw until someone types.
+    for _ in 0..36 {
+        app.keys("\x1a");
+        app.until("the shell prompt", |s| {
+            !s.alternate_screen() && cursor_row(s).ends_with("shell$")
+        });
+        app.keys("fg\r");
+        app.until("the resumed draft before the next key", |s| {
+            s.alternate_screen() && cursor_row(s) == "❯ still here"
+        });
+    }
+    app.keys("\r");
+    app.see("You said: still here");
+    exit_job_and_shell(app);
 }
 
 #[test]

@@ -24,6 +24,72 @@ pub enum Start {
     Reopen(Box<acp::SessionInfo>),
 }
 
+/// Host list metadata is for display. An action always checks the
+/// generation again when loading a live session.
+pub fn agent_id(info: &acp::SessionInfo) -> Option<&str> {
+    info.meta.as_ref()?.get("com.subagent/agentId")?.as_str()
+}
+
+fn status(info: &acp::SessionInfo) -> Option<&serde_json::Value> {
+    info.meta.as_ref()?.get("com.subagent/status")
+}
+
+pub fn generation(info: &acp::SessionInfo) -> Option<&str> {
+    let status = status(info)?;
+    if status.get("runtime")?.as_str()? != "live" {
+        return None;
+    }
+    status.get("generation")?.as_str().filter(|g| !g.is_empty())
+}
+
+pub fn background(info: &acp::SessionInfo) -> bool {
+    status(info).and_then(|s| s["background"].as_bool()) == Some(true)
+}
+
+pub fn has_turn(info: &acp::SessionInfo) -> bool {
+    status(info).is_some_and(|s| {
+        s.get("lastOutcome").is_some()
+            || matches!(s["activity"].as_str(), Some("running" | "waiting"))
+    })
+}
+
+pub fn state(info: &acp::SessionInfo) -> String {
+    let Some(s) = status(info) else {
+        return String::new();
+    };
+    let label = match s["runtime"].as_str() {
+        Some("starting") => "starting",
+        Some("live") => match s["activity"].as_str() {
+            Some("running") => "running",
+            Some("waiting") => "waiting",
+            _ => "idle",
+        },
+        _ => match s["lastOutcome"].as_str() {
+            Some("end_turn") => "completed",
+            Some("failed") => "failed",
+            Some("interrupted" | "cancelled") => "interrupted",
+            _ => "history",
+        },
+    };
+    if background(info) {
+        format!("{label}, in background")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn detail(info: &acp::SessionInfo) -> String {
+    [
+        state(info),
+        agent_id(info).unwrap_or_default().to_owned(),
+        time(info).map(ago).unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// The conversations of a folder, newest first as far as times are known.
 pub async fn list(
     connection: &AgentConnection,
@@ -94,7 +160,7 @@ pub fn items(sessions: Vec<acp::SessionInfo>, current: Option<&acp::SessionId>) 
                 Some(title) if !title.is_empty() => title.to_string(),
                 _ => format!("Untitled {}", session.session_id),
             },
-            detail: time(&session).map(ago).unwrap_or_default(),
+            detail: detail(&session),
             hidden: session.session_id.to_string(),
             current: current == Some(&session.session_id),
             action: Action::Reopen(Box::new(session)),
@@ -125,6 +191,33 @@ fn ago(time: DateTime<Utc>) -> String {
         1440..10080 => format!("{}d ago", minutes / 1440),
         _ => time.with_timezone(&Local).format("%Y-%m-%d").to_string(),
     }
+}
+
+pub(crate) fn rank(info: &acp::SessionInfo) -> u8 {
+    match status(info).and_then(|s| s["activity"].as_str()) {
+        Some("waiting") => 0,
+        Some("running") => 1,
+        _ if generation(info).is_some() => 2,
+        _ => 3,
+    }
+}
+
+pub(crate) fn load_request(
+    info: &acp::SessionInfo,
+    cwd: PathBuf,
+    dirs: Vec<PathBuf>,
+    host: bool,
+) -> acp::LoadSessionRequest {
+    let mut request =
+        acp::LoadSessionRequest::new(info.session_id.clone(), cwd).additional_directories(dirs);
+    if host && let Some(generation) = generation(info) {
+        request.meta = Some(
+            [("com.subagent/generation".to_string(), generation.into())]
+                .into_iter()
+                .collect(),
+        );
+    }
+    request
 }
 
 #[cfg(test)]

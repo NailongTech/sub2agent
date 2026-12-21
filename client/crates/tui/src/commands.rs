@@ -11,6 +11,8 @@ pub struct Known<'a> {
     pub caps: Option<&'a AgentCaps>,
     /// Other agents are configured.
     pub agents: bool,
+    pub handoff: bool,
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,11 @@ pub enum Run {
     Help,
     Theme,
     Agent,
+    Handoff,
     Vim,
+    Attach,
+    Background,
+    Rename,
     Login,
     Logout,
     AddDir,
@@ -87,11 +93,40 @@ pub const OWN: &[Own] = &[
     },
     Own {
         name: "resume",
-        aliases: &["continue"],
+        aliases: &["continue", "sessions"],
         about: "Go on with an earlier conversation",
         input: Some("[search]"),
         run: Run::Resume,
-        works: |known| known.caps.is_some_and(can_choose),
+        works: |known| known.managed || known.caps.is_some_and(can_choose),
+        ..PLAIN
+    },
+    Own {
+        name: "background",
+        aliases: &["bg"],
+        about: "Keep this turn running and return to the agent picker",
+        run: Run::Background,
+        works: |known| known.caps.is_some_and(AgentCaps::host_background),
+        ..PLAIN
+    },
+    Own {
+        name: "rename",
+        input: Some("<title>"),
+        about: "Rename this conversation in the Host",
+        run: Run::Rename,
+        works: |known| known.caps.is_some_and(AgentCaps::host_rename),
+        ..PLAIN
+    },
+    Own {
+        name: "attach",
+        aliases: &["tasks"],
+        about: "Join live work in this folder",
+        run: Run::Attach,
+        works: |known| {
+            known.managed
+                || known
+                    .caps
+                    .is_some_and(|caps| caps.host_session() && caps.list_sessions())
+        },
         ..PLAIN
     },
     Own {
@@ -147,6 +182,20 @@ pub const OWN: &[Own] = &[
         about: "Switch to another configured agent",
         run: Run::Agent,
         works: |known| known.agents,
+        ..PLAIN
+    },
+    Own {
+        name: "handoff",
+        about: "Preview notes for another agent",
+        run: Run::Handoff,
+        works: |known| {
+            known.handoff
+                && known.session.is_some_and(|s| {
+                    s.blocks()
+                        .iter()
+                        .any(|b| matches!(b.kind, sub_core::BlockKind::User(_)))
+                })
+        },
         ..PLAIN
     },
     Own {

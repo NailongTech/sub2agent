@@ -147,6 +147,76 @@ fn export_saves_markdown_and_never_overwrites() {
 }
 
 #[test]
+fn ctrl_c_in_the_transcript_preserves_the_hidden_draft() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    app.keys("draft for later");
+    app.keys(CTRL_O);
+    app.see("Transcript · / search");
+    app.keys(crate::CTRL_C);
+    app.until("the original draft", |s| {
+        crate::harness::cursor_row(s) == "❯ draft for later"
+    });
+    assert!(!app.text().contains("again to exit"));
+}
+
+#[test]
+fn transcript_search_paste_never_goes_into_the_hidden_draft() {
+    let mut app = App::mock(reply("needle"));
+    app.send("look for this");
+    app.see("needle");
+    app.keys("keep me");
+    app.keys(CTRL_O);
+    app.see("Transcript · / search");
+    app.keys("\x1b[200~ignored\x1b[201~");
+    app.keys("/\x1b[200~needle\x1b[201~\r");
+    app.see("\"needle\" · n next");
+    app.keys("q");
+    app.until("the unchanged draft", |s| {
+        crate::harness::cursor_row(s) == "❯ keep me"
+    });
+}
+
+#[test]
+fn transcript_jumps_to_the_actual_prompt_without_a_stale_sticky_row() {
+    let mut app = App::mock(reply("short reply"));
+    for prompt in ["first question", "second question", "third question"] {
+        app.send(prompt);
+        app.until("the response", |s| {
+            s.contents()
+                .split_once(prompt)
+                .is_some_and(|(_, rest)| rest.contains("short reply"))
+        });
+    }
+    app.keys(CTRL_O);
+    app.see("Transcript · / search");
+    let first_row = |app: &App, prompt: &str| {
+        app.until(prompt, |s| {
+            s.contents()
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains(prompt))
+        });
+    };
+    app.keys("{");
+    first_row(&app, "third question");
+    app.keys("{{");
+    first_row(&app, "first question");
+    app.keys("}");
+    first_row(&app, "second question");
+    app.keys("?");
+    app.see("Transcript shortcuts");
+    app.see("previous / next prompt");
+    app.keys(ESC);
+    app.see("Transcript · / search");
+    first_row(&app, "second question");
+    app.keys("G");
+    app.see("first question");
+    app.keys("q");
+    app.see("for shortcuts");
+}
+
+#[test]
 fn the_transcript_mode_searches_and_goes_back() {
     let mut app = App::mock(Value::Null);
     for word in [
@@ -257,4 +327,272 @@ fn a_click_answers_a_question() {
     let (x, y) = place(&app, "2. No");
     app.keys(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
     app.see("kept");
+}
+
+#[test]
+fn long_chinese_picker_search_keeps_the_caret_and_newest_characters_visible() {
+    let mut app = App::sized(Value::Null, 26, 12);
+    app.see("Type a message");
+    app.keys("/theme\r");
+    app.see("No colour");
+    app.keys("这是一个长长的搜索字符串结束");
+    app.see("Nothing matches");
+    app.until("the end of the search beside the cursor", |s| {
+        let row = crate::harness::cursor_row(s);
+        let (_, column) = s.cursor_position();
+        row.ends_with("结束") && column < 26
+    });
+    app.keys("\x01");
+    app.until("the beginning of the search", |s| {
+        crate::harness::cursor_row(s).contains("这是一个")
+    });
+}
+
+#[test]
+fn a_short_terminal_still_shows_which_theme_enter_selects() {
+    let mut app = App::sized(Value::Null, 26, 5);
+    app.see("Type a message");
+    app.keys("/theme\r");
+    app.see("❯ Dark");
+    app.keys(DOWN);
+    app.see("❯ Light");
+}
+
+#[test]
+fn subagent_tools_fold_together_but_a_child_failure_remains_visible() {
+    let mut app = App::mock(json!({"turns": [{"match": "", "steps": [
+        {"update": {"sessionUpdate":"tool_call", "toolCallId":"agent", "title":"Check project",
+            "kind":"other", "status":"in_progress", "_meta":{"claudeCode":{"toolName":"Agent"}}}},
+        {"update": {"sessionUpdate":"tool_call", "toolCallId":"read", "title":"Read manifest",
+            "kind":"read", "status":"completed", "_meta":{"claudeCode":{"parentToolUseId":"agent"}}}},
+        {"update": {"sessionUpdate":"tool_call", "toolCallId":"run", "title":"Run tests",
+            "kind":"execute", "status":"failed", "rawOutput":"Failed assertion",
+            "_meta":{"claudeCode":{"parentToolUseId":"agent"}}}},
+        {"update": {"sessionUpdate":"tool_call_update", "toolCallId":"agent", "status":"completed",
+            "content":[{"type":"content","content":{"type":"text","text":"Project checked."}}]}},
+        {"text":"All results are in."}
+    ]}]}));
+    app.send("go");
+    app.see("All results are in.");
+    app.see("Project checked.");
+    app.see("2 tools · 1 failed");
+    assert!(!app.text().contains("Read manifest"));
+    app.keys(CTRL_O);
+    app.see("Read manifest");
+    app.see("Run tests");
+    app.see("Failed assertion");
+    app.keys("q");
+    app.gone("Read manifest");
+    app.see("2 tools · 1 failed");
+}
+
+#[test]
+fn long_pinned_checklist_keeps_the_active_step_in_view() {
+    let entries = (0..18)
+        .map(|i| {
+            let status = match i {
+                0..=1 => "completed",
+                2 => "in_progress",
+                _ => "pending",
+            };
+            json!({"content": format!("step {i}."), "priority": "medium", "status": status})
+        })
+        .collect::<Vec<_>>();
+    let mut app = App::sized(
+        json!({"turns": [{"match": "", "steps": [
+            {"update": {"sessionUpdate": "plan", "entries": entries}},
+            {"text": "Starting."}
+        ]}]}),
+        80,
+        20,
+    );
+    app.send("plan");
+    app.see("Starting.");
+    app.gone("Working");
+    app.gone("step 2.");
+    app.keys(CTRL_T);
+    app.see("step 2.");
+    app.see("2/18 done");
+    app.keys(CTRL_T);
+    app.gone("step 2.");
+}
+
+#[test]
+fn launcher_shows_local_workspace_and_ignores_clicks_beside_the_list() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).expect("config");
+    let command = serde_json::to_string(&[crate::harness::mock_agent().display().to_string()])
+        .expect("command");
+    let text =
+        format!("[[local.agents]]\nid = \"demo\"\nname = \"代码助手\"\ncommand = {command}\n");
+    std::fs::write(config.join("config.toml"), text).expect("config");
+    let mut setup = Setup::new(Value::Null);
+    setup.columns = 124;
+    setup.rows = 32;
+    setup.env = vec![
+        ("HOME".into(), dir.path().display().to_string()),
+        (
+            "XDG_RUNTIME_DIR".into(),
+            dir.path().join("run").display().to_string(),
+        ),
+    ];
+    let mut app = setup.start_bare(dir);
+    app.see("◈ sub");
+    app.see("Local workspace");
+    app.see("代码助手");
+    let (x, y) = place(&app, "代码助手");
+    assert!(x > 10 && y < 20, "{}", app.text());
+    app.keys(&format!("\x1b[<0;1;{y}M\x1b[<0;1;{y}m"));
+    app.keys("代码");
+    app.see("search: 代码");
+    app.keys("\r");
+    app.see("代码助手 · local");
+    app.see("Mock Fast");
+    app.see("Local Host");
+    app.send("/exit");
+    assert!(app.ended());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sub-next"))
+        .args(["host", "stop", "--config"])
+        .arg(app.dir.path().join("config/config.toml"))
+        .env("HOME", app.dir.path())
+        .env("XDG_RUNTIME_DIR", app.dir.path().join("run"))
+        .output()
+        .expect("host stop");
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn compact_footer_keeps_the_mode_model_and_context_in_view() {
+    let mut app = App::sized(
+        json!({"turns": [{"match": "", "steps": [
+            {"usage": {"used": 75, "size": 100}},
+            {"text": "Finished."}
+        ]}]}),
+        34,
+        12,
+    );
+    app.see("Type a message");
+    app.keys("test\r");
+    app.see("Finished.");
+    app.gone("Working");
+    app.until("the model beside the mode and context", |s| {
+        let text = s.contents();
+        let last = text.lines().last().unwrap_or_default();
+        last.contains("Mock Fast") && last.contains("Default") && last.contains("75%")
+    });
+}
+
+#[test]
+fn a_very_long_mode_name_does_not_overflow_the_footer() {
+    let mut app = App::mock(json!({"modes": {"currentModeId":"a", "availableModes":[
+        {"id":"a", "name":"试".repeat(33000)}, {"id":"b", "name":"B"}
+    ]}}));
+    app.see("Mock Fast");
+    app.keys("ok\r");
+    app.see("You said: ok");
+}
+
+#[test]
+fn a_dialog_too_small_to_read_cannot_be_approved() {
+    let mut app = App::mock(Value::Null);
+    app.send("edit it");
+    app.question("1. Allow once");
+    app.resize(40, 4);
+    app.see("Resize to review");
+    app.gone("1. Allow once");
+    app.keys("1");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    app.resize(80, 30);
+    app.question("1. Allow once");
+    app.keys("3");
+    app.gone("1. Allow once");
+    app.gone("Working");
+    assert!(!app.text().contains("Applied the edit"), "{}", app.text());
+}
+
+#[test]
+fn numbered_answers_only_work_when_the_option_is_visible() {
+    let options = (1..=9)
+        .map(|i| {
+            json!({
+                "optionId": i.to_string(), "name": format!("Choice {i}"), "kind": "allow_once"
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut app = App::sized(
+        json!({"turns": [{"match": "", "steps": [
+            {"permission": {
+                "tool_call": {"toolCallId":"t", "title":"Read file", "kind":"read"},
+                "options":options, "on":{"9":[{"text":"Ninth answer"}]}
+            }}
+        ]}]}),
+        48,
+        10,
+    );
+    app.see("Mock Fast");
+    app.keys("go\r");
+    app.question("1. Choice 1");
+    assert!(!app.text().contains("Choice 9"));
+    app.keys("9");
+    app.keys("\x1b[A");
+    app.see("❯ 9. Choice 9");
+    app.keys("\r");
+    app.see("Ninth answer");
+}
+
+#[test]
+fn a_wrapped_option_is_still_clickable_as_one_answer() {
+    // The continuation begins with what looks like the second number.
+    // Clicks must use the layout, not parse a number out of agent text.
+    let label = format!("{} 2. more detail", "x".repeat(32));
+    let mut app = App::sized(
+        json!({"turns": [{"match": "", "steps": [
+            {"permission": {
+                "tool_call": {"toolCallId":"t","title":"Read file","kind":"read"},
+                "options":[{"optionId":"no","name":label,"kind":"reject_once"},
+                           {"optionId":"yes","name":"Allow","kind":"allow_once"}],
+                "on":{"no":[{"text":"Refused"}], "yes":[{"text":"Allowed"}]}
+            }}
+        ]}]}),
+        40,
+        22,
+    );
+    app.see("Mock Fast");
+    app.keys("go\r");
+    app.question("2. more detail");
+    let (x, y) = place(&app, "2. more detail");
+    app.keys(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+    app.see("Refused");
+}
+
+#[test]
+fn a_resize_requires_a_fresh_view_before_answering() {
+    let mut app = App::mock(Value::Null);
+    app.send("edit it");
+    app.question("1. Allow once");
+    app.resize(72, 20);
+    // Numbered choices and mouse hitboxes may be on different rows now.
+    app.see("one moment");
+    app.keys("1");
+    app.question("1. Allow once");
+    app.keys("3");
+    app.gone("1. Allow once");
+    app.gone("Working");
+    assert!(!app.text().contains("Applied the edit"), "{}", app.text());
+}
+
+#[test]
+fn reflowing_a_form_never_sends_its_keys_to_the_draft() {
+    let mut app = App::mock(Value::Null);
+    app.send("ask");
+    app.question("The agent asks");
+    app.resize(72, 20);
+    app.see("one moment");
+    app.keys("name\x1b[200~field-value\x1b[201~");
+    app.question("The agent asks");
+    app.keys(ESC);
+    app.gone("The agent asks");
+    app.gone("Working");
+    assert_eq!(app.with(crate::harness::cursor_row), "❯");
 }

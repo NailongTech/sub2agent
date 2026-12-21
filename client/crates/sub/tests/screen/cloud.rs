@@ -1,0 +1,224 @@
+//! The server's agents in `/agent`, bare `sub-next` and `/status`, against
+//! the real `sub2agentd` on loopback.
+
+use std::process::Command;
+
+use serde_json::json;
+
+use crate::harness::{App, Setup, mock_agent};
+use crate::server::{self, Agent, Server};
+
+/// A cloud agent that says who it is.
+const CLOUD_AGENT: &str = r#"
+import json, sys
+name = sys.argv[0].rsplit("/", 1)[-1]
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    meth, mid = m.get("method"), m.get("id")
+    if meth == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif meth == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"c1"}})
+    elif meth == "session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"c1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Cloud " + name + " here"}}}})
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+    elif mid is not None and meth is not None:
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"no"}})
+"#;
+
+/// claude and codex on the server; codex has no account ready.
+fn server() -> Option<Server> {
+    let agents = ["claude", "codex"].map(|name| Agent {
+        name,
+        script: CLOUD_AGENT,
+        acp: true,
+    });
+    let server = Server::start(&agents)?;
+    let output = Command::new(server::binary()?)
+        .args(["account", "disable", "--config"])
+        .arg(server.path("server.toml"))
+        .arg("codex-1")
+        .env("HOME", server.path("server-home"))
+        .output()
+        .expect("sub2agentd account disable");
+    assert!(output.status.success(), "{output:?}");
+    Some(server)
+}
+
+/// config.toml with the server, its key and one local agent.
+fn setup(dir: &tempfile::TempDir, server: &str, key: &str) -> Setup {
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).expect("config dir");
+    let local = serde_json::to_string(&[mock_agent().display().to_string()]).expect("json");
+    let text = format!(
+        "server = {server:?}\ntoken = {key:?}\n\
+         [[local.agents]]\nid = \"second\"\nname = \"Second\"\ncommand = {local}\n"
+    );
+    std::fs::write(config.join("config.toml"), text).expect("config");
+    let mut setup =
+        Setup::new(json!({"turns": [{"match": "", "steps": [{"text": "Local here"}]}]}));
+    setup.env = vec![
+        ("HOME".into(), dir.path().display().to_string()),
+        (
+            "XDG_RUNTIME_DIR".into(),
+            dir.path().join("run").display().to_string(),
+        ),
+    ];
+    setup
+}
+
+/// Never an account's name or the user's email.
+fn assert_private(app: &App) {
+    let text = app.text();
+    for private in ["claude-1", "codex-1", "tester@example.com"] {
+        assert!(!text.contains(private), "{private} shown: {text}");
+    }
+}
+
+#[test]
+fn agent_lists_the_servers_agents_and_why_one_cannot_start() {
+    let Some(server) = server() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, &server.url, &server.key).start_in(dir);
+    app.see("Mock Fast");
+    app.send("/agent");
+    app.see("codex");
+    app.see("cloud · no account ready");
+    app.see("Second");
+    app.see("local");
+    assert_private(&app);
+    app.see("cloud · not allowed for your key");
+    // Those that can start come first, config.toml's default on top.
+    app.with(|screen| {
+        let rows = crate::harness::rows(screen);
+        let at = |name: &str| rows.find(name).expect(name);
+        assert!(
+            at("claude") < at("Second") && at("Second") < at("codex"),
+            "{rows}"
+        );
+    });
+    app.keys("codex");
+    app.keys("\r");
+    app.see("codex cannot start: no account ready");
+    app.keys(&"\x7f".repeat(5));
+    app.keys("claude");
+    app.keys("\r");
+    app.see("Switching to claude");
+    app.send("hello");
+    app.see("Cloud claude here");
+    assert_private(&app);
+    app.send("/exit");
+    assert!(app.ended(), "sub-next failed");
+}
+
+#[test]
+fn agent_says_why_there_are_no_cloud_agents() {
+    // Nothing listens on port 1.
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, "ws://127.0.0.1:1", "sub_k_unused").start_in(dir);
+    app.see("Mock Fast");
+    app.send("/agent");
+    app.see("Second");
+    app.see("No cloud agents:");
+    app.keys("\x1b");
+    app.send("/exit");
+    assert!(app.ended(), "sub-next failed");
+}
+
+#[test]
+fn bare_sub_next_starts_with_the_agent_list() {
+    let Some(server) = server() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, &server.url, &server.key).start_bare(dir);
+    app.see("Agent");
+    app.see("cloud · no account ready");
+    // config.toml's default, claude, comes first.
+    app.keys("\r");
+    app.send("hello");
+    app.see("Cloud claude here");
+    assert_private(&app);
+    app.send("/exit");
+    assert!(app.ended(), "sub-next failed");
+}
+
+#[test]
+fn bare_sub_next_says_what_to_do_when_nothing_can_start() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut setup = Setup::new(serde_json::Value::Null);
+    setup.env = vec![("HOME".into(), dir.path().display().to_string())];
+    let mut app = setup.start_bare(dir);
+    app.see("No agent can start here");
+    app.keys("\x1b");
+    app.see("sub init");
+    app.keys("\x03");
+    app.keys("\x03");
+    assert!(app.ended(), "sub-next failed");
+}
+
+#[test]
+fn status_shows_the_server_and_the_key() {
+    let Some(server) = server() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, &server.url, &server.key).start_in(dir);
+    app.see("Mock Fast");
+    app.send("/status");
+    app.see(&server.url);
+    app.see("Reachable");
+    app.see("tester");
+    app.see("valid");
+    assert_private(&app);
+    assert!(!app.text().contains(&server.key), "key shown");
+}
+
+#[test]
+fn status_says_when_the_server_does_not_answer() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, "ws://127.0.0.1:1", "sub_k_unused").start_in(dir);
+    app.see("Mock Fast");
+    app.send("/status");
+    app.see("no: ");
+    assert!(!app.text().contains("sub_k_unused"), "key shown");
+}
+
+#[test]
+fn initial_picker_can_discover_a_new_sign_in_without_restarting() {
+    let Some(server) = server() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = setup(&dir, "", "").start_bare(dir);
+    app.see("Local agents only");
+    app.keys(crate::ESC);
+    app.send("/settings");
+    app.see("default_agent");
+    // A simultaneous `sub init` completed while this window was open.
+    let path = app.dir.path().join("config/config.toml");
+    let text = std::fs::read_to_string(&path).expect("config");
+    std::fs::write(
+        &path,
+        text.replacen("server = \"\"", &format!("server = {:?}", server.url), 1)
+            .replacen("token = \"\"", &format!("token = {:?}", server.key), 1),
+    )
+    .expect("updated config");
+    app.keys(crate::ESC);
+    app.send("/agent");
+    app.see("cloud · no account ready");
+    app.keys("claude\r");
+    app.send("hello");
+    app.see("Cloud claude here");
+    app.send("/exit");
+    assert!(app.ended());
+}
+
+#[test]
+fn malformed_launch_credentials_do_not_appear_in_execution_errors() {
+    let private = "DUMMY_SENSITIVE_ARGUMENT";
+    let app = App::start(
+        tempfile::tempdir().expect("dir"),
+        &["/no/such/agent".into(), "--token".into(), private.into()],
+        100,
+        24,
+    );
+    app.see("failed to start agent");
+    assert!(!app.text().contains(private), "{}", app.text());
+}

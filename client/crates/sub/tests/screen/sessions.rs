@@ -185,9 +185,12 @@ fn a_conversation_that_is_gone_leads_back_to_the_open_one() {
 fn what_the_agent_cannot_do_is_not_offered() {
     let mut app = App::mock(without("list", stored()));
     app.see("for shortcuts");
-    app.keys("/");
+    // The agent may publish /help and /echo after the first frame, moving
+    // /clear off the first page. Filter both commands before inspecting it.
+    app.see("Mock Fast");
+    app.keys("/cle");
     app.see("/clear");
-    app.keys("res");
+    app.keys("\x7f\x7f\x7fres");
     app.see("❯ /res");
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!app.text().contains("/resume"), "{}", app.text());
@@ -209,4 +212,36 @@ fn a_conversation_without_messages_leaves_no_farewell() {
     app.see("for shortcuts");
     quit(&mut app);
     assert!(!app.text().contains("--resume"), "{}", app.text());
+}
+
+#[test]
+fn farewell_never_prints_arbitrary_agent_arguments() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("scenario.json");
+    let stored = stored().to_string().replace(
+        "{dir}",
+        &dir.path()
+            .canonicalize()
+            .expect("dir")
+            .display()
+            .to_string(),
+    );
+    std::fs::write(&path, stored).expect("scenario");
+    let agent = [
+        "sh".into(),
+        "-c".into(),
+        "exec \"$1\" --scenario \"$2\"".into(),
+        "SECRET_FAREWELL_FLAG".into(),
+        crate::harness::mock_agent().display().to_string(),
+        path.display().to_string(),
+    ];
+    let mut app = Setup::new(Value::Null).args(&["-c"]).run(dir, &agent);
+    app.see("answer of new");
+    quit(&mut app);
+    app.see("--resume=new");
+    assert!(
+        !app.text().contains("SECRET_FAREWELL_FLAG"),
+        "{}",
+        app.text()
+    );
 }

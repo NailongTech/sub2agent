@@ -21,6 +21,8 @@ const CACHE_LIMIT: usize = 512;
 enum Position {
     /// Stick to the newest output.
     Follow,
+    /// Keep a selected prompt at the top even on a short final page.
+    Prompt(usize),
     /// `item` 0 is the header, `n` is block `n - 1`.
     At { item: usize, row: usize },
 }
@@ -103,10 +105,34 @@ impl Transcript {
         self.scroll(direction * page);
     }
 
+    /// Jump by user turns, independent of the number of tool calls and
+    /// wrapped rows. Several keystrokes may arrive before the next draw.
+    pub fn jump_prompt(&mut self, forward: bool, all: &[Block]) {
+        let item = match self.position {
+            Position::Follow => all.len() + 1,
+            Position::At { item, row } => item + usize::from(row > 0 && !forward),
+            Position::Prompt(item) => item,
+        };
+        let user = |block: &Block| matches!(block.kind, BlockKind::User(_));
+        let target = if forward {
+            all.iter().skip(item).position(user).map(|n| item + n)
+        } else {
+            all.iter().take(item.saturating_sub(1)).rposition(user)
+        };
+        if let Some(index) = target {
+            self.position = Position::Prompt(index + 1);
+            self.pending = 0;
+            self.hit = None;
+        }
+    }
+
     /// Unfolds all blocks or folds them as before; returns the old state.
     pub fn expand(&mut self, all: bool) -> bool {
         let before = self.expand_all;
         self.expand_all = all;
+        if !all && let Position::Prompt(item) = self.position {
+            self.position = Position::At { item, row: 0 };
+        }
         self.flipped.clear();
         self.hit = None;
         before
@@ -235,19 +261,23 @@ impl Transcript {
         let screen = usize::from(area.height);
         let newest = (all.len(), all.last().map_or(0, |block| block.rev));
         let position = self.position;
-        let start = match position {
+        let anchor = match position {
+            Position::Prompt(item) if item <= all.len() => Some((item, 0)),
             Position::At { item, row } if self.below(item, row, screen, header, all) => {
-                let seen = *self.seen.get_or_insert(newest);
-                self.new_output = seen != newest;
-                self.new_blocks = newest.0.saturating_sub(seen.0);
-                (item, row)
+                Some((item, row))
             }
-            _ => {
-                self.position = Position::Follow;
-                self.seen = None;
-                self.new_output = false;
-                self.last_page(screen, header, all)
-            }
+            _ => None,
+        };
+        let start = if let Some(anchor) = anchor {
+            let seen = *self.seen.get_or_insert(newest);
+            self.new_output = seen != newest;
+            self.new_blocks = newest.0.saturating_sub(seen.0);
+            anchor
+        } else {
+            self.position = Position::Follow;
+            self.seen = None;
+            self.new_output = false;
+            self.last_page(screen, header, all)
         };
         self.top = start;
         self.paint(start, area, buf, header, all);
@@ -309,7 +339,11 @@ impl Transcript {
         buf: &mut Buffer,
         all: &[Block],
     ) {
-        if area.height < 4 {
+        if area.height < 4
+            || (row == 0
+                && item > 0
+                && matches!(all.get(item - 1).map(|b| &b.kind), Some(BlockKind::User(_))))
+        {
             return;
         }
         let before = item.saturating_sub(usize::from(row == 0));
@@ -453,6 +487,7 @@ impl Transcript {
             // New output may have arrived since the last frame.
             Position::Follow => self.last_page(usize::from(self.height), header, all),
             Position::At { item, row } => (item.min(all.len()), row),
+            Position::Prompt(item) => (item.min(all.len()), 0),
         };
         let mut left = pending.unsigned_abs();
         if pending < 0 {

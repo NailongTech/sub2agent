@@ -1,0 +1,178 @@
+//! The installed entry point must not interpret UI options as native PTY agents.
+#![cfg(unix)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+
+struct Project(tempfile::TempDir);
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let agent =
+            std::path::Path::new(env!("CARGO_BIN_EXE_sub-next")).with_file_name("acpc-mock-agent");
+        assert!(
+            Command::new(env!("CARGO"))
+                .args(["build", "--quiet", "-p", "acpc-mock-agent"])
+                .args(if agent.parent().is_some_and(|p| p.ends_with("release")) {
+                    vec!["--release"]
+                } else {
+                    vec![]
+                })
+                .status()
+                .unwrap()
+                .success()
+        );
+        let scenario = dir.path().join("scenario.json");
+        let settings = json!({"state_dir":dir.path().join("mock"),"turns":[
+            {"match":"","steps":[{"text":"reply to {{prompt}}"}]}]});
+        std::fs::write(&scenario, settings.to_string()).unwrap();
+        let cmd = json!([agent, "--scenario", scenario]);
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "default_agent = \"local:mock\"\n[[local.agents]]\nid = \"mock\"\ncommand = {cmd}\n"
+            ),
+        )
+        .unwrap();
+        Self(dir)
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_sub-next"))
+            .args(args)
+            .current_dir(self.0.path())
+            .env("HOME", self.0.path())
+            .env("SUB2AGENT_CONFIG", self.0.path().join("config.toml"))
+            .env("SUB2AGENT_PROG", "sub")
+            .env("XDG_RUNTIME_DIR", self.0.path().join("run"))
+            .env_remove("SUB2AGENT_SERVER")
+            .env_remove("SUB2AGENT_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = self.run(&["host", "stop"]);
+    }
+}
+
+#[test]
+fn top_level_print_continue_and_resume_reach_the_same_host_session() {
+    let project = Project::new();
+    let out = project.ok(&[
+        "--agent",
+        "local:mock",
+        "-p",
+        "first",
+        "--output-format",
+        "json",
+    ]);
+    let response: Value = serde_json::from_str(out.trim()).unwrap();
+    let id = response["session_id"].as_str().unwrap();
+    assert!(id.starts_with("s_"), "{out}");
+    assert!(out.contains("reply to first"), "{out}");
+    assert!(
+        project
+            .ok(&["-c", "-p", "second"])
+            .contains("reply to second")
+    );
+    assert!(
+        project
+            .ok(&["-r", id, "-p", "third"])
+            .contains("reply to third")
+    );
+    let listed = project.ok(&["sessions"]);
+    assert!(
+        listed.contains(id) && listed.contains("local:mock"),
+        "{listed}"
+    );
+    assert_eq!(listed.matches("local:mock").count(), 1, "{listed}");
+    let out = project.run(&["attach", "s_missing"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("this folder"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn help_names_the_installed_program_and_interactive_routes() {
+    let project = Project::new();
+    let help = project.ok(&["--help"]);
+    for word in [
+        "Usage: sub ",
+        "--agent",
+        "--resume",
+        "--print",
+        "sessions",
+        "attach",
+        "acpc",
+    ] {
+        assert!(help.contains(word), "{word}: {help}");
+    }
+    assert!(!help.contains("sub-next"), "{help}");
+}
+
+#[test]
+fn a_script_prompt_with_a_key_cannot_become_a_public_session_title() {
+    let project = Project::new();
+    let key = "sub_k_inert_example_fixture";
+    let _ = project.ok(&["-p", key]);
+    let list = project.ok(&["sessions"]);
+    assert!(
+        !list.contains(key),
+        "sensitive prompt was used as a session title"
+    );
+    let index = std::fs::read_to_string(project.0.path().join("host/sessions.json")).unwrap();
+    assert!(
+        !index.contains(key),
+        "the Host stored a credential in its index"
+    );
+}
+
+#[test]
+fn session_list_selects_the_requested_workspace_and_config() {
+    let project = Project::new();
+    let dir = project.0.path().join("nested");
+    std::fs::create_dir(&dir).unwrap();
+    let out = project.ok(&[
+        "--agent",
+        "local:mock",
+        "-C",
+        "nested",
+        "-p",
+        "nested job",
+        "--output-format",
+        "json",
+    ]);
+    let id: Value = serde_json::from_str(&out).unwrap();
+    let id = id["session_id"].as_str().unwrap();
+    let cfg = project.0.path().join("config.toml");
+    let listed = project.ok(&[
+        "sessions",
+        "--config",
+        cfg.to_str().unwrap(),
+        "-C",
+        "nested",
+    ]);
+    assert!(listed.contains(id), "{listed}");
+    assert!(!project.ok(&["sessions"]).contains(id));
+    let rows: Value =
+        serde_json::from_str(&project.ok(&["sessions", "-C", "nested", "--json"])).unwrap();
+    assert_eq!(rows[0]["session_id"], id);
+    assert_eq!(rows[0]["agent"], "local:mock");
+    assert!(
+        !rows[0].to_string().contains("generation"),
+        "only public fields belong here"
+    );
+    let other = project.run(&["attach", id]);
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("this folder"));
+}

@@ -12,6 +12,7 @@ use crate::dialog::Dialog;
 use crate::export;
 use crate::page::{Action, Page};
 use crate::picker::{Item, Picker};
+use crate::reader::{Reader, pair};
 use crate::select::{self, Press};
 use crate::{browser, theme};
 
@@ -47,6 +48,9 @@ impl App {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('o' | 'c')) {
+            return self.stop_reading();
+        }
         if let Some(query) = &mut reading.typing {
             match key.code {
                 KeyCode::Enter => {
@@ -66,12 +70,29 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('o') if ctrl => self.stop_reading(),
             KeyCode::Char('u') if ctrl => self.transcript.page(-1),
             KeyCode::Char('d') if ctrl => self.transcript.page(1),
             KeyCode::Char('l') if ctrl => self.redraw = true,
             _ if ctrl => {}
             KeyCode::Char('q') | KeyCode::Esc => self.stop_reading(),
+            KeyCode::Char('?') => {
+                let lines = vec![
+                    pair("{ / }", "previous / next prompt"),
+                    pair("/ then Enter", "search the conversation"),
+                    pair("n / N", "next / previous match"),
+                    pair("j / k", "down / up one line"),
+                    pair("PgDn / PgUp", "down / up half a screen"),
+                    pair("Space / b", "down / up a screen"),
+                    pair("g / G", "top / follow new output"),
+                    pair("q, Esc, Ctrl+C", "leave transcript view"),
+                ];
+                self.show_page(|id| Page::reader(id, Reader::fixed("Transcript shortcuts", lines)));
+            }
+            KeyCode::Char('{' | '}') => {
+                let blocks = self.session.as_ref().unwrap_or(&self.lobby).blocks();
+                self.transcript
+                    .jump_prompt(key.code == KeyCode::Char('}'), blocks);
+            }
             KeyCode::Char('/') => reading.typing = Some(String::new()),
             KeyCode::Char('n') => self.find_next(true),
             KeyCode::Char('N') => self.find_next(false),

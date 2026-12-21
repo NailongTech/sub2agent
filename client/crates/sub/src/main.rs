@@ -1,30 +1,66 @@
-//! The `sub` command line, installed as `sub-next` until it replaces the Go client.
+//! The installed `sub` and `sub2agent` client.
 
 mod acpc;
 mod agents;
 mod cloud;
 mod local;
+mod managed;
 mod print;
 mod prompt;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use sub_tui::{Ended, Options, Start};
 
 #[derive(Parser)]
-#[command(name = "sub-next", version, about)]
+#[command(
+    name="sub",version=sub_host::VERSION,
+    about="Develop in this folder with a local or cloud agent",
+    args_conflicts_with_subcommands=true,
+    after_help="Run without arguments to choose an agent. Use sub pty <agent> for the native terminal."
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[command(flatten)]
+    ui: managed::Ui,
 }
 
 #[derive(Subcommand)]
 enum Command {
     // Also, outside clap: `sub-next [pty] <agent> [flags]`, the vendor's own
     // terminal program run on the server.
-    /// Open the terminal interface on any ACP agent: `sub-next run -- <command>`
+    /// Open the full-screen agent picker
+    Ui(managed::Ui),
+    /// List conversations for this folder
+    Sessions {
+        #[command(flatten)]
+        project: managed::Project,
+        /// Return an array of the current workspace's sessions
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join an existing live session without restarting it
+    Attach {
+        id: String,
+        #[command(flatten)]
+        project: managed::Project,
+    },
+    /// Open a conversation by ID or title, or choose from the list
+    Resume {
+        id: Option<String>,
+        #[command(flatten)]
+        project: managed::Project,
+    },
+    /// Internal ACP relay with no agent filter
+    #[command(hide = true)]
+    HostRelay {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Open the terminal interface on any ACP agent: sub run -- <command>
     #[command(after_help = PRINT_HELP)]
     Run(Run),
     /// Serve ACP on stdio for an editor: a cloud agent, or local:<agent> through the Local Host
@@ -54,6 +90,14 @@ enum Command {
 
 #[derive(Args)]
 struct Run {
+    #[command(flatten)]
+    turn: Turn,
+    /// The agent and its arguments
+    #[arg(last = true, required = true)]
+    agent: Vec<String>,
+}
+#[derive(Args, Default)]
+struct Turn {
     /// Go on with the newest conversation of this folder
     #[arg(short, long, conflicts_with = "resume")]
     r#continue: bool,
@@ -68,9 +112,15 @@ struct Run {
     /// With -p: how to print
     #[arg(long, value_enum, default_value = "text", requires = "print")]
     output_format: print::Format,
-    /// The agent and its arguments
-    #[arg(last = true, required = true)]
-    agent: Vec<String>,
+}
+impl Turn {
+    fn start(&self) -> Start {
+        match &self.resume {
+            Some(wanted) => Start::Resume(wanted.clone()),
+            None if self.r#continue => Start::Continue,
+            None => Start::New,
+        }
+    }
 }
 
 #[tokio::main]
@@ -79,21 +129,59 @@ async fn main() -> anyhow::Result<()> {
     // run on the server, with Go's flags. Any word that is not one of our
     // commands names an agent.
     let mut args: Vec<_> = std::env::args_os().collect();
-    let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("-h");
+    let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
+    // As Go prints it: the npm launcher and install checks compare this line.
+    if matches!(first, "-v" | "-V" | "--version" | "version") {
+        let _ = writeln!(std::io::stdout(), "{} {}", cloud::prog(), sub_host::VERSION);
+        return Ok(());
+    }
     let ours = Cli::command()
         .get_subcommands()
         .any(|command| command.get_name() == first);
-    let native = !ours && !matches!(first, "help" | "-h" | "--help" | "-V" | "--version");
-    if native {
-        let prog = sub_pty::cli::prog_name(args.first());
+    let flag = first.split('=').next().unwrap_or_default();
+    let ui_flag = matches!(
+        flag,
+        "-c" | "--continue"
+            | "-r"
+            | "--resume"
+            | "-p"
+            | "--print"
+            | "--output-format"
+            | "--agent"
+            | "-C"
+            | "--cwd"
+            | "--config"
+            | "help"
+            | "-h"
+            | "--help"
+    );
+    let piped =
+        args.len() == 1 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal());
+    if piped || (args.len() > 1 && !ours && !ui_flag) {
         let rest = args.split_off(if first == "pty" { 2 } else { 1 });
-        std::process::exit(sub_pty::cli::main(&prog, rest).await);
+        std::process::exit(sub_pty::cli::main(&cloud::prog(), rest).await);
     }
-    let run = match Cli::parse().command {
+    args[0] = cloud::prog().into();
+    let parsed = Cli::parse_from(args);
+    let Some(command) = parsed.command else {
+        return managed::open(parsed.ui, false).await;
+    };
+    let run = match command {
+        Command::Ui(ui) => return managed::open(ui, false).await,
+        Command::Sessions { project, json } => return managed::show(project, json).await,
+        Command::Attach { id, project } => {
+            return managed::open(managed::Ui::resume(project, Some(id)), true).await;
+        }
+        Command::Resume { id, project } => {
+            return managed::open(managed::Ui::resume(project, id), false).await;
+        }
+        Command::HostRelay { config } => {
+            return tokio::task::spawn_blocking(move || local::acp(&config, "")).await?;
+        }
         Command::Run(run) => run,
         Command::Acp(args) => cloud::acp(args).await,
-        Command::Acpc(args) => return acpc::run(args),
         Command::Init(args) => cloud::init(args).await,
+        Command::Acpc(args) => return acpc::run(args),
         Command::Login(args) => cloud::login(args).await,
         Command::Sync(args) => cloud::sync(args).await,
         Command::Host {
@@ -108,33 +196,36 @@ async fn main() -> anyhow::Result<()> {
         env_remove: Vec::new(),
         cwd: None,
     };
-    if let Some(prompt) = run.print {
+    let start = run.turn.start();
+    if let Some(prompt) = run.turn.print {
         let code = print::run(print::Print {
             managed: false,
             agent,
             cwd: std::env::current_dir()?,
             prompt,
-            format: run.output_format,
-            resume: run.resume.or(run.r#continue.then_some(None)),
+            format: run.turn.output_format,
+            resume: run.turn.resume.or(run.turn.r#continue.then_some(None)),
         })
         .await;
         std::process::exit(code);
     }
-    let start = match run.resume {
-        Some(wanted) => Start::Resume(wanted),
-        None if run.r#continue => Start::Continue,
-        None => Start::New,
-    };
+    open(agent, start, std::env::current_dir()?, None).await
+}
+
+async fn open(
+    agent: acp_client::AgentCommand,
+    start: Start,
+    cwd: PathBuf,
+    profile: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let options = Options {
         agent,
-        cwd: std::env::current_dir()?,
+        cwd: cwd.clone(),
         start,
-        agents: local::config_path(None)
-            .map(|path| agents::choices(&path))
-            .unwrap_or_default(),
+        agents: agents::choices(&local::config_path(None)?).with_relay(managed::relay("")?),
     };
     if let Some(ended) = sub_tui::run(options).await? {
-        farewell(&ended);
+        farewell(&ended, &cwd, profile.as_deref());
     }
     Ok(())
 }
@@ -150,22 +241,31 @@ Exit codes with -p:
   130  interrupted";
 
 /// Says how to come back, on the normal screen.
-fn farewell(ended: &Ended) {
-    let agent = std::iter::once(&ended.agent.command).chain(&ended.agent.args);
-    // With `=` an id that starts with a dash is still no option.
-    let resume = format!("--resume={}", ended.session_id);
-    let command: Vec<_> = ["sub-next", "run", &resume, "--"]
-        .into_iter()
-        .chain(agent.map(String::as_str))
-        .map(quoted)
-        .collect();
+fn farewell(ended: &Ended, cwd: &std::path::Path, profile: Option<&std::path::Path>) {
+    let prog = quoted(&cloud::prog());
+    let resume = quoted(&format!("--resume={}", ended.session_id));
+    // A raw command can include credentials, scripts and private arguments.
+    let command = if ended.managed {
+        let mut line = format!("{prog} {resume}");
+        if std::env::current_dir().as_deref().ok() != Some(cwd) {
+            line.push_str(&format!(" -C {}", quoted(&cwd.to_string_lossy())));
+        }
+        if let Some(path) = profile {
+            line.push_str(&format!(" --config {}", quoted(&path.to_string_lossy())));
+        }
+        line
+    } else {
+        format!("{prog} run {resume} -- <original agent command>")
+    };
+    if ended.background {
+        let _ = writeln!(
+            std::io::stdout(),
+            "Task continues in the background. Keep this machine online."
+        );
+    }
     let title = ended.title.as_deref().unwrap_or("This conversation");
     // The terminal may be gone; `println!` would panic then.
-    let _ = writeln!(
-        std::io::stdout(),
-        "{title}\nResume it with:\n  {}",
-        command.join(" ")
-    );
+    let _ = writeln!(std::io::stdout(), "{title}\nResume it with:\n  {}", command);
 }
 
 /// A word as a POSIX shell needs it. Ids come from the agent, so control

@@ -27,7 +27,7 @@ pub fn render(kind: &BlockKind, width: u16, expanded: bool) -> Vec<Line<'static>
         BlockKind::Thought { text, open } => thought(text, *open, inner, expanded),
         BlockKind::Tool(call) => tool(call, width, expanded),
         BlockKind::Shell(shell) => command(shell, width, expanded),
-        BlockKind::Plan(entries) => plan(entries, width),
+        BlockKind::Plan(entries) => plan(entries, width, None),
         BlockKind::Notice { level, text } => {
             let (mark, style) = match level {
                 NoticeLevel::Info => ("· ", theme::DIM),
@@ -47,7 +47,7 @@ pub fn agent(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     // Agents like to start with empty lines; the marker belongs to the text.
     let text = lines.iter().position(|line| line.width() > 0);
     lines.drain(..text.unwrap_or(lines.len()));
-    hang(lines, Span::raw("● "), "  ")
+    hang(lines, Span::styled("● ", theme::ASK), "  ")
 }
 
 /// True when the block has more to show than its folded form.
@@ -60,7 +60,7 @@ pub fn foldable(kind: &BlockKind) -> bool {
 
 fn thought(text: &str, open: bool, width: u16, expanded: bool) -> Vec<Line<'static>> {
     let label = if open { "Thinking…" } else { "Thought" };
-    let mut head = vec![Span::styled(format!("✻ {label}"), theme::THOUGHT)];
+    let mut head = vec![Span::styled(format!("◇ {label}"), theme::THOUGHT)];
     if !expanded {
         if !open {
             head.push(Span::styled(" (ctrl+o to expand)", theme::DIM));
@@ -75,9 +75,9 @@ fn thought(text: &str, open: bool, width: u16, expanded: bool) -> Vec<Line<'stat
 
 fn tool(call: &ToolCall, width: u16, expanded: bool) -> Vec<Line<'static>> {
     let mark = match call.status {
-        acp::ToolCallStatus::Completed => Span::styled("● ", theme::OK),
-        acp::ToolCallStatus::Failed => Span::styled("● ", theme::ERROR),
-        acp::ToolCallStatus::InProgress => Span::styled("● ", theme::WARN),
+        acp::ToolCallStatus::Completed => Span::styled("✓ ", theme::OK),
+        acp::ToolCallStatus::Failed => Span::styled("✗ ", theme::ERROR),
+        acp::ToolCallStatus::InProgress => Span::styled("◌ ", theme::WARN),
         _ => Span::styled("○ ", theme::DIM),
     };
     let title = if call.title.trim().is_empty() {
@@ -94,10 +94,39 @@ fn tool(call: &ToolCall, width: u16, expanded: bool) -> Vec<Line<'static>> {
         title.push(Line::styled("…", theme::DIM));
     }
     let mut lines = hang(title, mark, "  ");
+    if !call.children.is_empty() {
+        let count = call.children.len();
+        let failed = call
+            .children
+            .iter()
+            .filter(|child| child.status == acp::ToolCallStatus::Failed)
+            .count();
+        let label = if count == 1 { "tool" } else { "tools" };
+        let failures = if failed == 0 {
+            String::new()
+        } else {
+            format!(" · {failed} failed")
+        };
+        let hint = if expanded { "" } else { " · ctrl+o to expand" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {count} {label}"), theme::DIM),
+            Span::styled(failures, theme::ERROR),
+            Span::styled(hint, theme::DIM),
+        ]));
+        if expanded {
+            for child in &call.children {
+                let details = tool(child, width.saturating_sub(4), true);
+                lines.extend(hang(details, Span::raw("    "), "    "));
+            }
+        }
+    }
 
     let inner = width.saturating_sub(5).max(1);
     let mut body = tool_body(call, inner, expanded);
     if body.is_empty() {
+        if !call.children.is_empty() && call.status == acp::ToolCallStatus::Completed {
+            return lines;
+        }
         let note = match call.status {
             acp::ToolCallStatus::Completed => "Done",
             acp::ToolCallStatus::Failed => "Failed",
@@ -106,7 +135,7 @@ fn tool(call: &ToolCall, width: u16, expanded: bool) -> Vec<Line<'static>> {
         };
         body.push(Line::styled(note, theme::DIM));
     }
-    lines.extend(hang(body, Span::styled("  ⎿  ", theme::DIM), "     "));
+    lines.extend(hang(body, Span::styled("  └─ ", theme::DIM), "     "));
     lines
 }
 
@@ -158,7 +187,7 @@ fn command(shell: &Shell, width: u16, expanded: bool) -> Vec<Line<'static>> {
         body.extend(styled(sub_render::plain(&text, inner), style));
     }
     if !body.is_empty() {
-        lines.extend(hang(body, Span::styled("  ⎿  ", theme::DIM), "     "));
+        lines.extend(hang(body, Span::styled("  └─ ", theme::DIM), "     "));
     }
     lines
 }
@@ -257,25 +286,51 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "line" } else { "lines" }
 }
 
-fn plan(entries: &[acp::PlanEntry], width: u16) -> Vec<Line<'static>> {
+/// Transcript checklists show every item. A pinned checklist starts near
+/// the active step, retaining its heading and progress even when cropped.
+pub fn plan(entries: &[acp::PlanEntry], width: u16, limit: Option<usize>) -> Vec<Line<'static>> {
+    use acp::PlanEntryStatus::{Completed, InProgress};
+    let completed = entries
+        .iter()
+        .filter(|entry| entry.status == Completed)
+        .count();
     let mut lines = vec![Line::from(vec![
-        Span::raw("● "),
+        Span::styled("◇ ", theme::ACCENT),
         Span::styled("Plan", theme::BOLD),
+        Span::styled(format!("  {completed}/{} done", entries.len()), theme::DIM),
     ])];
-    let inner = width.saturating_sub(7).max(1);
-    for (index, entry) in entries.iter().enumerate() {
+    let mut start = 0;
+    if let Some(limit) = limit {
+        let active = entries
+            .iter()
+            .position(|e| e.status == InProgress)
+            .or_else(|| entries.iter().position(|e| e.status != Completed))
+            .unwrap_or(entries.len());
+        let room = limit.saturating_sub(1);
+        start = active
+            .saturating_sub(room / 3)
+            .min(entries.len().saturating_sub(room));
+    }
+    for entry in &entries[start..] {
         let (mark, style) = match entry.status {
-            acp::PlanEntryStatus::Completed => ("☒ ", theme::DIM),
-            acp::PlanEntryStatus::InProgress => ("☐ ", theme::SELECTED),
-            _ => ("☐ ", Style::new()),
+            Completed => ("  ✓ ", theme::DIM),
+            InProgress => ("  ❯ ", theme::SELECTED),
+            _ => ("  ○ ", Style::new()),
         };
-        let text = hang(
-            styled(sub_render::plain(&entry.content, inner), style),
-            Span::styled(mark, style),
-            "  ",
-        );
-        let lead = if index == 0 { "  ⎿  " } else { "     " };
-        lines.extend(hang(text, Span::styled(lead, theme::DIM), "     "));
+        let room = width.saturating_sub(4);
+        if let Some(limit) = limit {
+            if lines.len() == limit {
+                break;
+            }
+            let text = crate::view::cut(&crate::choices::one_line(&entry.content), room);
+            lines.push(Line::styled(format!("{mark}{text}"), style));
+        } else {
+            lines.extend(hang(
+                styled(sub_render::plain(&entry.content, room.max(1)), style),
+                Span::styled(mark, style),
+                "    ",
+            ));
+        }
     }
     lines
 }

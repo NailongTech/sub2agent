@@ -64,6 +64,11 @@ impl Setup {
         self.start_in(tempfile::tempdir().expect("dir"))
     }
 
+    /// Runs `agent` itself, such as `sub-next acp`, in place of the mock.
+    pub fn run(self, dir: tempfile::TempDir, agent: &[String]) -> App {
+        App::launch(dir, agent, &self)
+    }
+
     pub fn start_in(self, dir: tempfile::TempDir) -> App {
         let mut agent = vec![mock_agent().display().to_string()];
         if !self.scenario.is_null() {
@@ -79,6 +84,13 @@ impl Setup {
         let mut command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
         command.extend(agent);
         App::launch(dir, &command, &self)
+    }
+
+    /// Bare `sub-next`, which asks for an agent.
+    pub fn start_bare(self, dir: tempfile::TempDir) -> App {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sub-next"));
+        command.args(&self.args);
+        App::spawn(dir, command, self.columns, self.rows, &self.env)
     }
 }
 

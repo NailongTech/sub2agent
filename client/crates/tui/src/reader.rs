@@ -3,7 +3,7 @@
 
 use ratatui::text::{Line, Span};
 
-use crate::page::Panel;
+use crate::page::{Action, Panel};
 use crate::theme;
 
 /// Draws the text for a width.
@@ -12,6 +12,15 @@ pub type Write = Box<dyn Fn(u16) -> Vec<Line<'static>> + Send>;
 pub struct Reader {
     title: String,
     write: Write,
+    /// A preview can be confirmed only after it reached the screen.
+    preview: Option<Preview>,
+}
+
+struct Preview {
+    destination: String,
+    action: Action,
+    painted: bool,
+    confirmed: bool,
 }
 
 impl Reader {
@@ -19,6 +28,7 @@ impl Reader {
         Self {
             title: title.into(),
             write,
+            preview: None,
         }
     }
 
@@ -27,18 +37,65 @@ impl Reader {
         Self::new(title, Box::new(move |_| lines.clone()))
     }
 
-    pub fn panel(&self, width: u16) -> Panel {
-        let head = vec![Line::styled(format!(" {}", self.title), theme::BOLD)];
+    pub fn preview(mut self, destination: String, action: Action) -> Self {
+        self.preview = Some(Preview {
+            destination,
+            action,
+            painted: false,
+            confirmed: false,
+        });
+        self
+    }
+
+    pub fn confirm(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.confirmed = preview.painted;
+        }
+    }
+
+    pub fn take(&mut self) -> Option<Action> {
+        self.preview
+            .take_if(|preview| preview.confirmed)
+            .map(|preview| preview.action)
+    }
+
+    pub fn panel(&mut self, width: u16) -> Panel {
+        let mut title = Line::styled(format!(" {}", self.title), theme::BOLD);
+        let foot = if let Some(preview) = &mut self.preview {
+            // If the full title doesn't fit, at least show the unique,
+            // qualified destination before enabling confirmation.
+            if title.width() > usize::from(width) {
+                title = Line::styled(format!(" {}", preview.destination), theme::BOLD);
+            }
+            let keys = " Ctrl+Y confirm · Esc cancel";
+            preview.painted = title.width().max(keys.chars().count()) <= usize::from(width);
+            if preview.painted {
+                vec![
+                    Line::styled(
+                        " Review for private text. Notes go with your next message.",
+                        theme::WARN,
+                    ),
+                    Line::styled(format!("{keys} · ↑↓ scroll"), theme::BOLD),
+                ]
+            } else {
+                vec![
+                    Line::styled(" Widen terminal to confirm", theme::WARN),
+                    Line::styled(" Esc cancel", theme::DIM),
+                ]
+            }
+        } else {
+            vec![
+                Line::raw(""),
+                Line::styled(" ↑↓ pgup pgdn scroll · esc close", theme::DIM),
+            ]
+        };
         let lines = (self.write)(width.saturating_sub(1).max(1));
         Panel {
-            head,
+            head: vec![title],
             lines: lines.into_iter().map(|line| (None, line)).collect(),
             focus: None,
             cursor: None,
-            foot: vec![
-                Line::raw(""),
-                Line::styled(" ↑↓ pgup pgdn scroll · esc close", theme::DIM),
-            ],
+            foot,
         }
     }
 }
@@ -53,4 +110,28 @@ pub fn pair(name: &str, value: impl Into<String>) -> Line<'static> {
 
 pub fn heading(text: &str) -> Line<'static> {
     Line::styled(format!(" {text}"), theme::BOLD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_cannot_be_confirmed_before_rendering_or_with_an_unreadable_destination() {
+        let action = Action::Handoff(0, "confirmed notes".into());
+        let mut r = Reader::fixed(
+            "Handoff preview · cloud · codex",
+            vec![Line::raw("confirmed notes")],
+        )
+        .preview("cloud:codex".into(), action.clone());
+        r.confirm();
+        assert_eq!(r.take(), None);
+        let _ = r.panel(16);
+        r.confirm();
+        assert_eq!(r.take(), None);
+        let _ = r.panel(80);
+        r.confirm();
+        assert_eq!(r.take(), Some(action));
+        assert_eq!(r.take(), None);
+    }
 }

@@ -4,12 +4,20 @@
 #![allow(clippy::expect_used, reason = "failures should panic")]
 
 mod agents;
+mod cloud;
+#[cfg(target_os = "linux")]
+mod cloud_approval;
 mod commands;
 mod harness;
+mod host;
 mod input;
 mod sessions;
 mod speed;
 mod viewing;
+
+#[allow(dead_code, clippy::unwrap_used)]
+#[path = "../../../remote/tests/remote/server.rs"]
+mod server;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

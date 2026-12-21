@@ -15,6 +15,7 @@ mod editor;
 mod export;
 mod files;
 mod form;
+mod handoff;
 mod history;
 mod look;
 mod menu;
@@ -23,10 +24,12 @@ mod notify;
 mod outside;
 mod page;
 mod picker;
+
 mod reader;
 mod search;
 mod select;
-mod sessions;
+mod server;
+pub mod sessions;
 mod settings;
 mod shell;
 mod signals;
@@ -48,8 +51,8 @@ use crossterm::event::EventStream;
 use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-pub use app::AgentChoice;
 use app::App;
+pub use app::{AgentChoice, Agents, CloudCommand};
 pub use sessions::Start;
 use signals::Signals;
 use terminal::Screen;
@@ -64,13 +67,16 @@ pub struct Options {
     pub agent: AgentCommand,
     pub cwd: PathBuf,
     pub start: Start,
-    /// What `/agent` offers; empty hides it.
-    pub agents: Vec<AgentChoice>,
+    /// What `/agent` offers; empty hides it. Without an agent command the
+    /// interface starts with this list.
+    pub agents: Agents,
 }
 
 /// A conversation that can be reopened later.
 pub struct Ended {
     pub session_id: String,
+    pub managed: bool,
+    pub background: bool,
     pub title: Option<String>,
     /// The agent at the end, which `/agent` may have changed.
     pub agent: AgentCommand,
@@ -123,8 +129,14 @@ async fn event_loop(
     let mut dirty = false;
     let mut last = Instant::now();
     let mut bell = notify::Bell::default();
+    let picking = app.command.command.is_empty();
+    if picking {
+        app.pick_first_agent(last);
+    }
     screen.draw(|frame| view::draw(app, frame, last))?;
-    app.connect();
+    if !picking {
+        app.connect();
+    }
 
     while !app.quit {
         if let Some(text) = app.copy.take() {
@@ -143,6 +155,9 @@ async fn event_loop(
         let now = Instant::now();
         if dirty && now >= last + FRAME {
             app.expire(now);
+            if app.quit {
+                break;
+            }
             if std::mem::take(&mut app.redraw) {
                 screen.clear()?;
             }
@@ -150,7 +165,7 @@ async fn event_loop(
             let mut out = std::io::stdout();
             bell.title(&mut out, &app.title())?;
             if let Some(news) = app.news()
-                && app.away
+                && app.notify.unwrap_or(app.away)
             {
                 bell.ring(&mut out, &news)?;
             }
@@ -168,16 +183,21 @@ async fn event_loop(
             () = signals.recv() => return Ok(()),
             event = input.next() => {
                 let mut next = event;
-                for _ in 0..BATCH {
+                for index in 0..BATCH {
                     match next {
                         Some(Ok(event)) => app.input(event, Instant::now()),
                         // The terminal is gone.
                         Some(Err(_)) | None => return Ok(()),
                     }
+                    // Polling again would discard the next batch's first
+                    // event, or leave a reader waiting on the shell's tty.
+                    if index + 1 == BATCH || app.quit || app.outside.is_some() {
+                        break;
+                    }
                     // Polled with this task's own waker: the stream keeps the
                     // first one it sees.
                     next = match poll_fn(|cx| Poll::Ready(input.poll_next_unpin(cx))).await {
-                        Poll::Ready(event) if !app.quit => event,
+                        Poll::Ready(event) => event,
                         _ => break,
                     };
                 }

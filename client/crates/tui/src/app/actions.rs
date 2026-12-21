@@ -51,7 +51,10 @@ impl App {
     }
 
     pub fn show_status(&mut self) {
-        let mut lines = vec![pair("Version", env!("CARGO_PKG_VERSION"))];
+        let mut lines = vec![pair(
+            "Version",
+            option_env!("SUB2AGENT_VERSION").unwrap_or("dev"),
+        )];
         let agent = match self
             .connection
             .as_ref()
@@ -60,7 +63,13 @@ impl App {
             Some(info) => format!("{} {}", self.agent_name(), info.version),
             None => self.agent_name(),
         };
-        lines.push(pair("Agent", one_line(&agent)));
+        if let Some((name, cloud)) = self.agent_label() {
+            let location = if cloud { "cloud" } else { "local" };
+            lines.push(pair("Agent", format!("{} · {location}", one_line(name))));
+            lines.push(pair("Transport", one_line(&agent)));
+        } else {
+            lines.push(pair("Agent", one_line(&agent)));
+        }
         lines.push(pair("Folder", self.cwd.display().to_string()));
         for dir in &self.dirs {
             lines.push(pair("Also", dir.display().to_string()));
@@ -92,7 +101,7 @@ impl App {
             colours.push_str(" (NO_COLOR is set)");
         }
         lines.push(pair("Theme", colours));
-        self.show_page(|id| Page::reader(id, Reader::fixed("Status", lines)));
+        self.show_status_with_server(lines);
     }
 
     pub fn show_context(&mut self) {
@@ -160,7 +169,25 @@ impl App {
         self.page = None;
         self.chosen_look = choice;
         self.look = look::current(choice);
-        match look::save(choice) {
+        let save = || -> Result<(), String> {
+            use sub_wire::config::{self, TuiTheme};
+            let path = config::default_client_path().map_err(|e| e.to_string())?;
+            let prefs = config::read_client_file(&path)
+                .map_err(|e| e.to_string())?
+                .tui;
+            if prefs.theme.is_some() {
+                let theme = match choice {
+                    Look::Dark => TuiTheme::Dark,
+                    Look::Light => TuiTheme::Light,
+                    Look::Plain => TuiTheme::Plain,
+                };
+                config::update_client(&path, |cfg| cfg.tui.theme = Some(theme))
+                    .map_err(|e| e.to_string())
+            } else {
+                look::save(choice).map_err(|e| e.to_string())
+            }
+        };
+        match save() {
             Ok(()) => self.say(
                 format!("Theme: {}", choice.name()),
                 theme::OK,

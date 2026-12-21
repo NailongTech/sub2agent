@@ -52,6 +52,10 @@ pub enum Action {
     /// The agent at this place in the list; whether the conversation goes
     /// along, once asked.
     Agent(usize, Option<bool>),
+    /// Frozen preview, only produced by an explicit confirmation.
+    Handoff(usize, String),
+    /// What the exit dialog chose.
+    Leave(crate::app::Leave),
 }
 
 pub struct Page {
@@ -82,6 +86,10 @@ pub struct Panel {
 }
 
 impl Page {
+    pub fn is_settings(&self) -> bool {
+        matches!(self.kind, Kind::Settings(_))
+    }
+
     pub fn settings(id: u64) -> Result<Self, ConfigError> {
         Ok(Self {
             id,
@@ -114,10 +122,18 @@ impl Page {
         }
     }
 
+    pub fn picker_mut(&mut self) -> Option<&mut Picker> {
+        match &mut self.kind {
+            Kind::Picker(picker) => Some(picker),
+            _ => None,
+        }
+    }
+
     /// What was chosen since the last call.
     pub fn action(&mut self) -> Option<Action> {
         match &mut self.kind {
             Kind::Picker(picker) => picker.take(),
+            Kind::Reader(reader) => reader.take(),
             _ => None,
         }
     }
@@ -148,6 +164,11 @@ impl Page {
         match &mut self.kind {
             Kind::Settings(settings) => settings.key(key),
             Kind::Picker(picker) => picker.key(key),
+            Kind::Reader(reader)
+                if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('y') =>
+            {
+                reader.confirm();
+            }
             Kind::Account(_) | Kind::Reader(_) if !matches!(key.modifiers, KeyModifiers::NONE) => {}
             Kind::Account(_) | Kind::Reader(_) => match key.code {
                 KeyCode::Up => self.wheel(-1),

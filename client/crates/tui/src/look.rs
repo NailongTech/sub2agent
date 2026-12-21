@@ -117,6 +117,10 @@ pub fn paint(look: Look, buffer: &mut Buffer) {
             continue;
         }
         cell.fg = match cell.fg {
+            // Navigation and the input rules share the same hue on white.
+            Color::Indexed(79) => Color::Indexed(23),
+            Color::Indexed(111) => Color::Indexed(25),
+            Color::Indexed(240) => Color::Indexed(250),
             // Too pale on white.
             Color::Cyan => Color::Blue,
             Color::Yellow => Color::Indexed(130),
@@ -124,6 +128,7 @@ pub fn paint(look: Look, buffer: &mut Buffer) {
             other => other,
         };
         cell.bg = match cell.bg {
+            Color::Indexed(235) => Color::Indexed(254),
             // The backgrounds of added and removed lines.
             Color::Indexed(22) => Color::Indexed(194),
             Color::Indexed(52) => Color::Indexed(224),
@@ -160,5 +165,25 @@ mod tests {
         paint(Look::Light, &mut light);
         assert_eq!(light.content[1].bg, Color::Indexed(194));
         assert_eq!(light.content[1].fg, Color::Red);
+    }
+
+    #[test]
+    fn a_selected_row_has_a_marker_and_weight_in_every_theme() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buffer.set_string(0, 0, "❯ A", crate::theme::FOCUS);
+        for look in Look::ALL {
+            let mut row = buffer.clone();
+            paint(look, &mut row);
+            let selected = &row.content[0];
+            assert_eq!(selected.symbol(), "❯");
+            assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
+            if look != Look::Plain {
+                assert_ne!(selected.fg, selected.bg);
+            }
+            if look == Look::Light {
+                assert_ne!(selected.fg, buffer.content[0].fg);
+                assert_ne!(selected.bg, buffer.content[0].bg);
+            }
+        }
     }
 }

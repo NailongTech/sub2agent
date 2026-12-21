@@ -8,13 +8,15 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use sub_core::{Phase, Queued, Session};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Places, Stage};
 use crate::choices::one_line;
 use crate::modes::{Modes, option_name};
 use crate::{editor, menu, theme};
 
-const SPINNER: [&str; 8] = ["·", "✢", "✶", "✻", "✽", "✻", "✶", "✢"];
+const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠴", "⠦", "⠧", "⠇"];
 const QUEUE_ROWS: usize = 3;
 const MENU_ROWS: u16 = 8;
 /// Rows of the conversation that stay visible above a long question.
@@ -24,6 +26,9 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     let screen = frame.area();
     app.places = Places::default();
     if screen.is_empty() {
+        if let Some(open) = &mut app.dialog {
+            open.guard.resized();
+        }
         return;
     }
     // Built from the bottom up; the conversation gets what is left.
@@ -48,7 +53,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         draw_plan(app, frame, &mut rest);
         draw_status(app, frame, &mut rest, now);
     }
-    let header = header(app);
+    let header = header(app, rest.width);
     let blocks = app.session.as_ref().unwrap_or(&app.lobby).blocks();
     app.transcript
         .draw(rest, frame.buffer_mut(), &header, blocks);
@@ -66,7 +71,8 @@ fn draw_reading(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let mark = one_line(&app.transcript.mark);
     let (text, style) = match (&reading.typing, reading.found) {
         (Some(query), _) => {
-            let text = format!("/{}", one_line(query));
+            let shown = tail(&one_line(query), area.width.saturating_sub(2));
+            let text = format!("/{shown}");
             let x = area.x + editor::columns(&text).min(area.width.saturating_sub(1));
             frame.set_cursor_position(Position { x, y: area.y });
             (text, Style::new())
@@ -80,7 +86,12 @@ fn draw_reading(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
             theme::DIM,
         ),
         (None, None) => (
-            "Transcript · / search · j/k scroll · g/G top/end · q to go back".to_string(),
+            if area.width >= 66 {
+                "Transcript · / search · { } prompts · j/k scroll · ? keys · q back"
+            } else {
+                "Transcript · / search · ? keys · q back"
+            }
+            .to_string(),
             theme::DIM,
         ),
     };
@@ -96,21 +107,21 @@ fn draw_plan(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
         .blocks()
         .iter()
         .rev()
-        .find(|block| matches!(block.kind, sub_core::BlockKind::Plan(_)));
+        .find_map(|block| match &block.kind {
+            sub_core::BlockKind::Plan(entries) => Some(entries),
+            _ => None,
+        });
     let lines = match plan {
-        Some(block) => crate::blocks::render(&block.kind, rest.width, true),
+        Some(entries) => {
+            crate::blocks::plan(entries, rest.width, Some(usize::from(rest.height / 3)))
+        }
         None => vec![Line::styled(
             "  No checklist yet (ctrl+t hides this)",
             theme::DIM,
         )],
     };
-    let rows = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .min(rest.height / 3);
-    let area = take(rest, rows);
-    // The unfinished part matters most when it does not all fit.
-    let skip = lines.len().saturating_sub(usize::from(rows));
-    put(frame, area, &lines[skip..]);
+    let area = take(rest, u16::try_from(lines.len()).unwrap_or(u16::MAX));
+    put(frame, area, &lines);
 }
 
 /// Cuts `rows` off the bottom of `rest`.
@@ -134,57 +145,121 @@ fn rule(width: u16) -> String {
     "─".repeat(usize::from(width))
 }
 
-/// `text` cut to `width` columns, with an ellipsis if something is missing.
+/// Cuts at terminal cell boundaries, keeping graphemes such as emoji whole.
 pub fn cut(text: &str, width: u16) -> String {
-    if editor::columns(text) <= width {
-        return text.to_string();
-    }
-    let mut kept = String::new();
-    for c in text.chars() {
-        kept.push(c);
-        if editor::columns(&kept) >= width {
-            kept.pop();
-            break;
-        }
-    }
-    if width > 0 {
-        kept.push('…');
-    }
-    kept
+    clipped(text, width, false)
 }
 
-/// A rule with the conversation's title near its right end.
+/// Keep the tail of a path or the text next to a search cursor.
+pub fn tail(text: &str, width: u16) -> String {
+    clipped(text, width, true)
+}
+
+fn clipped(text: &str, width: u16, suffix: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let width = usize::from(width);
+    let mut used = 0;
+    let mut keep = 0;
+    let mut glyphs = text.graphemes(true);
+    while let Some(glyph) = if suffix {
+        glyphs.next_back()
+    } else {
+        glyphs.next()
+    } {
+        used += glyph.width();
+        if used > width {
+            return if suffix {
+                format!("…{}", &text[text.len() - keep..])
+            } else {
+                format!("{}…", &text[..keep])
+            };
+        }
+        // Reserve space for an ellipsis only if truncation is necessary.
+        if used < width {
+            keep += glyph.len();
+        }
+    }
+    text.to_string()
+}
+
+/// A selected agent and the machine its process runs on. A generic ACP
+/// connection may have no trusted placement information.
+fn agent_label(app: &App, width: u16) -> String {
+    if let Some((name, cloud)) = app.agent_label() {
+        let place = if cloud { " · cloud" } else { " · local" };
+        let room = width.saturating_sub(editor::columns(place));
+        if room >= 2 {
+            return format!("{}{place}", cut(&one_line(name), room));
+        }
+        return cut(&one_line(name), width);
+    }
+    cut(&one_line(&app.agent_name()), width)
+}
+
+/// Keep agent placement and title by the prompt when the transcript has
+/// scrolled beyond the opening header.
 fn titled_rule(app: &App, width: u16) -> Line<'static> {
     let title = app.session.as_ref().and_then(Session::title);
     let title = cut(&one_line(title.unwrap_or("")), width / 2);
-    if title.is_empty() {
-        return Line::styled(rule(width), theme::DIM);
+    let mut spans = Vec::new();
+    let mut room = width;
+    if width >= 22 && app.agent_label().is_some() {
+        let agent = agent_label(app, (width / 2).min(36));
+        spans.push(Span::styled("── ", theme::RULE));
+        spans.push(Span::styled(format!("{agent} "), theme::SELECTED));
+        room -= editor::columns(&agent) + 4;
     }
-    let left = width.saturating_sub(editor::columns(&title) + 4);
-    Line::styled(format!("{} {title} ──", rule(left)), theme::DIM)
+    let title = cut(&title, room.saturating_sub(6));
+    if title.is_empty() {
+        spans.push(Span::styled(rule(room), theme::RULE));
+    } else {
+        spans.push(Span::styled(
+            rule(room - editor::columns(&title) - 4),
+            theme::RULE,
+        ));
+        spans.push(Span::styled(format!(" {title} ──"), theme::DIM));
+    }
+    Line::from(spans)
 }
 
-fn header(app: &App) -> Vec<Line<'static>> {
+fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     let home = std::env::home_dir();
     let cwd = match home.and_then(|home| app.cwd.strip_prefix(home).ok()) {
         Some(path) if path.as_os_str().is_empty() => "~".to_string(),
         Some(path) => format!("~{}{}", std::path::MAIN_SEPARATOR, path.display()),
         None => app.cwd.display().to_string(),
     };
+    let prefix = if width >= 32 {
+        "  Local workspace  "
+    } else {
+        "  "
+    };
+    let cwd = tail(
+        &one_line(&cwd),
+        width.saturating_sub(editor::columns(prefix)),
+    );
+    let mut brand = Line::from(vec![Span::styled("◈ sub", theme::SELECTED)]);
+    let launching = app.stage == Stage::Picking && app.page.is_some();
+    if !launching {
+        let peer = cut(&one_line(&app.agent_name()), width.saturating_sub(10));
+        if !peer.is_empty() {
+            brand.push_span(Span::styled(format!("  /  {peer}"), theme::BOLD));
+        }
+    }
+    let version = option_env!("SUB2AGENT_VERSION").unwrap_or("dev");
+    let version = cut(&one_line(version), 20);
+    let gap = usize::from(width).saturating_sub(brand.width() + version.width());
+    if gap >= 3 {
+        brand.push_span(Span::styled(
+            format!("{}{version}", " ".repeat(gap)),
+            theme::DIM,
+        ));
+    }
     vec![
-        Line::from(vec![
-            Span::styled("✻ ", theme::ACCENT),
-            Span::styled("sub", theme::BOLD),
-            Span::styled(
-                format!(
-                    " v{} · {}",
-                    env!("CARGO_PKG_VERSION"),
-                    one_line(&app.agent_name())
-                ),
-                theme::DIM,
-            ),
-        ]),
-        Line::styled(format!("  {}", one_line(&cwd)), theme::DIM),
+        brand,
+        Line::from(vec![Span::styled(prefix, theme::DIM), Span::raw(cwd)]),
     ]
 }
 
@@ -201,8 +276,17 @@ fn draw_status(app: &App, frame: &mut Frame<'_>, rest: &mut Rect, now: Instant) 
             format!("{time} · esc to stop"),
         ),
         (Stage::Connecting, _) => {
-            let name = cut(&one_line(&app.agent_name()), 40);
-            (format!("Starting {name}…"), time)
+            let name = app
+                .target_name()
+                .map_or_else(|| agent_label(app, 40), |name| cut(&one_line(name), 40));
+            (
+                format!("Starting {name}…"),
+                if app.target_name().is_some() {
+                    format!("{time} · esc to cancel")
+                } else {
+                    time
+                },
+            )
         }
         (Stage::Opening, _) => ("Opening a session…".to_string(), time),
         (_, Phase::Running) => ("Working…".to_string(), format!("{time} · esc to interrupt")),
@@ -272,7 +356,7 @@ fn draw_composer(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     let most = usize::from(rest.height.saturating_sub(2) / 2).max(1);
     let height = total.min(most);
     let with_rules = rest.height >= 4;
-    let line = [Line::styled(rule(rest.width), theme::DIM)];
+    let line = [Line::styled(rule(rest.width), theme::RULE)];
     if with_rules {
         let area = take(rest, 1);
         put(frame, area, &line);
@@ -414,7 +498,7 @@ fn draw_menu(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     put(frame, area, &lines);
 }
 
-pub const SHORTCUTS: [(&str, &str); 25] = [
+pub const SHORTCUTS: [(&str, &str); 26] = [
     ("enter", "send, or queue while the agent works"),
     (
         "ctrl+enter, ctrl+x ctrl+s",
@@ -430,8 +514,9 @@ pub const SHORTCUTS: [(&str, &str); 25] = [
     ("ctrl+g, ctrl+x ctrl+e", "edit the prompt in $EDITOR"),
     ("ctrl+v", "paste an image"),
     ("alt+p", "choose a model, keeping the prompt"),
+    ("alt+s", "switch sessions on the Local Host"),
     ("shift+tab", "change the mode"),
-    ("ctrl+o", "transcript: all details, / to search"),
+    ("ctrl+o", "transcript · / search · { } prompts · ? keys"),
     ("ctrl+t", "show or hide the checklist"),
     ("pgup / pgdn, wheel", "scroll; click a block to fold it"),
     ("ctrl+home / ctrl+end", "top / newest output"),
@@ -466,70 +551,118 @@ fn draw_footer(app: &App, frame: &mut Frame<'_>, rest: &mut Rect) {
         return;
     }
     let area = take(rest, 1);
-    let modes = app.session.as_ref().and_then(Modes::of);
-    let left = if let Some(hint) = &app.hint {
-        Span::styled(one_line(&hint.text), hint.style)
-    } else if let Some((name, confirmed)) = modes.as_ref().and_then(|m| app.switch.shown(m)) {
-        let wait = if confirmed { "" } else { "…" };
-        Span::styled(
-            format!(
-                "{}{wait} (shift+tab to cycle) · ? for shortcuts",
-                one_line(name)
-            ),
-            theme::DIM,
-        )
-    } else if app.composer.shell {
-        Span::styled("! for shell mode · esc to leave", theme::SHELL)
-    } else {
-        Span::styled("? for shortcuts", theme::DIM)
-    };
+    let room = area.width.saturating_sub(4);
     let vim = match app.vim.as_ref().map(|vim| vim.mode) {
         _ if app.composer.shell || app.hint.is_some() => "",
         Some(crate::vim::Mode::Insert) => "-- INSERT -- ",
         Some(crate::vim::Mode::Normal) => "-- NORMAL -- ",
         None => "",
     };
-    let used = editor::columns(vim) + editor::columns(&left.content) + 2;
-    let vim = Span::styled(vim, theme::DIM);
-    put(frame, area, &[Line::from(vec![Span::raw("  "), vim, left])]);
+    let mut line = Line::from(vec![Span::raw("  "), Span::styled(vim, theme::ASK)]);
+    let room = room.saturating_sub(editor::columns(vim));
+    let modes = app.session.as_ref().and_then(Modes::of);
+    let mut help = "";
+    if let Some(hint) = &app.hint {
+        line.push_span(Span::styled(cut(&one_line(&hint.text), room), hint.style));
+    } else if app.composer.shell {
+        line.push_span(Span::styled(
+            "! for shell mode · esc to leave",
+            theme::SHELL,
+        ));
+    } else if let Some((name, confirmed)) = modes.as_ref().and_then(|m| app.switch.shown(m)) {
+        let name = cut(&one_line(name), (room / 2).max(10));
+        let wait = if confirmed { "" } else { "…" };
+        line.push_span(Span::styled(format!("{name}{wait}"), theme::ACCENT));
+        help = " (shift+tab) · ? for shortcuts";
+    } else {
+        help = "? for shortcuts";
+    }
 
-    // What does not fit beside the left part is left out.
-    let mut right = settings(app);
-    while !right.is_empty() {
-        let text = right.join(" · ");
-        let width = editor::columns(&text);
-        if used + 2 + width + 2 <= area.width {
-            let x = area.right() - width - 2;
-            frame.buffer_mut().set_string(x, area.y, text, theme::DIM);
+    // Reserve room for the model and context before offering shortcuts.
+    let space = usize::from(area.width).saturating_sub(line.width() + 4);
+    let right = settings(app, space);
+    let gap = space.saturating_sub(right.width());
+    if help.width() <= gap {
+        line.push_span(Span::styled(help, theme::DIM));
+    } else if !help.is_empty() && gap >= 18 {
+        line.push_span(Span::styled(" · ? for shortcuts", theme::DIM));
+    }
+    let pad = usize::from(area.width).saturating_sub(line.width() + right.width() + 2);
+    line.push_span(Span::raw(" ".repeat(pad)));
+    line.spans.extend(right.spans);
+    put(frame, area, &[line]);
+}
+
+/// Keep the selected model on narrow screens, and distinguish missing usage
+/// data from a real zero. Lower-priority details yield before the model.
+fn settings(app: &App, room: usize) -> Line<'static> {
+    let Some(session) = &app.session else {
+        return Line::default();
+    };
+    let option = |category| {
+        option_name(session, &category)
+            .map(|name| one_line(&name))
+            .unwrap_or_default()
+    };
+    let model = option(acp::SessionConfigOptionCategory::Model);
+    let effort = option(acp::SessionConfigOptionCategory::ThoughtLevel);
+    let share = session
+        .usage()
+        .and_then(|u| u.used.saturating_mul(100).checked_div(u.size));
+    let mut line = Line::default();
+    if !model.is_empty() && room >= 4 {
+        line.push_span(Span::raw(cut(
+            &model,
+            u16::try_from(room).unwrap_or(u16::MAX),
+        )));
+    }
+    let available = room.saturating_sub(line.width());
+    let mut context = String::new();
+    if let Some(share) = share {
+        let separator = usize::from(!model.is_empty()) * 3;
+        for text in [
+            format!("{share}% context used"),
+            format!("{share}% ctx"),
+            format!("{share}%"),
+        ] {
+            if text.width() + separator <= available {
+                context = text;
+                break;
+            }
+        }
+    }
+    let mut append = |value: String, style| {
+        if value.is_empty() {
             return;
         }
-        right.remove(0);
-    }
-}
-
-/// Model, effort and how full the context is.
-fn settings(app: &App) -> Vec<String> {
-    let Some(session) = &app.session else {
-        return Vec::new();
+        if !line.spans.is_empty() {
+            line.push_span(Span::styled(" · ", theme::DIM));
+        }
+        line.push_span(Span::styled(value, style));
     };
-    let mut parts: Vec<_> = [
-        acp::SessionConfigOptionCategory::Model,
-        acp::SessionConfigOptionCategory::ThoughtLevel,
-    ]
-    .iter()
-    .filter_map(|category| option_name(session, category))
-    .map(|name| one_line(&name))
-    .collect();
-    if let Some(usage) = session.usage()
-        && usage.size > 0
-    {
-        let percent = usage.used.saturating_mul(100) / usage.size;
-        parts.push(format!("{percent}% context used"));
+    let gaps = (usize::from(!model.is_empty()) + usize::from(!context.is_empty())) * 3;
+    if effort.width() + context.width() + gaps <= available {
+        append(effort, theme::DIM);
     }
-    parts
+    let usage_style = if share.is_some_and(|percent| percent >= 85) {
+        theme::WARN
+    } else {
+        theme::DIM
+    };
+    append(context, usage_style);
+    line
 }
 
+/// The launcher is the sole page without a transcript behind it. Keep the
+/// workspace, search and suggestions together in a single reading column.
+/// While filtering, the top stays still even when only one result remains.
 fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
+    let launching = app.stage == Stage::Picking && app.blocks().is_empty();
+    if launching {
+        let inset = rest.width.saturating_sub(76) / 2;
+        rest.x += inset;
+        rest.width -= inset * 2;
+    }
     let Some(page) = &mut app.page else {
         return;
     };
@@ -537,19 +670,53 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     if let Some(hint) = &app.hint {
         panel.foot[0] = Line::styled(format!(" {}", one_line(&hint.text)), hint.style);
     }
-    let foot = take(rest, 2);
-    put(frame, foot, &panel.foot);
     let wanted = u16::try_from(panel.lines.len()).unwrap_or(u16::MAX);
-    let fixed = u16::try_from(panel.head.len()).unwrap_or(0) + 1;
-    let area = take(rest, wanted.min(rest.height.saturating_sub(fixed)));
-    let head = take(rest, fixed - 1);
-    put(frame, head, &panel.head);
-    let top = take(rest, 1);
-    put(frame, top, &[Line::styled(rule(top.width), theme::ASK)]);
+    let mut heads = u16::try_from(panel.head.len()).unwrap_or(0);
+    if launching && rest.height >= 10 {
+        let space = rest.height;
+        let offset = space.saturating_sub(16) / 3;
+        rest.y += offset;
+        rest.height = (space - offset).min(wanted.saturating_add(heads).saturating_add(6));
+    }
+    // On short screens sacrifice whitespace and hints before the current
+    // choice. The action that Enter performs must stay visible.
+    let extra = rest.height.saturating_sub(u16::from(wanted != 0));
+    heads = heads.min(extra);
+    let spare = extra - heads;
+    let feet = spare.min(2);
+    let foot = take(rest, feet);
+    if feet == 1
+        && panel.foot[0]
+            .spans
+            .iter()
+            .all(|s| s.content.trim().is_empty())
+    {
+        put(frame, foot, &panel.foot[1..]);
+    } else {
+        put(frame, foot, &panel.foot);
+    }
+    let border = u16::from(spare > 2);
+    let above = if launching && rest.height >= heads + border + 4 {
+        3
+    } else {
+        0
+    };
+    let area = take(
+        rest,
+        wanted.min(rest.height.saturating_sub(heads + border + above)),
+    );
+    let head = take(rest, heads);
+    put(
+        frame,
+        head,
+        &panel.head[panel.head.len() - usize::from(heads)..],
+    );
+    let top = take(rest, border);
+    put(frame, top, &[Line::styled(rule(top.width), theme::RULE)]);
     if let Some(column) = panel.cursor
         && !head.is_empty()
     {
-        let x = (head.x + column).min(head.right() - 1);
+        let x = head.x.saturating_add(column).min(head.right() - 1);
         frame.set_cursor_position(Position {
             x,
             y: head.bottom() - 1,
@@ -558,6 +725,7 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
     if area.is_empty() {
         return;
     }
+    app.places.page_area = area;
     let rows = usize::from(area.height);
     page.scroll = page.scroll.min(panel.lines.len() - rows);
     if let Some(focus) = panel.focus {
@@ -584,9 +752,41 @@ fn draw_page(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect) {
 }
 
 fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Instant) {
+    let switch_hint = if app.managed()
+        && rest.width >= 52
+        && app
+            .dialog
+            .as_ref()
+            .is_some_and(|d| matches!(d.dialog, crate::dialog::Dialog::Permission(_)))
+    {
+        "· alt+s sessions "
+    } else {
+        ""
+    };
+    let identity = agent_label(
+        app,
+        rest.width
+            .saturating_sub(18 + editor::columns(switch_hint))
+            .min(45),
+    );
     let Some(open) = &mut app.dialog else {
         return;
     };
+    // No answer can be accepted until the user can see the request and
+    // the available actions. Restore the normal settling delay on resize.
+    if rest.width < 10 || rest.height < 7 {
+        open.guard.resized();
+        let area = take(rest, 1);
+        put(
+            frame,
+            area,
+            &[Line::styled(
+                " Resize to review · esc to cancel",
+                theme::WARN,
+            )],
+        );
+        return;
+    }
     let width = rest.width.saturating_sub(2).max(1);
     let muted = !open.guard.open(now);
     let panel = open.dialog.panel(width, muted);
@@ -610,7 +810,18 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
     let window = detail_height.saturating_sub(usize::from(cropped));
     open.scroll = open.scroll.min(panel.detail.len() - window);
 
-    let mut lines = vec![Line::styled(rule(rest.width), theme::ASK)];
+    let label = if identity.is_empty() {
+        " Waiting ".to_string()
+    } else {
+        format!(" Waiting · {identity} {switch_hint}")
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(label.clone(), theme::WARN),
+        Span::styled(
+            rule(rest.width.saturating_sub(editor::columns(&label))),
+            theme::RULE,
+        ),
+    ])];
     let pad = |line: &Line<'static>| {
         let mut line = line.clone();
         line.spans.insert(0, Span::raw(" "));
@@ -642,6 +853,8 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
         one_line(&hint.text)
     } else if muted {
         "one moment… (keys typed now answer nothing)".to_string()
+    } else if answers_height < panel.answers.len() && open.dialog.choices().is_some() {
+        "↑↓ move · resize to see all choices · esc cancel".to_string()
     } else {
         panel.help
     };
@@ -649,23 +862,11 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
 
     let area = take(rest, u16::try_from(lines.len()).unwrap_or(u16::MAX));
     put(frame, area, &lines);
-    // Rows that answer when clicked; a long answer's wrapped rows too.
-    let mut digit = None;
-    for (y, line) in (area.y..)
-        .zip(&lines)
-        .skip(answers_top)
-        .take(answers_height)
-    {
-        let text = crate::transcript::text_of(line);
-        let mut chars = text
-            .trim_start()
-            .trim_start_matches('❯')
-            .trim_start()
-            .chars();
-        if let (Some(c @ '1'..='9'), Some('.')) = (chars.next(), chars.next()) {
-            digit = Some(c);
+    if let Some(choices) = open.dialog.choices() {
+        for (row, digit) in choices.show(first..first + answers_height) {
+            let y = area.y + u16::try_from(answers_top + row - first).unwrap_or(0);
+            app.places.answers.push((y, digit));
         }
-        app.places.answers.extend(digit.map(|digit| (y, digit)));
     }
     if let Some((row, column)) = panel.cursor
         && (first..first + answers_height).contains(&row)
@@ -677,4 +878,17 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, rest: &mut Rect, now: Insta
         }
     }
     open.guard.painted(now);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutting_a_title_preserves_whole_emoji_sequences() {
+        assert_eq!(cut("✈️ab", 2), "…");
+        assert_eq!(cut("✈️ab", 3), "✈️…");
+        assert_eq!(cut("e\u{301}abc", 2), "e\u{301}…");
+        assert_eq!(cut("a", 0), "");
+    }
 }

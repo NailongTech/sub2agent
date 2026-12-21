@@ -206,3 +206,21 @@ fn the_title_names_the_agent_and_the_bell_rings_when_away() {
     app.send("second");
     until_seen(&app, "a bell", |seen| seen.bells == 1);
 }
+
+#[test]
+fn explicit_theme_in_config_can_be_changed_with_the_picker() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = dir.path().join("config/config.toml");
+    std::fs::create_dir_all(dir.path().join("config")).expect("dir");
+    std::fs::write(&config, "[tui]\ntheme=\"dark\"\nnotify=false\n").expect("prefs");
+    let mut app = Setup::new(Value::Null).start_in(dir);
+    app.see("Mock Fast");
+    app.send("/theme");
+    app.see("No colour");
+    app.keys(DOWN);
+    app.keys("\r");
+    app.see("Theme: Light");
+    let after = sub_wire::config::read_client_file(&config).expect("prefs");
+    assert_eq!(after.tui.theme, Some(sub_wire::config::TuiTheme::Light));
+    assert_eq!(after.tui.notify, Some(false));
+}

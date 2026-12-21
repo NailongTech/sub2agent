@@ -3,7 +3,9 @@
 
 mod actions;
 mod agents;
+mod host;
 mod sessions;
+mod status;
 mod viewing;
 
 use std::path::PathBuf;
@@ -43,7 +45,8 @@ use crate::theme;
 use crate::transcript::Transcript;
 use sessions::Previous;
 
-pub use agents::AgentChoice;
+pub use agents::{AgentChoice, Agents, CloudCommand};
+pub use host::Leave;
 pub use viewing::Reading;
 
 mod complete;
@@ -61,6 +64,7 @@ const PASTE_GAP: Duration = Duration::from_millis(5);
 
 /// Results of background work.
 pub enum Task {
+    Prepared(Arc<AgentCommand>, Result<Box<host::Prepared>, String>),
     Connected(Result<(Arc<AgentConnection>, UnboundedReceiver<AgentEvent>), ConnectError>),
     Listed(Result<Vec<acp::SessionInfo>, AcpError>),
     Opened(Result<acp::NewSessionResponse, AcpError>),
@@ -89,6 +93,8 @@ pub enum Stage {
     Open,
     /// No session and no way to get one.
     Failed,
+    /// Started without an agent; none chosen yet.
+    Picking,
 }
 
 pub struct OpenDialog {
@@ -127,6 +133,7 @@ pub struct Places {
     pub menu: Rect,
     /// The rows of the open page, with the item in each.
     pub page: Vec<(u16, usize)>,
+    pub page_area: Rect,
     /// Rows of a question's answers, with the digit that picks each.
     pub answers: Vec<(u16, char)>,
 }
@@ -186,8 +193,9 @@ pub struct App {
     watched: (bool, bool),
     /// The terminal said it lost the focus.
     pub away: bool,
+    pub notify: Option<bool>,
     /// What `/agent` offers.
-    pub agents: Vec<AgentChoice>,
+    pub agents: Agents,
     /// A conversation from another agent, sent with the next message.
     handover: Option<String>,
     /// The user's command that runs, and how many were started.
@@ -205,6 +213,15 @@ pub struct App {
     pub search: Option<crate::search::Search>,
     /// Vim keys, when switched on.
     pub vim: Option<crate::vim::Vim>,
+    /// The page of the exit dialog, while it is open.
+    leaving: Option<host::Decision>,
+    /// A permission stays unanswered while the user browses sessions.
+    session_picker: Option<u64>,
+    /// Keep an in-progress target separate from the source until ready.
+    preparing: Option<Arc<AgentCommand>>,
+    /// Unlike a connection attempt this request changes Host state.
+    confirming: bool,
+    background: bool,
 }
 
 impl App {
@@ -215,6 +232,16 @@ impl App {
         tasks: UnboundedSender<Task>,
         now: Instant,
     ) -> Self {
+        let prefs = sub_wire::config::default_client_path()
+            .and_then(|path| sub_wire::config::load_client(&path))
+            .map(|c| c.tui)
+            .unwrap_or_default();
+        let chosen_look = match prefs.theme {
+            Some(sub_wire::config::TuiTheme::Light) => Look::Light,
+            Some(sub_wire::config::TuiTheme::Dark) => Look::Dark,
+            Some(sub_wire::config::TuiTheme::Plain) => Look::Plain,
+            None => look::saved(),
+        };
         let history = crate::history::state_dir().map(|dir| dir.join("history.jsonl"));
         Self {
             composer: Composer::new(cwd.clone(), history),
@@ -252,12 +279,13 @@ impl App {
             copy: None,
             reading: None,
             show_plan: false,
-            chosen_look: look::saved(),
-            look: look::current(look::saved()),
+            chosen_look,
+            look: look::current(chosen_look),
             dirs: Vec::new(),
             watched: (false, false),
             away: false,
-            agents: Vec::new(),
+            notify: prefs.notify,
+            agents: Agents::default(),
             handover: None,
             shell: None,
             shells: 0,
@@ -267,6 +295,11 @@ impl App {
             files: complete::Files::default(),
             search: None,
             vim: crate::vim::Ui::load().vim.then(crate::vim::Vim::default),
+            leaving: None,
+            session_picker: None,
+            preparing: None,
+            confirming: false,
+            background: false,
         }
     }
 
@@ -280,15 +313,21 @@ impl App {
         .abort_handle()
     }
 
+    fn client_options() -> ClientOptions {
+        ClientOptions {
+            name: "sub".to_string(),
+            title: Some("sub".to_string()),
+            version: option_env!("SUB2AGENT_VERSION")
+                .unwrap_or("dev")
+                .to_string(),
+            terminal_auth: false,
+        }
+    }
+
     pub fn connect(&mut self) {
         self.load_history();
         let command = self.command.clone();
-        let options = ClientOptions {
-            name: "sub".to_string(),
-            title: Some("sub".to_string()),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            terminal_auth: false,
-        };
+        let options = Self::client_options();
         let job = self.spawn(async move {
             Task::Connected(AgentConnection::connect(command, &options).await)
         });
@@ -314,7 +353,10 @@ impl App {
         self.connection
             .as_ref()
             .and_then(|connection| connection.caps().agent_name().map(str::to_string))
-            .unwrap_or_else(|| self.command.command.clone())
+            .unwrap_or_else(|| match self.command.command.as_str() {
+                "" => "no agent yet".to_string(),
+                command => command.to_string(),
+            })
     }
 
     pub fn queued(&self) -> &[Queued] {
@@ -356,6 +398,7 @@ impl App {
 
     pub fn expire(&mut self, now: Instant) {
         self.hint.take_if(|hint| now >= hint.until);
+        self.leave_when_over(now);
     }
 
     fn say(&mut self, text: impl Into<String>, style: Style, now: Instant, time: Duration) {
@@ -376,6 +419,22 @@ impl App {
     pub fn task(&mut self, task: Task, now: Instant) -> Option<UnboundedReceiver<AgentEvent>> {
         let mut events = None;
         match task {
+            Task::Prepared(attempt, result) => {
+                if self
+                    .preparing
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(&attempt, active))
+                {
+                    self.preparing = None;
+                    match result {
+                        Ok(prepared) => events = Some(self.prepared(*prepared, now)),
+                        Err(why) => self.switch_failed(
+                            format!("Could not switch: {}", crate::choices::one_line(&why)),
+                            now,
+                        ),
+                    }
+                }
+            }
             Task::Connected(Ok((connection, receiver))) => {
                 // After `/agent`: its events stop with the receiver replaced.
                 if let Some(old) = self.connection.replace(connection) {
@@ -508,6 +567,19 @@ impl App {
     // ---- the agent -------------------------------------------------------
 
     pub fn agent(&mut self, event: AgentEvent, now: Instant) {
+        // The old relay may close after a background grant has already
+        // returned us to the launcher. Its exit is not a new session error.
+        if self.connection.is_none() {
+            return;
+        }
+        if matches!(event, AgentEvent::HostStatus(_))
+            && !self
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.caps().host_session())
+        {
+            return;
+        }
         let Some(event) = self.for_previous(event) else {
             return;
         };
@@ -631,12 +703,8 @@ impl App {
             match effect {
                 Effect::Prompt(message) => {
                     self.since = now;
-                    // A conversation from `/agent` goes first, not in the transcript.
-                    let content = (self.handover.take().map(acp::ContentBlock::from))
-                        .into_iter()
-                        .chain(message.content)
-                        .collect();
-                    let request = acp::PromptRequest::new(session.session_id().clone(), content);
+                    let request =
+                        acp::PromptRequest::new(session.session_id().clone(), message.content);
                     match connection.prompt(request) {
                         Ok(id) => session.prompt_sent(id),
                         Err(error) => session.prompt_failed(&error.to_string()),
@@ -682,6 +750,15 @@ impl App {
 
     /// Shows the oldest open question, or none.
     fn sync_dialog(&mut self, now: Instant) {
+        if self.leaving.is_some()
+            || self.transitioning()
+            || self
+                .page
+                .as_ref()
+                .is_some_and(|p| Some(p.id) == self.session_picker)
+        {
+            return;
+        }
         loop {
             let question = self
                 .lobby
@@ -855,17 +932,29 @@ impl App {
             Event::Paste(text) => match &mut self.dialog {
                 Some(open) if open.guard.open(now) => open.dialog.paste(&text),
                 Some(open) => {
-                    open.guard.key(now);
                     // It may be a key meant for the page underneath.
-                    if self.page.is_none() {
+                    if open.guard.key_for_draft(now) && self.page.is_none() {
                         self.composer.editor.insert(&text);
                     }
                 }
                 None => match &mut self.page {
                     Some(page) => page.paste(&text),
+                    None if self.reading.is_some() => {
+                        if let Some(query) = self.reading.as_mut().and_then(|r| r.typing.as_mut()) {
+                            query.push_str(&crate::editor::clean(&text).replace('\n', " "));
+                        }
+                    }
                     None => self.paste(&text, now),
                 },
             },
+            Event::Resize(..) => {
+                // More input can arrive in this batch, before the repaint.
+                self.places = Places::default();
+                self.selection.clear();
+                if let Some(open) = &mut self.dialog {
+                    open.guard.resized();
+                }
+            }
             Event::Mouse(mouse) => self.mouse(mouse, now),
             Event::FocusLost => self.away = true,
             Event::FocusGained => self.away = false,
@@ -889,7 +978,9 @@ impl App {
                 if let Some(page) = &mut self.page
                     && self.dialog.is_none()
                 {
-                    if let Some((_, at)) = self.places.page.iter().find(|(y, _)| *y == row) {
+                    if let Some((_, at)) = self.places.page.iter().find(|(y, _)| *y == row)
+                        && self.places.page_area.contains((column, row).into())
+                    {
                         page.click(*at);
                         self.page_work(now);
                     }
@@ -935,19 +1026,31 @@ impl App {
         if self.search.is_some() {
             return self.search_key(&key);
         }
+        if self.reading.is_some() && self.dialog.is_none() && self.page.is_none() {
+            self.selection.clear();
+            return self.reading_key(key);
+        }
         let Some(key) = self.vim_key(key) else {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.selection.clear();
-        if self.reading.is_some()
-            && self.dialog.is_none()
-            && self.page.is_none()
-            && !(ctrl && key.code == KeyCode::Char('c'))
-        {
-            return self.reading_key(key);
-        }
         match key.code {
+            KeyCode::Char('s')
+                if key.modifiers == KeyModifiers::ALT
+                    && self
+                        .dialog
+                        .as_ref()
+                        .is_none_or(|open| matches!(open.dialog, Dialog::Permission(_)))
+                    && self.leaving.is_none()
+                    && !self.transitioning()
+                    && (self.page.is_none()
+                        || self.stage == Stage::Picking
+                            && self.page.as_ref().is_some_and(|page| !page.is_settings()))
+                    && (self.managed() || self.stage == Stage::Picking) =>
+            {
+                return self.workspace_sessions(false, "");
+            }
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             KeyCode::Char('d')
                 if ctrl
@@ -962,9 +1065,12 @@ impl App {
             }
             KeyCode::PageUp | KeyCode::PageDown => {
                 let direction = if key.code == KeyCode::PageUp { -1 } else { 1 };
-                match &mut self.dialog {
-                    Some(open) => open.scroll = open.scroll.saturating_add_signed(direction * 8),
-                    None => self.transcript.page(direction),
+                if let Some(open) = &mut self.dialog {
+                    open.scroll = open.scroll.saturating_add_signed(direction * 8);
+                } else if let Some(page) = &mut self.page {
+                    page.key(&key);
+                } else {
+                    self.transcript.page(direction);
                 }
                 return;
             }
@@ -995,7 +1101,9 @@ impl App {
             }
             return;
         }
-        open.guard.key(now);
+        if !open.guard.key_for_draft(now) {
+            return;
+        }
         // Still typing the next message: it goes where it was meant to go.
         // A lone digit is rather an early answer, which must be repeated.
         let digit = matches!(key.code, KeyCode::Char('0'..='9'));
@@ -1079,9 +1187,33 @@ impl App {
     }
 
     fn close_page(&mut self, now: Instant) {
-        self.page = None;
+        let session_picker = self
+            .session_picker
+            .take()
+            .is_some_and(|id| self.page.as_ref().is_some_and(|p| p.id == id));
+        let edited = self.page.take().is_some_and(|p| p.is_settings());
+        if session_picker {
+            self.sync_dialog(now);
+            if self.stage == Stage::Picking || self.stage == Stage::Choosing {
+                self.pick_first_agent(now);
+            }
+            return;
+        }
+        if edited {
+            self.agents.refresh();
+        }
+        if self.leaving.take().is_some() {
+            self.sync_dialog(now);
+            return;
+        }
+        if self.stage == Stage::Choosing && self.managed() {
+            return self.pick_first_agent(now);
+        }
         if self.stage == Stage::Choosing {
             self.begin(Start::New, now);
+        }
+        if self.stage == Stage::Picking && !edited {
+            self.no_agent_chosen();
         }
     }
 
@@ -1102,8 +1234,9 @@ impl App {
     fn act(&mut self, action: Action, now: Instant) {
         match action {
             Action::Reopen(session) => {
-                self.page = None;
-                self.begin(Start::Reopen(session), now);
+                self.session_picker = None;
+                self.reopen_selected(session, now);
+                self.sync_dialog(now);
             }
             Action::Delete(id) => self.delete_session(id),
             Action::Copy(text) => {
@@ -1117,6 +1250,8 @@ impl App {
             Action::Diff(root, path) => self.show_change(root, path),
             Action::Theme(choice) => self.set_theme(choice, now),
             Action::Agent(at, handover) => self.agent_chosen(at, handover, now),
+            Action::Handoff(at, text) => self.confirm_handoff(at, text, now),
+            Action::Leave(leave) => self.left(leave, now),
         }
     }
 
@@ -1124,19 +1259,29 @@ impl App {
         Known {
             session: self.session.as_ref(),
             caps: self.connection.as_ref().map(|connection| connection.caps()),
-            agents: !self.agents.is_empty(),
+            agents: !self.agents.is_empty() || self.stage == Stage::Picking,
+            managed: self.managed()
+                || self.stage == Stage::Picking
+                || self.stage == Stage::Failed && self.connection.is_none(),
+            handoff: self.agents.can_offer_handoff(&self.command),
         }
     }
 
     /// Carries out a command of our own.
     fn run(&mut self, command: Run, input: &str, now: Instant) {
+        if command != Run::Exit && self.transitioning() {
+            return self.warn("Waiting for the Host to confirm the switch", now);
+        }
         match command {
+            Run::Resume if self.managed() || self.connection.is_none() => {
+                return self.workspace_sessions(false, input);
+            }
+            Run::Attach => return self.workspace_sessions(true, ""),
+            Run::Background => return self.park_turn(now),
+            Run::Rename => return self.rename(input, now),
             Run::Settings => return self.open_page(Page::settings, now),
             Run::Account => return self.open_page(Page::account, now),
-            Run::Exit => {
-                self.quit = true;
-                return;
-            }
+            Run::Exit => return self.leave(),
             Run::Copy => return self.copy_reply(input, now),
             Run::Export => return self.export(input, now),
             Run::Help => return self.show_help(),
@@ -1145,6 +1290,7 @@ impl App {
             Run::Context => return self.show_context(),
             Run::Theme => return self.choose_theme(),
             Run::Agent => return self.choose_agent(),
+            Run::Handoff => return self.choose_handoff(now),
             Run::Vim => return self.toggle_vim(now),
             Run::Clear | Run::Resume | Run::Login | Run::Logout | Run::AddDir => {}
         }
@@ -1155,16 +1301,34 @@ impl App {
             return self.warn("A conversation is still being opened", now);
         }
         match command {
-            Run::Clear => self.begin(Start::New, now),
+            Run::Clear => {
+                self.handover = None;
+                if self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.caps().host_session())
+                {
+                    self.navigate(
+                        host::Destination::Open(self.command.clone(), Start::New),
+                        now,
+                    );
+                } else {
+                    self.begin(Start::New, now);
+                }
+            }
             Run::Resume => self.choose_session(input),
             Run::Login => self.login(now),
             Run::Logout => self.logout(now),
             Run::AddDir => self.add_dir(input, now),
+
             _ => {}
         }
     }
 
     fn send(&mut self, now: Instant) {
+        if self.confirming {
+            return self.warn("Waiting for the Host", now);
+        }
         // Our own commands work without an agent, too.
         let typed = if self.composer.shell {
             Typed::Text
@@ -1174,6 +1338,10 @@ impl App {
         if let Typed::Own(command, input) = typed {
             let _ = self.composer.submit();
             return self.run(command, &input, now);
+        }
+        if self.stage == Stage::Picking {
+            self.warn("Choose an agent with /agent or press Alt+S to resume", now);
+            return;
         }
         if self.stage == Stage::Failed || self.phase() == Phase::Exited {
             self.warn("The agent is not running. Press Ctrl+C twice to quit", now);
@@ -1230,7 +1398,11 @@ impl App {
         let known = Known {
             session: self.session.as_ref(),
             caps: self.connection.as_ref().map(|connection| connection.caps()),
-            agents: !self.agents.is_empty(),
+            agents: !self.agents.is_empty() || self.stage == Stage::Picking,
+            managed: self.managed()
+                || self.stage == Stage::Picking
+                || self.stage == Stage::Failed && self.connection.is_none(),
+            handoff: self.agents.can_offer_handoff(&self.command),
         };
         self.menu
             .open(known, self.composer.editor.text())
@@ -1360,7 +1532,16 @@ impl App {
         match &mut self.session {
             Some(session) if self.stage == Stage::Open => {
                 let effects = match entry {
-                    Queued::Message(message) => session.submit(message),
+                    Queued::Message(mut message) => {
+                        // Include the reviewed context in the expected Host echo,
+                        // never the editor's history or visible message.
+                        if !message.text.trim_start().starts_with('/')
+                            && let Some(notes) = self.handover.take()
+                        {
+                            message.content.insert(0, notes.into());
+                        }
+                        session.submit(message)
+                    }
                     Queued::Shell(command) => session.submit_shell(command),
                 };
                 self.execute(effects, now);
@@ -1386,6 +1567,9 @@ impl App {
     }
 
     fn escape(&mut self, now: Instant) {
+        if self.cancel_switch(now) || self.confirming {
+            return;
+        }
         if self.dialog.is_some() {
             self.escape_dialog(now);
         } else if let Some(page) = &mut self.page {
@@ -1423,8 +1607,12 @@ impl App {
     }
 
     fn interrupt(&mut self, now: Instant) {
+        if self.cancel_switch(now) {
+            self.quit_on_repeat('c', now);
+            return;
+        }
         if self.again_is(Repeat::Quit('c'), now) {
-            self.quit = true;
+            self.leave();
             return;
         }
         if self.dialog.is_some() {
@@ -1442,7 +1630,7 @@ impl App {
 
     fn quit_on_repeat(&mut self, letter: char, now: Instant) {
         if self.repeated(Repeat::Quit(letter), now) {
-            self.quit = true;
+            self.leave();
         } else {
             let key = letter.to_ascii_uppercase();
             self.say(
