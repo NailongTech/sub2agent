@@ -13,9 +13,11 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sub_wire::acp::DisplayCaps;
 use sub_wire::config::ClientConfig;
 
 use crate::agents::{Agent, PromptCaps};
+use crate::display::{self, Update};
 use crate::index::{Index, SessionRecord};
 use crate::jsonrpc::{
     AUTH_REQUIRED, CANCELLED, INTERNAL, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, Msg,
@@ -30,14 +32,21 @@ use crate::workspace::workspace;
 pub const EXT_AGENTS: &str = "com.subagent/agents";
 pub const EXT_SESSION: &str = "com.subagent/session";
 pub const EXT_BACKGROUND: &str = "com.subagent/background";
+pub const EXT_STOP: &str = "com.subagent/stop";
+pub const EXT_RENAME: &str = "com.subagent/rename";
+pub const EXT_PRINT: &str = "com.subagent/print";
 pub const METHOD_AGENT_LIST: &str = "_com.subagent/agents/list";
 pub const METHOD_STATUS: &str = "_com.subagent/session/status";
 pub const METHOD_ATTACH: &str = "_com.subagent/session/attach";
 pub const METHOD_DETACH: &str = "_com.subagent/session/detach";
 pub const METHOD_BACKGROUND: &str = "_com.subagent/session/background";
+pub const METHOD_STOP: &str = "_com.subagent/session/stop";
+pub const METHOD_RENAME: &str = "_com.subagent/session/rename";
 /// Sent to clients with the session extension when a status changes.
 pub const METHOD_STATUS_CHANGED: &str = "_com.subagent/session/status_changed";
 pub const META_AGENT_ID: &str = "com.subagent/agentId";
+/// Display snapshot in session/list. Mutations still require live task ids.
+pub const META_STATUS: &str = "com.subagent/status";
 /// A prompt's retry key; it comes with `com.subagent/generation`.
 pub const META_OPERATION_ID: &str = "com.subagent/operationId";
 pub const META_GENERATION: &str = "com.subagent/generation";
@@ -50,8 +59,6 @@ const LIST_PAGE: usize = 50;
 const MAX_QUEUED: usize = 32;
 /// Recorded operations per session (the retry window).
 const MAX_OPS: usize = 64;
-/// Updates kept for clients that join later.
-const MAX_JOURNAL: usize = 16 << 20;
 
 /// How long things may take. Tests shorten them.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +95,9 @@ pub struct Options {
     pub log: Log,
     pub sources: Vec<Arc<dyn Source>>,
     pub timers: Timers,
+    /// What may wait for one client before it is cut off; a session keeps
+    /// a quarter of it for clients that join later. Tests shorten it.
+    pub outbox_limit: usize,
 }
 
 impl Options {
@@ -100,6 +110,7 @@ impl Options {
             log: Arc::new(|_| {}),
             sources: vec![Arc::new(Local::new())],
             timers: Timers::default(),
+            outbox_limit: crate::outbox::DEFAULT_LIMIT,
         }
     }
 }
@@ -125,8 +136,11 @@ struct State {
     log: Log,
     sources: Vec<Arc<dyn Source>>,
     timers: Timers,
+    outbox_limit: usize,
     conns: HashMap<u64, Conn>,
     live: HashMap<String, Session>,
+    /// Running and stopping generations until the agent has been reaped.
+    processes: BTreeSet<String>,
     next: u64,
     idle_since: Option<Instant>,
     stopped: bool,
@@ -137,12 +151,17 @@ struct OptIn {
     agents: bool,
     session: bool,
     background: bool,
+    stop: bool,
+    rename: bool,
+    print: bool,
 }
 
 struct Conn {
     out: Arc<Outbox>,
     default_agent: String,
+    cloud_scope: Option<String>,
     initialized: bool,
+    display: DisplayCaps,
     opt_in: OptIn,
     sessions: BTreeSet<String>,
     /// Our request id key → the session and ask it stands for.
@@ -153,10 +172,15 @@ struct Conn {
 /// One live session: a generation of an indexed session.
 struct Session {
     rec: SessionRecord,
+    /// The v1 index has a title but no provenance. Keep any existing name
+    /// on load, and any explicit rename over the harness's auto-titling.
+    keep_title: bool,
     generation: String,
     agent: Agent,
     link: Box<dyn Link>,
     ready: bool,
+    /// What the opening editor negotiated for this generation.
+    display: DisplayCaps,
     /// What the agent answered to new or load, without the session id,
     /// kept current; a client that joins gets it.
     setup: Object,
@@ -180,7 +204,7 @@ struct Session {
 enum Due {
     /// The last client vanished: work goes on for a while.
     Reconnect,
-    /// The unattended task was cancelled: the agent may wind down.
+    /// The current task was cancelled: the agent may wind down.
     Cancelled,
     /// Nothing is left to do: the agent may go.
     Unload,
@@ -212,13 +236,18 @@ struct Start {
 
 struct Prompt {
     from: u64,
-    id: Raw,
+    waiters: Vec<(u64, Raw)>,
     params: Raw,
     op: Option<String>,
 }
 
 struct Task {
     id: String,
+    /// Only the originating script is eligible to refuse a scripted ask.
+    script: Option<u64>,
+    /// The Host already fanned these blocks out. Some harnesses echo the
+    /// same blocks again. Keep fingerprints, not a second file or image.
+    echoes: VecDeque<[u8; 32]>,
     /// Who gets the answer: the sender, and those who retried it.
     waiters: Vec<(u64, Raw)>,
     op: Option<String>,
@@ -245,22 +274,36 @@ struct Op {
     outcome: Option<Result<Raw, RpcError>>,
 }
 
-#[derive(Default)]
+/// Updates kept for clients that join later. A joiner gets them all at
+/// once, so they must fit well within its outbox.
 struct Journal {
-    lines: VecDeque<Arc<[u8]>>,
+    lines: VecDeque<Update>,
     bytes: usize,
+    max: usize,
     truncated: bool,
 }
 
 impl Journal {
-    fn push(&mut self, line: Arc<[u8]>) {
-        self.bytes += line.len();
+    fn new(outbox_limit: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            max: outbox_limit / 4,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, line: Update) {
+        if !line.replayable() {
+            return;
+        }
+        self.bytes += line.size();
         self.lines.push_back(line);
-        while self.bytes > MAX_JOURNAL {
+        while self.bytes > self.max {
             let Some(old) = self.lines.pop_front() else {
                 break;
             };
-            self.bytes -= old.len();
+            self.bytes -= old.size();
             self.truncated = true;
         }
     }
@@ -295,7 +338,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 12];
     // Without randomness ids could repeat across Hosts: count instead and
     // keep them apart by time, which is still unique within this index.
@@ -352,6 +395,14 @@ fn prompt_title(params: &Raw) -> String {
         }
         let text = block.get("text").and_then(Value::as_str).unwrap_or("");
         let line = text.trim().lines().next().unwrap_or("");
+        // Approval output and handoff notes are separate context blocks.
+        // Never use a pasted key as a session label on disk or at exit.
+        if sub_wire::privacy::likely_secret(line)
+            || line.starts_with("Handoff notes from another session.")
+            || line.starts_with("I ran this command myself in ")
+        {
+            continue;
+        }
         let title: String = if line.chars().count() > 80 {
             line.chars().take(79).chain(['…']).collect()
         } else {
@@ -364,10 +415,37 @@ fn prompt_title(params: &Raw) -> String {
     String::new()
 }
 
+/// A title is copied to terminal UIs. Reject controls before trimming,
+/// including when they only occur at the beginning or end of the name.
+fn validated_title(value: &Value) -> Result<&str, RpcError> {
+    let name = value.as_str().unwrap_or_default();
+    let invalid = name.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+                '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' |
+                '\u{061c}' | '\u{200e}' | '\u{200f}'
+            )
+    });
+    let title = name.trim();
+    if invalid || title.is_empty() || title.chars().count() > 128 {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            "use a single-line title of 1 to 128 characters without control characters",
+        ));
+    }
+    Ok(title)
+}
+
+fn block_digest(block: &Value) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    // Both serde_json::Value and writing to a digest are infallible.
+    let _ = serde_json::to_writer(&mut hash, block);
+    hash.finalize().into()
+}
+
 /// The identity of a request's input, for retries.
-fn digest(method: &str, params: Option<&Raw>, keep: &[&str]) -> [u8; 32] {
-    let mut object: Object = decode(params.map(|p| &**p)).unwrap_or_default();
-    object.retain(|k, _| k != "_meta" && (keep.is_empty() || keep.contains(&k.as_str())));
+fn digest(method: &str, params: Option<&Raw>) -> [u8; 32] {
+    let object: Object = decode(params.map(|p| &**p)).unwrap_or_default();
     let mut hash = Sha256::new();
     hash.update(method.as_bytes());
     hash.update([0]);
@@ -394,8 +472,10 @@ impl Host {
                 log: opts.log,
                 sources: opts.sources,
                 timers: opts.timers,
+                outbox_limit: opts.outbox_limit,
                 conns: HashMap::new(),
                 live: HashMap::new(),
+                processes: BTreeSet::new(),
                 next: 0,
                 idle_since: Some(Instant::now()),
                 stopped: false,
@@ -422,16 +502,28 @@ impl Host {
     /// Registers a client connection whose new sessions use `default_agent`
     /// (empty: the config's default).
     pub fn connect(&self, default_agent: &str) -> ConnHandle {
+        let scope = self.with(|s| s.config().ok().as_ref().and_then(crate::cloud::scope));
+        self.connect_scoped(default_agent, scope)
+    }
+
+    pub(crate) fn connect_scoped(
+        &self,
+        default_agent: &str,
+        cloud_scope: Option<String>,
+    ) -> ConnHandle {
         self.with(|s| {
             s.next += 1;
-            let out = Arc::new(Outbox::default());
+            let out = Arc::new(Outbox::new(s.outbox_limit));
             if s.stopped {
                 out.close();
+                return ConnHandle { id: s.next, out };
             }
             let conn = Conn {
                 out: out.clone(),
                 default_agent: default_agent.into(),
+                cloud_scope,
                 initialized: false,
+                display: DisplayCaps::default(),
                 opt_in: OptIn::default(),
                 sessions: BTreeSet::new(),
                 asks: HashMap::new(),
@@ -529,10 +621,26 @@ impl Host {
             }
             s.conns.clear();
         });
+        // Stop is asynchronous so no agent can block the state lock. Keep
+        // the Host process around while those workers finish, including
+        // sessions explicitly closed just before shutdown. The bridge and
+        // the child each have one grace, plus time to reap a killed child.
+        let state = lock(&self.state);
+        let limit = state.timers.stop_grace * 2 + Duration::from_secs(1);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |s| !s.processes.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        if !state.processes.is_empty() {
+            state.logf("Host: timed out waiting for agent cleanup");
+        }
     }
 
     fn agent_event(&self, session: &str, generation: &str, event: Event) {
         self.with(|s| {
+            if matches!(event, Event::Exited(_)) {
+                s.processes.remove(generation);
+            }
             let current = s
                 .live
                 .get(session)
@@ -604,8 +712,53 @@ fn run_timers(host: &Weak<Host>) {
 }
 
 impl Session {
+    fn accepts_print(&self) -> bool {
+        self.ready && self.task.is_none() && self.asks.is_empty() && self.queue.is_empty()
+    }
+
     fn busy(&self) -> bool {
         !self.clients.is_empty() || !self.ready || self.task.is_some() || self.background.is_some()
+    }
+
+    /// The latest title is sent separately on attach so even a truncated
+    /// journal ends with the user's choice, never an old generated name.
+    fn title_update(&self) -> Msg {
+        Msg::notification(
+            "session/update",
+            raw(&json!({
+                "sessionId": self.rec.id,
+                "update": { "sessionUpdate": "session_info_update", "title": self.rec.title },
+            })),
+        )
+    }
+
+    fn stopping(&self) -> bool {
+        matches!(self.due, Some((_, Due::Cancelled)))
+    }
+
+    /// Complete a pending operation or record an immediate result. Only
+    /// completed operations age out, in completion order. A long-running
+    /// turn must survive any number of joins and detaches.
+    fn remember(&mut self, id: &str, digest: [u8; 32], outcome: Result<Raw, RpcError>) {
+        if self.ops.iter().filter(|o| o.outcome.is_some()).count() >= MAX_OPS
+            && let Some(old) = self.ops.iter().position(|o| o.outcome.is_some())
+        {
+            self.ops.remove(old);
+        }
+        self.ops.push_back(Op {
+            id: id.into(),
+            digest,
+            outcome: Some(outcome),
+        });
+    }
+
+    fn complete(&mut self, op: Option<&str>, outcome: &Result<Raw, RpcError>) {
+        if let Some(op) = op
+            && let Some(index) = self.ops.iter().position(|o| o.id == op)
+            && let Some(pending) = self.ops.remove(index)
+        {
+            self.remember(op, pending.digest, outcome.clone());
+        }
     }
 
     fn call(&mut self, method: &str, params: Raw, call: Call) {
@@ -635,6 +788,10 @@ impl State {
         }
     }
 
+    fn display(&self, conn: u64) -> DisplayCaps {
+        self.conns.get(&conn).map(|c| c.display).unwrap_or_default()
+    }
+
     fn send_line(&self, conn: u64, line: &Arc<[u8]>) {
         if let Some(c) = self.conns.get(&conn) {
             c.out.push(line.clone());
@@ -654,6 +811,9 @@ impl State {
             agents: false,
             session: false,
             background: false,
+            stop: false,
+            rename: false,
+            print: false,
         };
         self.conns.get(&conn).map_or(&NONE, |c| &c.opt_in)
     }
@@ -676,6 +836,36 @@ impl State {
 
     fn config(&self) -> Result<ClientConfig, String> {
         (self.load_config)()
+    }
+
+    fn resolve(&self, cfg: &ClientConfig, id: &str) -> Option<(Agent, Arc<dyn Source>)> {
+        self.sources
+            .iter()
+            .find_map(|src| src.resolve(cfg, id).map(|a| (a, src.clone())))
+    }
+
+    /// A client opened on a particular agent must never accidentally
+    /// resume another agent's work. A connection with no default supports
+    /// the all-agent picker. In either case cloud history is partitioned by
+    /// the effective sign-in, including when an old generation is live.
+    fn visible(&self, conn: u64, rec: &SessionRecord, scope: Option<&str>) -> bool {
+        let Some(c) = self.conns.get(&conn) else {
+            return false;
+        };
+        let default = c.default_agent.as_str();
+        if !default.is_empty()
+            && default != rec.agent
+            && rec.agent.strip_prefix("local:") != Some(default)
+            && !c.sessions.contains(&rec.id)
+        {
+            return false;
+        }
+        if rec.agent.starts_with(crate::cloud::PREFIX) {
+            return rec.source.starts_with(crate::cloud::PREFIX)
+                && c.cloud_scope.as_ref() == Some(&rec.source)
+                && scope == Some(&rec.source);
+        }
+        !rec.source.starts_with(crate::cloud::PREFIX)
     }
 
     fn agents_of(&self, cfg: &ClientConfig) -> Vec<(Agent, Arc<dyn Source>)> {
@@ -731,11 +921,50 @@ impl State {
         if !self.conns.get(&conn).is_some_and(|c| c.initialized) {
             return self.fail(conn, id, RpcError::new(INVALID_REQUEST, "initialize first"));
         }
+        // An already attached client keeps control of its own task. A
+        // fresh lookup or join must match both the IPC caller and current
+        // Host config, even when the picker predates a sign-in change.
+        let sid = p.session();
+        if !sid.is_empty()
+            && !self
+                .conns
+                .get(&conn)
+                .is_some_and(|c| c.sessions.contains(sid))
+            && let Some(rec) = self
+                .live
+                .get(sid)
+                .map(|s| &s.rec)
+                .or_else(|| self.index.get(sid))
+        {
+            let scope = self.config().ok().as_ref().and_then(crate::cloud::scope);
+            if !self.visible(conn, rec, scope.as_deref()) {
+                return self.fail(
+                    conn,
+                    id,
+                    RpcError::new(NOT_FOUND, format!("unknown session {sid}")),
+                );
+            }
+        }
         let needs = |key: &str| {
             let why = format!("{} needs the {key} capability", msg.method);
             RpcError::new(METHOD_NOT_FOUND, why)
         };
         let opt_in = self.opted(conn);
+        if opt_in.print
+            && !matches!(
+                msg.method.as_str(),
+                "session/new" | "session/load" | "session/list" | "session/prompt"
+            )
+        {
+            return self.fail(
+                conn,
+                id,
+                ext_error(
+                    "unsupportedCapability",
+                    "this is a noninteractive connection",
+                ),
+            );
+        }
         match msg.method.as_str() {
             "authenticate" => {
                 let why = "Local Host offers no sign-in method: sign in with the agent's own CLI";
@@ -752,16 +981,26 @@ impl State {
                 self.fail(conn, id, needs(EXT_SESSION));
             }
             METHOD_BACKGROUND if !opt_in.background => self.fail(conn, id, needs(EXT_BACKGROUND)),
+            METHOD_STOP if !opt_in.session || !opt_in.stop => self.fail(conn, id, needs(EXT_STOP)),
             METHOD_STATUS => self.status_request(conn, id, &p),
             METHOD_ATTACH => self.attach(conn, id, &p),
             METHOD_DETACH => self.detach(conn, id, &msg, &p),
             METHOD_BACKGROUND => self.background(conn, id, &msg, &p),
+            METHOD_STOP => self.stop_task(conn, id, &msg, &p),
+            METHOD_RENAME if !opt_in.session || !opt_in.rename => {
+                self.fail(conn, id, needs(EXT_RENAME))
+            }
+            METHOD_RENAME => self.rename(conn, id, &msg, &p),
             "session/set_mode" | "session/set_config_option" | "session/set_model" => {
                 self.forward(conn, id, &msg, &p);
             }
             // Other session methods would hand out native ids or change what
             // the Host keeps; extensions pass through.
-            method if method.starts_with('_') && !p.session().is_empty() => {
+            method
+                if method.starts_with('_')
+                    && !method.starts_with("_com.subagent/")
+                    && !p.session().is_empty() =>
+            {
                 self.forward(conn, id, &msg, &p);
             }
             method => {
@@ -772,15 +1011,17 @@ impl State {
     }
 
     fn initialize(&mut self, conn: u64, id: Raw, msg: &Msg) {
+        if self.conns.get(&conn).is_some_and(|c| c.initialized) {
+            return self.fail(
+                conn,
+                id,
+                RpcError::new(INVALID_REQUEST, "already initialized"),
+            );
+        }
         #[derive(Deserialize)]
         struct Init {
             #[serde(default, rename = "clientCapabilities")]
-            caps: Option<Caps>,
-        }
-        #[derive(Deserialize)]
-        struct Caps {
-            #[serde(default, rename = "_meta")]
-            meta: Option<BTreeMap<String, Value>>,
+            caps: Option<serde_json::Map<String, Value>>,
         }
         let Some(init) = decode::<Init>(msg.params.as_deref()) else {
             return self.fail(
@@ -789,18 +1030,34 @@ impl State {
                 RpcError::new(INVALID_PARAMS, "initialize: bad params"),
             );
         };
-        let meta = init.caps.and_then(|c| c.meta).unwrap_or_default();
-        let v1 = |key: &str| meta.get(key).and_then(|v| v.get("version")) == Some(&json!(1));
+        let declared = Value::Object(init.caps.unwrap_or_default());
+        let v1 = |key: &str| declared["_meta"][key]["version"] == 1;
         let opt_in = OptIn {
             agents: v1(EXT_AGENTS),
             session: v1(EXT_SESSION),
             background: v1(EXT_BACKGROUND),
+            stop: v1(EXT_STOP),
+            rename: v1(EXT_RENAME),
+            print: v1(EXT_PRINT),
         };
+        if declared["_meta"].get(EXT_PRINT).is_some() && !(opt_in.print && opt_in.session) {
+            return self.fail(
+                conn,
+                id,
+                ext_error(
+                    "unsupportedCapability",
+                    "print requires print and session v1",
+                ),
+            );
+        }
         let caps = self.prompt_caps(conn);
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
         c.initialized = true;
+        c.display = DisplayCaps::read(&declared);
+        // The Host cannot route the later URL completion to its origin.
+        c.display.url = false;
         c.opt_in = opt_in;
         let result = json!({
             "protocolVersion": 1,
@@ -813,6 +1070,9 @@ impl State {
                     EXT_AGENTS: { "version": 1 },
                     EXT_SESSION: { "version": 1 },
                     EXT_BACKGROUND: { "version": 1 },
+                    EXT_STOP: { "version": 1 },
+                    EXT_RENAME: { "version": 1 },
+                    EXT_PRINT: { "version": 1 },
                 },
             },
             "agentInfo": { "name": "sub2agent-host", "title": "sub2agent Local Host", "version": self.version },
@@ -830,6 +1090,14 @@ impl State {
             .get(&conn)
             .map(|c| c.default_agent.clone())
             .unwrap_or_default();
+        if default.starts_with(crate::cloud::PREFIX) {
+            return self
+                .config()
+                .ok()
+                .and_then(|cfg| self.resolve(&cfg, &default))
+                .map(|(a, _)| a.prompt)
+                .unwrap_or_default();
+        }
         if !default.is_empty()
             && let Some(a) = crate::agents::find_agent(&agents, &default)
         {
@@ -869,10 +1137,21 @@ impl State {
         if id.is_empty() {
             id = format!("local:{}", cfg.default_agent);
         }
-        let agents = self.agents_of(&cfg);
-        let found = agents
-            .into_iter()
-            .find(|(a, _)| a.id == id || a.id == format!("local:{id}"));
+        if id.starts_with(crate::cloud::PREFIX) {
+            let Some(scope) = crate::cloud::scope(&cfg) else {
+                return Err(RpcError::new(
+                    AUTH_REQUIRED,
+                    "Run `sub acp --login` to sign in to sub2agent.",
+                ));
+            };
+            if self.conns.get(&conn).and_then(|c| c.cloud_scope.as_ref()) != Some(&scope) {
+                return Err(RpcError::new(
+                    AUTH_REQUIRED,
+                    "The cloud sign-in changed. Reconnect with matching server and key settings.",
+                ));
+            }
+        }
+        let found = self.resolve(&cfg, &id);
         let (agent, source) =
             found.ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("unknown agent {id}")))?;
         if !agent.available {
@@ -920,6 +1199,37 @@ impl State {
             let why = format!("session {} belongs to another workspace", rec.id);
             return self.fail(conn, id, RpcError::new(NOT_FOUND, why));
         }
+        if let Some(generation) = p.meta.as_ref().and_then(|m| m.get(META_GENERATION)) {
+            if !self.opted(conn).session {
+                return self.fail(
+                    conn,
+                    id,
+                    ext_error(
+                        "unsupportedCapability",
+                        "a guarded load requires the session extension",
+                    ),
+                );
+            }
+            let Some(expected) = decode::<String>(Some(generation)).filter(|g| !g.is_empty())
+            else {
+                return self.fail(
+                    conn,
+                    id,
+                    RpcError::new(INVALID_PARAMS, "invalid generation"),
+                );
+            };
+            if self
+                .live
+                .get(&rec.id)
+                .is_none_or(|s| s.generation != expected)
+            {
+                return self.fail(
+                    conn,
+                    id,
+                    ext_error("staleGeneration", "the selected session is no longer live"),
+                );
+            }
+        }
         if let Some(live) = self.live.get(&rec.id) {
             // Already live: join it (spec §13.3).
             if live.clients.contains(&conn) {
@@ -930,10 +1240,13 @@ impl State {
                 let why = format!("session {} is still starting", rec.id);
                 return self.fail(conn, id, ext_error("conflict", why));
             }
+            if self.opted(conn).print && !live.accepts_print() {
+                return self.fail(conn, id, ext_error("conflict", "This session is busy. Wait for the active turn to finish or start a new conversation."));
+            }
             let setup = self.join(&rec.id, conn);
             self.reply(conn, id, raw(&setup));
             self.reissue_asks(&rec.id, conn);
-            return self.settle(&rec.id);
+            return;
         }
         let cfg = match self.config() {
             Ok(cfg) => cfg,
@@ -946,9 +1259,8 @@ impl State {
             }
         };
         let found = self
-            .agents_of(&cfg)
-            .into_iter()
-            .find(|(a, _)| a.id == rec.agent);
+            .resolve(&cfg, &rec.agent)
+            .filter(|(a, _)| a.source == rec.source);
         let (agent, source) = match found {
             Some((a, src)) if a.available => (a, src),
             Some((a, _)) => {
@@ -998,6 +1310,7 @@ impl State {
             Ok(link) => link,
             Err(why) => return self.fail(conn, id, ext_error("providerUnavailable", why)),
         };
+        self.processes.insert(generation.clone());
         self.logf(&format!(
             "session {}: {} started in {} (generation {generation})",
             rec.id, agent.id, rec.workspace
@@ -1010,12 +1323,15 @@ impl State {
             meta: p.meta.as_ref().map(strip_meta).unwrap_or_default(),
         };
         let sid = rec.id.clone();
+        let display = self.display(conn);
         let mut session = Session {
+            keep_title: load && !rec.title.is_empty(),
             rec,
             generation,
             agent,
             link,
             ready: false,
+            display,
             setup: Object::new(),
             clients: BTreeSet::from([conn]),
             next_call: 0,
@@ -1024,7 +1340,7 @@ impl State {
             queue: VecDeque::new(),
             asks: BTreeMap::new(),
             next_ask: 0,
-            journal: Journal::default(),
+            journal: Journal::new(self.outbox_limit),
             background: None,
             ops: VecDeque::new(),
             due: None,
@@ -1032,10 +1348,7 @@ impl State {
         };
         let params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false,
-            },
+            "clientCapabilities": display.locked(),
             "clientInfo": { "name": "sub2agent", "title": "sub2agent Local Host", "version": self.version },
         });
         session.call("initialize", raw(&params), Call::Initialize(start));
@@ -1054,7 +1367,9 @@ impl State {
                 Err(why) => return self.fail(conn, id, RpcError::new(INVALID_PARAMS, why)),
             },
         };
-        let rows = self.index.list(ws.as_deref());
+        let mut rows = self.index.list(ws.as_deref());
+        let scope = self.config().ok().as_ref().and_then(crate::cloud::scope);
+        rows.retain(|rec| self.visible(conn, rec, scope.as_deref()));
         let start = match p.cursor.as_deref().filter(|c| !c.is_empty()) {
             None => 0,
             Some(c) => match c.parse::<usize>() {
@@ -1072,6 +1387,22 @@ impl State {
                     "updatedAt": r.updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     "_meta": { META_AGENT_ID: r.agent },
                 });
+                if self.opted(conn).session
+                    && let Some(Value::Object(mut status)) = self.status(&r.id, None)
+                {
+                    status.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "runtime"
+                                | "activity"
+                                | "background"
+                                | "attachments"
+                                | "generation"
+                                | "lastOutcome"
+                        )
+                    });
+                    info["_meta"][META_STATUS] = Value::Object(status);
+                }
                 if !r.title.is_empty() {
                     info["title"] = r.title.clone().into();
                 }
@@ -1225,13 +1556,13 @@ impl State {
         let setup = if joined {
             self.join(&sid, conn)
         } else {
-            self.setup(&sid)
+            self.setup(&sid, conn)
         };
         let mut result = self.status(&sid, Some(conn)).unwrap_or_default();
         if let Value::Object(fields) = &mut result {
             for (k, v) in setup {
                 if let Some(v) = decode(Some(&v)) {
-                    fields.insert(k, v);
+                    fields.entry(k).or_insert(v);
                 }
             }
         }
@@ -1239,7 +1570,6 @@ impl State {
         if joined {
             self.reissue_asks(&sid, conn);
         }
-        self.settle(&sid);
     }
 
     /// Runs `act` once per operation id: a retry with the same input gets
@@ -1264,14 +1594,7 @@ impl State {
         }
         let outcome = act(self)?;
         if let Some(s) = self.live.get_mut(sid) {
-            s.ops.push_back(Op {
-                id: op.into(),
-                digest,
-                outcome: Some(Ok(outcome.clone())),
-            });
-            if s.ops.len() > MAX_OPS {
-                s.ops.pop_front();
-            }
+            s.remember(op, digest, Ok(outcome.clone()));
         }
         Ok(outcome)
     }
@@ -1286,7 +1609,7 @@ impl State {
     fn detach(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
         let outcome = Self::operation(p).and_then(|op| {
             let sid = self.check_generation(p)?;
-            let digest = digest(&msg.method, msg.params.as_ref(), &[]);
+            let digest = digest(&msg.method, msg.params.as_ref());
             self.once(&sid, &op, digest, |s| {
                 let session = s.live.get(&sid);
                 if !session.is_some_and(|x| x.clients.contains(&conn)) {
@@ -1312,7 +1635,7 @@ impl State {
     fn background(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
         let outcome = Self::operation(p).and_then(|op| {
             let sid = self.check_generation(p)?;
-            let digest = digest(&msg.method, msg.params.as_ref(), &[]);
+            let digest = digest(&msg.method, msg.params.as_ref());
             self.once(&sid, &op, digest, |s| {
                 let Some(session) = s.live.get(&sid) else {
                     return Err(ext_error("staleGeneration", "the session has ended"));
@@ -1320,6 +1643,9 @@ impl State {
                 if !session.clients.contains(&conn) {
                     let why = format!("session {sid} is not open on this connection");
                     return Err(RpcError::new(NOT_FOUND, why));
+                }
+                if session.stopping() {
+                    return Err(ext_error("staleTask", "the turn is stopping"));
                 }
                 let task = session.task.as_ref().map(|t| t.id.clone());
                 let Some(task) = task.filter(|t| Some(t.as_str()) == p.task_id.as_deref()) else {
@@ -1346,6 +1672,103 @@ impl State {
         self.send(conn, &Msg::answer(id, outcome));
     }
 
+    /// Change only the Host index. Never send the name as a prompt, a
+    /// command or an untrusted override to the underlying agent.
+    fn rename(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
+        let outcome = Self::operation(p).and_then(|op| {
+            let sid = self.check_generation(p)?;
+            if self
+                .live
+                .get(&sid)
+                .is_none_or(|s| !s.clients.contains(&conn))
+            {
+                return Err(RpcError::new(NOT_FOUND, "the session is not attached"));
+            }
+            let digest = digest(&msg.method, msg.params.as_ref());
+            self.once(&sid, &op, digest, |state| {
+                let Some(session) = state.live.get_mut(&sid) else {
+                    return Err(ext_error("staleGeneration", "the session has ended"));
+                };
+                let params: Value = decode(msg.params.as_deref()).unwrap_or_default();
+                let title = validated_title(&params["title"])?;
+                let mut row = session.rec.clone();
+                row.title = title.to_owned();
+                row.updated = Utc::now();
+                // An interrupted process still needs a crash marker.
+                if session.task.is_some() {
+                    row.outcome = "interrupted".into();
+                }
+                state
+                    .index
+                    .put(row.clone())
+                    .map_err(|e| RpcError::new(INTERNAL, format!("session index: {e}")))?;
+                session.rec.title = row.title;
+                session.rec.updated = row.updated;
+                session.keep_title = true;
+                let result = raw(&json!({
+                    "sessionId":sid, "generation":session.generation, "title":title
+                }));
+                let update: Arc<[u8]> = session.title_update().encode().into();
+                for client in &session.clients {
+                    if let Some(c) = state.conns.get(client).filter(|c| !c.opt_in.print) {
+                        c.out.push(update.clone());
+                    }
+                }
+                Ok(result)
+            })
+        });
+        self.send(conn, &Msg::answer(id, outcome));
+    }
+
+    /// An explicit stop is bound to the task the user saw. It must not
+    /// cancel a successor which started while the dialog was open.
+    fn stop_task(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
+        let outcome = Self::operation(p).and_then(|op| {
+            let sid = self.check_generation(p)?;
+            let digest = digest(&msg.method, msg.params.as_ref());
+            self.once(&sid, &op, digest, |s| {
+                let Some(session) = s.live.get(&sid).filter(|x| x.clients.contains(&conn)) else {
+                    return Err(RpcError::new(NOT_FOUND, "the session is not attached"));
+                };
+                let Some(task) = session
+                    .task
+                    .as_ref()
+                    .filter(|t| Some(t.id.as_str()) == p.task_id.as_deref())
+                else {
+                    return Err(ext_error("staleTask", "that task is no longer running"));
+                };
+                let task = task.id.clone();
+                let discarded = session.queue.len();
+                s.cancel_task(&sid);
+                s.drop_queue(&sid, None);
+                s.settle(&sid);
+                Ok(raw(
+                    &json!({ "taskId":task, "disposition":"stopping", "discarded":discarded }),
+                ))
+            })
+        });
+        self.send(conn, &Msg::answer(id, outcome));
+    }
+
+    /// Once cancellation is sent, neither a reconnect nor an uncooperative
+    /// agent can revive that task or extend its cancellation deadline.
+    fn cancel_task(&mut self, sid: &str) {
+        let Some(s) = self
+            .live
+            .get_mut(sid)
+            .filter(|s| s.task.is_some() && !s.stopping())
+        else {
+            return;
+        };
+        s.background = None;
+        s.due = Some((Instant::now() + self.timers.cancel_grace, Due::Cancelled));
+        s.notify(
+            "session/cancel",
+            raw(&json!({ "sessionId": s.rec.native_id })),
+        );
+        self.close_asks(sid, None);
+    }
+
     /// Passes a request to the session's agent and its answer back.
     fn forward(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
         let sid = p.session();
@@ -1356,6 +1779,16 @@ impl State {
         if !s.ready {
             let why = format!("session {sid} is still starting");
             return self.fail(conn, id, RpcError::new(INVALID_REQUEST, why));
+        }
+        if msg.method == "session/set_config_option"
+            && (!s.display.boolean || !self.conns.get(&conn).is_some_and(|c| c.display.boolean))
+            && display::sets_boolean(msg.params.as_ref(), &s.setup)
+        {
+            return self.fail(
+                conn,
+                id,
+                RpcError::new(INVALID_PARAMS, "boolean options were not negotiated"),
+            );
         }
         let params = rewrite_params(msg.params.as_ref(), &s.rec.native_id);
         let call = Call::Forward {
@@ -1369,6 +1802,21 @@ impl State {
 
     fn prompt(&mut self, conn: u64, id: Raw, msg: &Msg, p: &Params) {
         let sid = p.session().to_string();
+        if self.opted(conn).print
+            && !self
+                .live
+                .get(&sid)
+                .is_some_and(|s| s.clients.contains(&conn) && s.accepts_print())
+        {
+            return self.fail(
+                conn,
+                id,
+                ext_error(
+                    "conflict",
+                    "The session changed or is busy. Check sub sessions before retrying.",
+                ),
+            );
+        }
         let Some(s) = self
             .live
             .get_mut(&sid)
@@ -1381,13 +1829,24 @@ impl State {
             let why = format!("session {sid} is still starting");
             return self.fail(conn, id, RpcError::new(INVALID_REQUEST, why));
         }
-        let op = p.meta_text(META_OPERATION_ID);
-        if let Some(op) = &op {
+        let op = p.meta_text(META_OPERATION_ID).filter(|id| !id.is_empty());
+        if p.meta
+            .as_ref()
+            .is_some_and(|m| m.contains_key(META_OPERATION_ID))
+            && op.is_none()
+        {
+            return self.fail(
+                conn,
+                id,
+                RpcError::new(INVALID_PARAMS, "invalid operationId"),
+            );
+        }
+        let pending = if let Some(op) = &op {
             if p.meta_text(META_GENERATION).as_deref() != Some(s.generation.as_str()) {
                 let why = format!("session {sid} is now at generation {}", s.generation);
                 return self.fail(conn, id, ext_error("staleGeneration", why));
             }
-            let digest = digest(&msg.method, msg.params.as_ref(), &["prompt"]);
+            let digest = digest(&msg.method, msg.params.as_ref());
             if let Some(done) = s.ops.iter().find(|o| &o.id == op) {
                 if done.digest != digest {
                     let why = format!("operation {op} was used with other input");
@@ -1409,30 +1868,37 @@ impl State {
                         } else if let Some(queued) =
                             s.queue.iter_mut().find(|q| q.op.as_ref() == Some(op))
                         {
-                            // The newer request gets the answer.
-                            queued.from = conn;
-                            queued.id = id;
+                            queued.waiters.push((conn, id));
                         }
                         return;
                     }
                 }
             }
-            s.ops.push_back(Op {
+            Some(Op {
                 id: op.clone(),
                 digest,
                 outcome: None,
-            });
-            if s.ops.len() > MAX_OPS {
-                s.ops.pop_front();
-            }
+            })
+        } else {
+            None
+        };
+        if s.stopping() {
+            return self.fail(
+                conn,
+                id,
+                ext_error("conflict", "the current turn is stopping"),
+            );
         }
         if s.queue.len() >= MAX_QUEUED {
             let why = format!("{MAX_QUEUED} prompts are already waiting in session {sid}");
             return self.fail(conn, id, RpcError::new(INVALID_REQUEST, why));
         }
+        if let Some(pending) = pending {
+            s.ops.push_back(pending);
+        }
         s.queue.push_back(Prompt {
             from: conn,
-            id,
+            waiters: vec![(conn, id)],
             params: msg.params.clone().unwrap_or_else(null),
             op,
         });
@@ -1453,6 +1919,23 @@ impl State {
         let Some(prompt) = s.queue.pop_front() else {
             return;
         };
+        // Admission is serialized with load. Invalidate any other script
+        // that loaded while the session was idle *before* the first echo.
+        // A delayed prompt from a loser cannot start even after this turn.
+        let script = self
+            .conns
+            .get(&prompt.from)
+            .and_then(|c| c.opt_in.print.then_some(prompt.from));
+        s.clients.retain(|conn| {
+            if *conn != prompt.from
+                && let Some(c) = self.conns.get_mut(conn)
+                && c.opt_in.print
+            {
+                c.sessions.remove(sid);
+                return false;
+            }
+            true
+        });
         if s.rec.title.is_empty() {
             s.rec.title = prompt_title(&prompt.params);
         }
@@ -1461,27 +1944,29 @@ impl State {
         ahead.outcome = "interrupted".into();
         ahead.updated = Utc::now();
         // Everyone sees the input that now runs, as the agent replays it.
-        let blocks: Value = decode::<Value>(Some(&prompt.params))
-            .and_then(|p| p.get("prompt").cloned())
-            .unwrap_or_default();
+        let mut blocks: Value = decode(Some(&prompt.params)).unwrap_or_default();
         let mut echoes = Vec::new();
-        for block in blocks.as_array().into_iter().flatten() {
+        let mut fingerprints = VecDeque::new();
+        for block in blocks["prompt"].as_array_mut().into_iter().flatten() {
+            fingerprints.push_back(block_digest(block));
             let params = json!({
                 "sessionId": sid,
-                "update": { "sessionUpdate": "user_message_chunk", "content": block },
+                "update": { "sessionUpdate": "user_message_chunk", "content": block.take() },
                 "_meta": { META_TASK_ID: task_id },
             });
             let line: Arc<[u8]> = Msg::notification("session/update", raw(&params))
                 .encode()
                 .into();
-            s.journal.push(line.clone());
+            s.journal.push(Update::all(line.clone()));
             echoes.push(line);
         }
         let params = rewrite_params(Some(&prompt.params), &s.rec.native_id);
         s.call("session/prompt", params, Call::Prompt(task_id.clone()));
         s.task = Some(Task {
             id: task_id,
-            waiters: vec![(prompt.from, prompt.id)],
+            script,
+            echoes: fingerprints,
+            waiters: prompt.waiters,
             op: prompt.op,
         });
         let clients: Vec<_> = s.clients.iter().copied().collect();
@@ -1512,20 +1997,23 @@ impl State {
         s.rec.outcome = stop.unwrap_or_else(|| "failed".into());
         s.rec.updated = Utc::now();
         let rec = s.rec.clone();
-        if let Some(op) = &task.op
-            && let Some(done) = s.ops.iter_mut().find(|o| &o.id == op)
-        {
-            done.outcome = Some(outcome.clone());
+        s.complete(task.op.as_deref(), &outcome);
+        s.background = None;
+        s.due = None;
+        // Remove the script before another terminal's queued turn can
+        // broadcast input, output or a new request to its old connection.
+        if let Some(owner) = task.script {
+            self.detach_conn(sid, owner);
         }
-        let granted = s.background.take().is_some();
-        let alone = s.clients.is_empty();
+        let alone = self.live.get(sid).is_none_or(|s| s.clients.is_empty());
         self.put(rec);
         for (conn, id) in task.waiters {
             self.send(conn, &Msg::answer(id, outcome.clone()));
         }
         self.close_asks(sid, None);
-        if granted && alone {
-            // A grant covers its task only.
+        if alone {
+            // Neither background permission nor the reconnect grace
+            // authorizes a new task without an attached client.
             self.drop_queue(sid, None);
         }
         self.next_task(sid);
@@ -1540,15 +2028,13 @@ impl State {
             .into_iter()
             .partition(|q| from.is_none_or(|c| c == q.from));
         s.queue = kept;
-        let result = raw(&json!({ "stopReason": "cancelled" }));
+        let result = Ok(raw(&json!({ "stopReason": "cancelled" })));
         for q in gone {
-            if let Some(op) = &q.op
-                && let Some(done) = s.ops.iter_mut().find(|o| &o.id == op)
-            {
-                done.outcome = Some(Ok(result.clone()));
-            }
-            if let Some(c) = self.conns.get(&q.from) {
-                c.out.push(Msg::answer(q.id, Ok(result.clone())).encode());
+            s.complete(q.op.as_deref(), &result);
+            for (conn, id) in q.waiters {
+                if let Some(c) = self.conns.get(&conn) {
+                    c.out.push(Msg::answer(id, result.clone()).encode());
+                }
             }
         }
     }
@@ -1570,6 +2056,9 @@ impl State {
         let outcome = msg.outcome();
         let valid = match (&outcome, &ask.options) {
             (Err(_), _) => false,
+            (Ok(result), None) if ask.method == "elicitation/create" => {
+                display::valid_form_reply(&ask.params, result)
+            }
             (Ok(_), None) => true,
             (Ok(result), Some(options)) => {
                 let v: Value = decode(Some(result)).unwrap_or_default();
@@ -1587,7 +2076,7 @@ impl State {
             self.settle_ask(&sid, n, outcome);
         } else {
             let error = outcome.err().unwrap_or_else(|| {
-                RpcError::new(INVALID_PARAMS, "the answer picks no offered option")
+                RpcError::new(INVALID_PARAMS, "the answer does not match the request")
             });
             ask.failed = Some(error.clone());
             if ask.sent.is_empty() {
@@ -1628,13 +2117,13 @@ impl State {
             .asks
             .iter()
             .filter(|(_, a)| agent_id.is_none_or(|k| id_key(&a.agent_id) == k))
-            .map(|(n, a)| (*n, a.method == "session/request_permission"))
+            .map(|(n, a)| (*n, a.method.clone()))
             .collect();
-        for (n, permission) in open {
-            let outcome = if permission && agent_id.is_none() {
-                Ok(cancelled_outcome())
-            } else {
-                Err(RpcError::new(CANCELLED, "cancelled"))
+        for (n, method) in open {
+            let outcome = match (method.as_str(), agent_id) {
+                ("session/request_permission", None) => Ok(cancelled_outcome()),
+                ("elicitation/create", None) => Ok(display::cancel_form()),
+                _ => Err(RpcError::new(CANCELLED, "cancelled")),
             };
             self.settle_ask(sid, n, outcome);
         }
@@ -1650,30 +2139,28 @@ impl State {
         else {
             return;
         };
+        if self.opted(conn).print && s.task.as_ref().and_then(|task| task.script) != Some(conn) {
+            return;
+        }
         if msg.method != "session/cancel" {
             let params = rewrite_params(msg.params.as_ref(), &s.rec.native_id);
             return s.notify(&msg.method, params);
         }
         // Cancels the running task and this client's waiting prompts.
-        if s.task.is_some() {
-            s.notify(
-                "session/cancel",
-                raw(&json!({ "sessionId": s.rec.native_id })),
-            );
-            self.close_asks(&sid, None);
-        }
+        self.cancel_task(&sid);
         self.drop_queue(&sid, Some(conn));
         self.settle(&sid);
     }
 
     // ----- joining and leaving -----
 
-    fn setup(&self, sid: &str) -> Object {
+    fn setup(&self, sid: &str, conn: u64) -> Object {
         let mut setup = self
             .live
             .get(sid)
             .map(|s| s.setup.clone())
             .unwrap_or_default();
+        display::filter_setup(&mut setup, self.display(conn));
         if self.live.get(sid).is_some_and(|s| s.journal.truncated) {
             setup.insert(
                 "_meta".into(),
@@ -1686,17 +2173,28 @@ impl State {
     /// Adds a client to a live session: it gets what happened so far, as
     /// one snapshot, and the setup for its reply.
     fn join(&mut self, sid: &str, conn: u64) -> Object {
-        let setup = self.setup(sid);
+        let setup = self.setup(sid, conn);
         let Some(s) = self.live.get_mut(sid) else {
             return setup;
         };
         s.clients.insert(conn);
         if let Some(c) = self.conns.get_mut(&conn) {
             c.sessions.insert(sid.into());
-            for line in &s.journal.lines {
-                c.out.push(line.clone());
+            // Session/load is a setup handshake for -p, never a replay.
+            if !c.opt_in.print {
+                for update in &s.journal.lines {
+                    if let Some(line) = update.for_viewer(c.display) {
+                        c.out.push(line);
+                    }
+                }
+                if s.keep_title {
+                    c.out.push(s.title_update().encode());
+                }
             }
         }
+        // Replay and the current turn snapshot form one ordered prefix.
+        // A joining UI must know the turn is active before load completes.
+        self.settle(sid);
         setup
     }
 
@@ -1708,8 +2206,14 @@ impl State {
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
+        let script = s.task.as_ref().and_then(|task| task.script);
+        if (c.opt_in.print || script.is_some()) && script != Some(conn) {
+            return;
+        }
         for (n, ask) in &mut s.asks {
-            if ask.sent.contains_key(&conn) {
+            if ask.sent.contains_key(&conn)
+                || (ask.method == "elicitation/create" && !c.display.form)
+            {
                 continue;
             }
             c.next_ask += 1;
@@ -1723,14 +2227,19 @@ impl State {
 
     /// Removes a client from a session; its asks go to the others.
     fn detach_conn(&mut self, sid: &str, conn: u64) {
-        if let Some(c) = self.conns.get_mut(&conn) {
+        let mut client = self.conns.get_mut(&conn);
+        if let Some(c) = &mut client {
             c.sessions.remove(sid);
             c.asks.retain(|_, (s, _)| s != sid);
         }
         if let Some(s) = self.live.get_mut(sid) {
             s.clients.remove(&conn);
             for ask in s.asks.values_mut() {
-                ask.sent.remove(&conn);
+                if let (Some(local), Some(c)) = (ask.sent.remove(&conn), &client) {
+                    let params = json!({ "requestId": local });
+                    c.out
+                        .push(Msg::notification("$/cancel_request", raw(&params)).encode());
+                }
             }
         }
     }
@@ -1738,6 +2247,17 @@ impl State {
     /// A client went away without a word.
     fn leave(&mut self, sid: &str, conn: u64) {
         self.detach_conn(sid, conn);
+        // An interrupted script never grants background continuation, and
+        // another terminal must not take over its unanswered permission.
+        if self
+            .live
+            .get(sid)
+            .and_then(|s| s.task.as_ref())
+            .and_then(|t| t.script)
+            == Some(conn)
+        {
+            self.cancel_task(sid);
+        }
         // An ask only the leaver had failed to answer gets its error now.
         let failed: Vec<_> = self
             .live
@@ -1769,11 +2289,13 @@ impl State {
         }
         let now = Instant::now();
         let current = s.due.map(|(_, d)| d);
-        s.due = if !s.clients.is_empty() || s.background.is_some() {
+        s.due = if s.stopping() {
+            s.due
+        } else if !s.clients.is_empty() || s.background.is_some() {
             None
         } else if s.task.is_some() || !s.queue.is_empty() {
             match current {
-                Some(Due::Reconnect | Due::Cancelled) => s.due,
+                Some(Due::Reconnect) => s.due,
                 _ => Some((now + timers.reconnect, Due::Reconnect)),
             }
         } else if current == Some(Due::Unload) {
@@ -1819,14 +2341,7 @@ impl State {
             Due::Reconnect if s.task.is_some() => {
                 // Nobody came back: unattended foreground work stops.
                 self.logf(&format!("session {sid}: no client came back: cancelling"));
-                if let Some(s) = self.live.get_mut(sid) {
-                    s.notify(
-                        "session/cancel",
-                        raw(&json!({ "sessionId": s.rec.native_id })),
-                    );
-                    s.due = Some((Instant::now() + self.timers.cancel_grace, Due::Cancelled));
-                }
-                self.close_asks(sid, None);
+                self.cancel_task(sid);
                 self.drop_queue(sid, None);
                 self.announce(sid);
             }
@@ -1834,7 +2349,7 @@ impl State {
                 self.drop_queue(sid, None);
                 self.settle(sid);
             }
-            Due::Cancelled => self.end(sid, "cancelled without a client"),
+            Due::Cancelled => self.end(sid, "agent did not finish after cancellation"),
             Due::Unload => self.end(sid, "idle"),
         }
     }
@@ -1868,7 +2383,9 @@ impl State {
             self.put(s.rec.clone());
         }
         for q in std::mem::take(&mut s.queue) {
-            self.fail(q.from, q.id, error.clone());
+            for (conn, id) in q.waiters {
+                self.fail(conn, id, error.clone());
+            }
         }
         for call in std::mem::take(&mut s.calls).into_values() {
             match call {
@@ -1881,8 +2398,12 @@ impl State {
         }
         s.link.stop(self.timers.stop_grace);
         self.logf(&format!("session {sid}: ended ({why})"));
-        let ended = json!({ "sessionId": sid, "runtime": "unloaded", "activity": "idle",
-            "attachments": 0, "background": false, "pendingInteractions": [], "queued": 0 });
+        let ended = self.status(sid, None).unwrap_or_else(|| {
+            json!({
+                "sessionId": sid, "runtime": "unloaded", "activity": "idle",
+                "attachments": 0, "background": false, "pendingInteractions": [], "queued": 0
+            })
+        });
         for conn in &s.clients {
             if self.opted(*conn).session {
                 self.send(
@@ -1934,7 +2455,17 @@ impl State {
                 if let Ok(result) = &outcome {
                     self.track_setup(sid, conn, &method, &params, result);
                 }
-                self.send(conn, &Msg::answer(id, outcome));
+                let result = outcome.map(|result| {
+                    if method == "session/set_config_option"
+                        && !self.display(conn).boolean
+                        && let Some(mut object) = decode::<Object>(Some(&result))
+                    {
+                        display::filter_setup(&mut object, self.display(conn));
+                        return raw(&object);
+                    }
+                    result
+                });
+                self.send(conn, &Msg::answer(id, result));
             }
             Call::Initialize(start) => self.initialized(sid, start, outcome),
             Call::New(start) | Call::Fresh(start) | Call::Load(start) => {
@@ -1952,10 +2483,12 @@ impl State {
                 .get(sid)
                 .map(|s| s.agent.id.clone())
                 .unwrap_or_default();
-            error.message = format!(
-                "{agent}: {} (sign in with the agent's own CLI, then retry)",
-                error.message
-            );
+            let action = if agent.starts_with(crate::cloud::PREFIX) {
+                "run `sub acp --login` and reconnect"
+            } else {
+                "sign in with the agent's own CLI, then retry"
+            };
+            error.message = format!("{agent}: {} ({action})", error.message);
         }
         self.fail(start.conn, start.id, error);
         self.end(sid, "start failed");
@@ -2038,7 +2571,14 @@ impl State {
         s.setup = object.clone();
         if !start.load {
             object.insert("sessionId".into(), raw(&sid));
+        } else {
+            if s.keep_title && !self.conns.get(&start.conn).is_some_and(|c| c.opt_in.print) {
+                let update = s.title_update();
+                self.send(start.conn, &update);
+            }
+            self.announce(sid);
         }
+        display::filter_setup(&mut object, self.display(start.conn));
         self.reply(start.conn, start.id, raw(&object));
     }
 
@@ -2085,14 +2625,25 @@ impl State {
             _ => return,
         };
         let params = json!({ "sessionId": sid, "update": update });
-        let line: Arc<[u8]> = Msg::notification("session/update", raw(&params))
-            .encode()
-            .into();
-        s.journal.push(line.clone());
-        let others: Vec<_> = s.clients.iter().copied().filter(|c| *c != conn).collect();
-        for other in others {
-            self.send_line(other, &line);
+        let notice = Msg::notification("session/update", raw(&params));
+        self.broadcast(sid, Update::new(notice, &update), Some(conn));
+    }
+
+    fn broadcast(&mut self, sid: &str, update: Update, except: Option<u64>) {
+        let Some(s) = self.live.get_mut(sid) else {
+            return;
+        };
+        for conn in &s.clients {
+            if Some(*conn) != except
+                && let Some(c) = self.conns.get(conn)
+                && (!c.opt_in.print
+                    || (except.is_none() && s.task.as_ref().and_then(|t| t.script) == Some(*conn)))
+                && let Some(line) = update.for_viewer(c.display)
+            {
+                c.out.push(line);
+            }
         }
+        s.journal.push(update);
     }
 
     fn agent_request(&mut self, sid: &str, msg: Msg) {
@@ -2111,11 +2662,22 @@ impl State {
             return s.to_agent(id, Err(RpcError::new(INVALID_PARAMS, "unknown session")));
         }
         let permission = msg.method == "session/request_permission";
+        let form = msg.method == "elicitation/create";
+        if form
+            && (!s.display.form
+                || !s.ready
+                || s.task.is_none()
+                || !display::supported_form(&decode(msg.params.as_deref()).unwrap_or_default()))
+        {
+            return s.to_agent(id, Ok(display::cancel_form()));
+        }
         let may_wait = s.task.is_some() && matches!(s.due, None | Some((_, Due::Reconnect)));
-        if s.clients.is_empty() && !may_wait {
+        if s.stopping() || s.clients.is_empty() && !may_wait {
             // Never approve due to absence (spec §13.4).
             let outcome = if permission {
                 Ok(cancelled_outcome())
+            } else if form {
+                Ok(display::cancel_form())
             } else {
                 Err(RpcError::new(INTERNAL, "no client is attached"))
             };
@@ -2149,7 +2711,11 @@ impl State {
         }
     }
 
-    fn agent_notification(&mut self, sid: &str, msg: Msg) {
+    fn agent_notification(&mut self, sid: &str, mut msg: Msg) {
+        // Only the Host can publish Host activity and generation tokens.
+        if msg.method.starts_with("_com.subagent/") {
+            return;
+        }
         if msg.method == "$/cancel_request" {
             let v: Value = decode(msg.params.as_deref()).unwrap_or_default();
             if let Some(request) = v.get("requestId") {
@@ -2161,7 +2727,7 @@ impl State {
         let Some(s) = self.live.get_mut(sid) else {
             return;
         };
-        let v: Value = decode(msg.params.as_deref()).unwrap_or_default();
+        let mut v: Value = decode(msg.params.as_deref()).unwrap_or_default();
         let native = v
             .get("sessionId")
             .and_then(Value::as_str)
@@ -2169,10 +2735,37 @@ impl State {
         if native.is_empty() || native != s.rec.native_id {
             return;
         }
-        let update = v.get("update").cloned().unwrap_or_default();
+        let update = &v["update"];
         match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("user_message_chunk") if msg.method == "session/update" => {
+                if let Some(task) = &mut s.task
+                    && let Some(expected) = task.echoes.pop_front()
+                {
+                    if expected == block_digest(&update["content"]) {
+                        // A plain ACP sender didn't get the Host's echo.
+                        // It should still get any echo its own agent sent.
+                        if let Some(&(sender, _)) = task.waiters.first()
+                            && s.clients.contains(&sender)
+                            && !self.opted(sender).session
+                        {
+                            let params = rewrite_params(msg.params.as_ref(), sid);
+                            self.send(sender, &Msg::notification(&msg.method, params));
+                        }
+                        return;
+                    }
+                    task.echoes.clear();
+                }
+            }
             Some("session_info_update") => {
-                if let (Some(title), true) = (update.get("title").and_then(Value::as_str), s.ready)
+                let private = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(sub_wire::privacy::likely_secret);
+                if (s.keep_title || private) && update.get("title").is_some() {
+                    v["update"]["title"] = json!(s.rec.title);
+                    msg.params = Some(raw(&v));
+                } else if let (Some(title), true) =
+                    (update.get("title").and_then(Value::as_str), s.ready)
                 {
                     s.rec.title = title.into();
                     s.rec.updated = Utc::now();
@@ -2200,19 +2793,16 @@ impl State {
             }
             _ => {}
         }
-        let Some(s) = self.live.get_mut(sid) else {
-            return;
-        };
-        let line: Arc<[u8]> =
-            Msg::notification(&msg.method, rewrite_params(msg.params.as_ref(), sid))
-                .encode()
-                .into();
+        let notice = Msg::notification(&msg.method, rewrite_params(msg.params.as_ref(), sid));
         if msg.method == "session/update" {
-            s.journal.push(line.clone());
-        }
-        let clients: Vec<_> = s.clients.iter().copied().collect();
-        for conn in clients {
-            self.send_line(conn, &line);
+            self.broadcast(sid, Update::new(notice, &v["update"]), None);
+        } else if let Some(s) = self.live.get(sid) {
+            let line: Arc<[u8]> = notice.encode().into();
+            for conn in &s.clients {
+                if !self.opted(*conn).print {
+                    self.send_line(*conn, &line);
+                }
+            }
         }
     }
 }

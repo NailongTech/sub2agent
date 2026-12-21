@@ -33,8 +33,8 @@ use serde_json::{Value, json};
 
 use crate::VERSION;
 use crate::host::{
-    EXT_AGENTS, EXT_BACKGROUND, EXT_SESSION, Host, META_AGENT_ID, METHOD_AGENT_LIST, METHOD_DETACH,
-    METHOD_STATUS,
+    EXT_AGENTS, EXT_BACKGROUND, EXT_RENAME, EXT_SESSION, EXT_STOP, Host, META_AGENT_ID,
+    METHOD_AGENT_LIST, METHOD_DETACH, METHOD_STATUS,
 };
 use crate::ipc::{self, IpcError};
 use crate::paths::Paths;
@@ -120,7 +120,9 @@ impl Stream {
                 };
                 let start = exe.as_deref().map(|exe| move || start(exe));
                 let start = start.as_ref().map(|f| f as &dyn Fn() -> io::Result<()>);
-                Ok(Self::socket(ipc::connect(paths, VERSION, agent, start)?)?)
+                Ok(Self::socket(ipc::connect_configured(
+                    paths, VERSION, agent, start, config,
+                )?)?)
             }
             Target::Embedded(host) => Ok(Self::embedded(host, agent)),
         }
@@ -224,7 +226,7 @@ impl HostClient {
             inbox: VecDeque::new(),
         };
         let v1 = json!({ "version": 1 });
-        let meta = json!({ EXT_AGENTS: v1, EXT_SESSION: v1, EXT_BACKGROUND: v1 });
+        let meta = json!({ EXT_AGENTS: v1, EXT_SESSION: v1, EXT_BACKGROUND: v1, EXT_STOP: v1, EXT_RENAME: v1 });
         client.call(
             "initialize",
             json!({
@@ -344,7 +346,7 @@ impl HostClient {
     /// reason `decisionRequired` while unattended work would be left.
     pub fn detach(&mut self, id: &str) -> Result<Value, ClientError> {
         let status = self.status(id)?;
-        let op = format!("detach-{}-{}", std::process::id(), self.next_id);
+        let op = crate::host::random_id("detach-");
         self.call(
             METHOD_DETACH,
             json!({ "sessionId": id, "generation": status["generation"], "operationId": op }),

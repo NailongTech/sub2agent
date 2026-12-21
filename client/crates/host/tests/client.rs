@@ -103,3 +103,23 @@ fn library_api_reports_no_host_without_starting_one() {
     let e = HostClient::open(&target, "").err().expect("no Host");
     assert!(e.to_string().contains("no Local Host is running"), "{e}");
 }
+
+#[test]
+fn clients_in_the_same_process_do_not_share_a_detach_operation() {
+    let f = Fixture::new();
+    let _r = Running::start(&f.paths, sub_host::VERSION, f.mock_config(echo()), fast());
+    let target = Target::Local {
+        paths: f.paths.clone(),
+        config: f.config.clone(),
+        exe: None,
+    };
+    let mut owner = HostClient::open(&target, "").unwrap();
+    let id = owner.new_session(Path::new(&f.ws), None).unwrap();
+    for _ in 0..2 {
+        let mut client = HostClient::open(&target, "").unwrap();
+        client.attach(&id, Path::new(&f.ws)).unwrap();
+        assert_eq!(owner.status(&id).unwrap()["attachments"], 2);
+        client.detach(&id).unwrap();
+        assert_eq!(owner.status(&id).unwrap()["attachments"], 1);
+    }
+}

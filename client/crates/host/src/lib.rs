@@ -8,7 +8,9 @@
 
 pub mod agents;
 pub mod client;
+pub mod cloud;
 pub mod codex;
+mod display;
 pub mod host;
 pub mod index;
 pub mod ipc;

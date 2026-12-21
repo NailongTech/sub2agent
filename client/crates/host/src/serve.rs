@@ -3,7 +3,7 @@
 use std::io::{self, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use socket2::Socket;
@@ -52,10 +52,6 @@ pub fn serve(
         let listener = listener.clone();
         *lock(&stop.waker) = Some(Arc::new(move || listener.wake()));
     }
-    if stop.stopped() {
-        listener.close();
-        return Ok(());
-    }
     let end = {
         let stop = stop.clone();
         Arc::new(move || stop.stop())
@@ -69,10 +65,9 @@ pub fn serve(
             }
         });
     }
-    let peers: Arc<Mutex<Vec<Socket>>> = Arc::default();
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut workers = Vec::new();
     let mut result = Ok(());
-    loop {
+    while !stop.stopped() {
         let accepted = listener.accept();
         if stop.stopped() {
             break;
@@ -85,20 +80,25 @@ pub fn serve(
                 break;
             }
         };
-        if let Ok(clone) = socket.try_clone() {
-            lock(&peers).push(clone);
-        }
+        // Shutdown must wake blocked readers, but keeping a socket clone
+        // alive here would leak a descriptor for every finished connection.
+        let socket = Arc::new(socket);
+        let peer = Arc::downgrade(&socket);
         let (host, end) = (host.clone(), end.clone());
-        workers.push(thread::spawn(move || handle(&host, socket, &*end)));
-        workers.retain(|w| !w.is_finished());
+        let worker = thread::spawn(move || handle(&host, &socket, &*end));
+        workers.push((peer, worker));
+        workers.retain(|(_, w)| !w.is_finished());
     }
     *lock(&stop.waker) = None;
-    listener.close();
+    // Keep the startup lock until the old generation has stopped.
     host.shutdown();
-    for peer in lock(&peers).iter() {
-        let _ = peer.shutdown(std::net::Shutdown::Both);
+    listener.close();
+    for (peer, _) in &workers {
+        if let Some(peer) = peer.upgrade() {
+            let _ = peer.shutdown(std::net::Shutdown::Both);
+        }
     }
-    for worker in workers {
+    for (_, worker) in workers {
         let _ = worker.join();
     }
     result
@@ -109,7 +109,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Runs one client connection: the hello, then ACP lines.
-fn handle(host: &Arc<Host>, socket: Socket, stop_host: &dyn Fn()) {
+fn handle(host: &Arc<Host>, socket: &Socket, stop_host: &dyn Fn()) {
     let Ok(read_half) = socket.try_clone() else {
         return;
     };
@@ -124,7 +124,7 @@ fn handle(host: &Arc<Host>, socket: Socket, stop_host: &dyn Fn()) {
         r.proto = PROTOCOL_VERSION;
         r.version.clone_from(&version);
         let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
-        let _ = write_json(&socket, &r);
+        let _ = write_json(socket, &r);
         let _ = socket.set_write_timeout(None);
     };
     let refuse = |error: &str, live: usize| HelloReply {
@@ -170,7 +170,13 @@ fn handle(host: &Arc<Host>, socket: Socket, stop_host: &dyn Fn()) {
         ..HelloReply::default()
     });
 
-    let conn = host.connect(&hello.agent);
+    let conn = host.connect_scoped(&hello.agent, hello.cloud_scope);
+    if let Ok(cut) = socket.try_clone() {
+        // Wakes the stuck writer and the reader, which then lets go.
+        conn.out.on_cut(Box::new(move || {
+            let _ = cut.shutdown(std::net::Shutdown::Both);
+        }));
+    }
     let writer = {
         let (out, Ok(socket)) = (conn.out.clone(), socket.try_clone()) else {
             host.release(conn.id);

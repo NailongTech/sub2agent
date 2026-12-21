@@ -14,6 +14,15 @@ pub trait Source: Send + Sync {
     fn name(&self) -> &str;
     /// Every agent of the config, available or not.
     fn agents(&self, cfg: &ClientConfig) -> Vec<Agent>;
+    /// Resolve one id without waiting for a remote service while the Host
+    /// lock is held. A source discovered by the client can resolve an id
+    /// here without publishing a stale list of remote agents.
+    fn resolve(&self, cfg: &ClientConfig, id: &str) -> Option<Agent> {
+        self.agents(cfg)
+            .into_iter()
+            .find(|a| a.id == id || a.id.strip_prefix("local:") == Some(id))
+    }
+
     /// Starts `agent` for a session in `workspace`. `sink` gets what the
     /// agent sends, in ACP, and finally its exit.
     fn start(

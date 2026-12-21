@@ -33,6 +33,14 @@ pub struct Hello {
     /// The default agent of this connection's new sessions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent: String,
+    /// A client using another endpoint or key must not inherit the Host
+    /// process's environment overrides. Older clients see only local work.
+    #[serde(
+        rename = "cloudScope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cloud_scope: Option<String>,
 }
 
 /// The Host's answer to a hello.
@@ -274,11 +282,35 @@ pub fn connect(
     agent: &str,
     start: Option<&dyn Fn() -> io::Result<()>>,
 ) -> Result<Connection, IpcError> {
+    connect_scoped(paths, version, agent, start, None)
+}
+
+/// Includes the caller's effective sign-in, accounting for environment
+/// overrides which may differ from those of a long-running Host.
+pub fn connect_configured(
+    paths: &Paths,
+    version: &str,
+    agent: &str,
+    start: Option<&dyn Fn() -> io::Result<()>>,
+    config: &Path,
+) -> Result<Connection, IpcError> {
+    let cfg = sub_wire::config::load_client(config).map_err(|e| IpcError::Other(e.to_string()))?;
+    connect_scoped(paths, version, agent, start, crate::cloud::scope(&cfg))
+}
+
+fn connect_scoped(
+    paths: &Paths,
+    version: &str,
+    agent: &str,
+    start: Option<&dyn Fn() -> io::Result<()>>,
+    cloud_scope: Option<String>,
+) -> Result<Connection, IpcError> {
     let attempt = || {
         let hello = Hello {
             version: version.into(),
             op: "acp".into(),
             agent: agent.into(),
+            cloud_scope: cloud_scope.clone(),
             ..Hello::default()
         };
         let conn = dial(paths, hello, Duration::from_secs(5))?;

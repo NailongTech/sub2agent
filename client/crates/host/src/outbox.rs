@@ -5,11 +5,9 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::jsonrpc::MAX_MESSAGE_BYTES;
-
 /// What may wait for one peer: a few full messages. A peer further behind is
 /// cut off, so it cannot delay the others (spec §13.4).
-const MAX_QUEUED: usize = 4 * MAX_MESSAGE_BYTES;
+pub const DEFAULT_LIMIT: usize = 64 << 20;
 
 /// One message, shared by the peers that get the same one.
 pub type Line = Arc<[u8]>;
@@ -22,13 +20,39 @@ struct Queue {
     done: bool,
 }
 
-#[derive(Default)]
+/// Run when a peer is cut off, to end its connection.
+pub type OnCut = Box<dyn Fn() + Send + Sync>;
+
 pub struct Outbox {
     queue: Mutex<Queue>,
     changed: Condvar,
+    limit: usize,
+    on_cut: Mutex<Option<OnCut>>,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self::new(DEFAULT_LIMIT)
+    }
 }
 
 impl Outbox {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            queue: Mutex::default(),
+            changed: Condvar::new(),
+            limit,
+            on_cut: Mutex::new(None),
+        }
+    }
+
+    /// Sets what ends the peer's connection once it is cut off: its writer
+    /// may be stuck in a write the peer never reads, and the Host must let
+    /// the peer go all the same.
+    pub fn on_cut(&self, cut: OnCut) {
+        *self.on_cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -40,14 +64,25 @@ impl Outbox {
         if queue.closed {
             return;
         }
-        if queue.bytes + line.len() > MAX_QUEUED {
+        let cut = queue.bytes + line.len() > self.limit;
+        if cut {
             queue.closed = true;
             queue.lines.clear();
         } else {
             queue.bytes += line.len();
             queue.lines.push_back(line);
         }
+        drop(queue);
         self.changed.notify_all();
+        if cut
+            && let Some(cut) = self
+                .on_cut
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            cut();
+        }
     }
 
     /// Ends the outbox once what is queued has been written.
@@ -104,7 +139,7 @@ mod tests {
     #[test]
     fn a_peer_too_far_behind_is_cut_off() {
         let outbox = Outbox::default();
-        let big: Line = vec![b'x'; MAX_MESSAGE_BYTES].into();
+        let big: Line = vec![b'x'; DEFAULT_LIMIT / 4].into();
         for _ in 0..4 {
             outbox.push(big.clone());
         }

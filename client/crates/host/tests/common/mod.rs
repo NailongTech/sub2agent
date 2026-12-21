@@ -154,6 +154,18 @@ impl Running {
         Self::on(listener, version, cfg, timers, idle)
     }
 
+    /// Like `start`, with `tune` changing the Host's options.
+    pub fn start_with(
+        paths: &Paths,
+        version: &str,
+        cfg: ClientConfig,
+        timers: Timers,
+        tune: impl FnOnce(&mut Options),
+    ) -> Self {
+        let listener = ipc::listen(paths).expect("listen");
+        Self::serve(listener, version, cfg, timers, None, tune)
+    }
+
     /// Serves on a listener the caller already holds.
     pub fn on(
         listener: Listener,
@@ -161,6 +173,17 @@ impl Running {
         cfg: ClientConfig,
         timers: Timers,
         idle: Option<Duration>,
+    ) -> Self {
+        Self::serve(listener, version, cfg, timers, idle, |_| {})
+    }
+
+    fn serve(
+        listener: Listener,
+        version: &str,
+        cfg: ClientConfig,
+        timers: Timers,
+        idle: Option<Duration>,
+        tune: impl FnOnce(&mut Options),
     ) -> Self {
         let paths = listener.paths().clone();
         let paths = &paths;
@@ -170,6 +193,7 @@ impl Running {
         options.timers = timers;
         options.sources = vec![Arc::new(hermetic())];
         options.log = Arc::new(|line| eprintln!("host: {line}"));
+        tune(&mut options);
         let host = Host::new(options);
         let stop = Stop::new();
         let thread = {
@@ -377,6 +401,8 @@ impl Client {
                 "com.subagent/agents": { "version": 1 },
                 "com.subagent/session": { "version": 1 },
                 "com.subagent/background": { "version": 1 },
+                "com.subagent/stop": { "version": 1 },
+                "com.subagent/rename": { "version": 1 },
             })
         } else {
             json!({})
