@@ -26,13 +26,13 @@ pub enum InputTask {
     ShellOutput(u64),
     ShellEnded(u64, ShellState),
     History(Vec<Entry>),
-    Image(Result<Image, String>),
+    Image(Option<String>, Result<Image, String>),
     Files(Vec<crate::files::Found>),
 }
 
 impl App {
     /// Reads the history in the background.
-    pub(super) fn load_history(&mut self) {
+    pub(crate) fn load_history(&mut self) {
         let Some(file) = self.composer.file.clone() else {
             return;
         };
@@ -80,11 +80,20 @@ impl App {
                     );
                 }
             }
-            InputTask::Image(Ok(image)) => {
-                let chip = self.composer.attachments.image(image);
-                self.composer.editor.insert(&format!("{chip} "));
+            InputTask::Image(owner, Ok(image)) => {
+                if owner.as_deref() != self.session.as_ref().map(|s| s.session_id().0.as_ref()) {
+                    if let Some(owner) = owner {
+                        self.pending_images.entry(owner).or_default().push(image);
+                    }
+                    return;
+                }
+                self.composer.add_image(image);
             }
-            InputTask::Image(Err(error)) => self.warn(error, now),
+            InputTask::Image(owner, Err(error)) => {
+                if owner.as_deref() == self.session.as_ref().map(|s| s.session_id().0.as_ref()) {
+                    self.warn(error, now)
+                }
+            }
             InputTask::Files(found) => self.files_read(found),
         }
     }
@@ -314,12 +323,14 @@ impl App {
             self.composer.editor.insert(&path.display().to_string());
             return;
         }
-        self.background(move || Task::Input(InputTask::Image(read_image(&path))));
+        let owner = self.session.as_ref().map(|s| s.session_id().to_string());
+        self.background(move || Task::Input(InputTask::Image(owner, read_image(&path))));
     }
 
     fn paste_image(&mut self, now: Instant) {
         if self.takes_images(now) {
-            self.background(|| Task::Input(InputTask::Image(clipboard_image())));
+            let owner = self.session.as_ref().map(|s| s.session_id().to_string());
+            self.background(move || Task::Input(InputTask::Image(owner, clipboard_image())));
         }
     }
 

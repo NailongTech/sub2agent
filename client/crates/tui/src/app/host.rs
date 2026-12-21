@@ -2,6 +2,7 @@
 //! A switch reuses the same Host, but opens a separate attachment. The old
 //! conversation stays intact until its replacement has successfully opened.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{App, HINT_TIME, Stage, Task};
 use crate::choices::one_line;
+use crate::composer::Draft;
 use crate::page::{Action, Page, Reply};
 use crate::picker::{Item, Picker};
 use crate::sessions::{self, Start};
@@ -49,6 +51,20 @@ pub struct Prepared {
     connection: Arc<AgentConnection>,
     receiver: UnboundedReceiver<AgentEvent>,
     session: Session,
+}
+
+/// An ordinary ACP program can choose arbitrary session IDs. Do not let
+/// one of them claim the draft of a managed Host session.
+#[derive(Eq, Hash, PartialEq)]
+struct DraftKey {
+    managed: bool,
+    id: String,
+}
+
+#[derive(Default)]
+pub(super) struct Drafts {
+    saved: HashMap<DraftKey, Draft>,
+    opening: Option<DraftKey>,
 }
 
 impl App {
@@ -245,6 +261,17 @@ impl App {
     /// From this point a detached session must never be cancelled, closed
     /// or used to send a draft. Joining it again requires a new attachment.
     fn arrive(&mut self, next: Destination, detached: bool, now: Instant) {
+        if !matches!(next, Destination::Quit) {
+            let target = match &next {
+                Destination::Open(_, Start::Reopen(info)) => Some(DraftKey {
+                    managed: self.connection.is_none() || self.managed(),
+                    id: info.session_id.to_string(),
+                }),
+                _ => None,
+            };
+            self.change_draft(self.draft_key(), target.as_ref());
+            self.drafts.opening = target;
+        }
         match next {
             Destination::Quit => {
                 self.background = detached && self.snapshot().is_some_and(|s| s.attachments <= 1);
@@ -260,6 +287,32 @@ impl App {
                     self.release_current();
                 }
                 self.prepare(command, start, now);
+            }
+        }
+    }
+
+    fn draft_key(&self) -> Option<DraftKey> {
+        Some(DraftKey {
+            managed: self.managed(),
+            id: self.session.as_ref()?.session_id().to_string(),
+        })
+    }
+
+    fn change_draft(&mut self, from: Option<DraftKey>, to: Option<&DraftKey>) {
+        let next = to
+            .and_then(|key| self.drafts.saved.remove(key))
+            .unwrap_or_default();
+        if let Some(draft) = self.composer.replace_draft(next)
+            && let Some(key) = from
+        {
+            self.drafts.saved.insert(key, draft);
+        }
+        self.composer_scroll = 0;
+        if let Some(key) = to
+            && let Some(images) = self.pending_images.remove(&key.id)
+        {
+            for image in images {
+                self.composer.add_image(image);
             }
         }
     }
@@ -318,6 +371,21 @@ impl App {
             .map(Queued::typed)
             .collect::<Vec<_>>();
         self.composer.take_back(&texts);
+        let target = self.drafts.opening.take();
+        let source = self.draft_key();
+        // A failed load returns the target draft to its own conversation.
+        // For a failed new session, keep newly typed text unsent and
+        // editable. If the source had a draft, ↑ recalls that new input.
+        if target.is_some()
+            || source
+                .as_ref()
+                .is_some_and(|k| self.drafts.saved.contains_key(k))
+        {
+            if target.is_none() {
+                self.composer.clear();
+            }
+            self.change_draft(target, source.as_ref());
+        }
         if self.session.is_some() {
             self.stage = Stage::Open;
             self.warn(why, now);
@@ -343,7 +411,7 @@ impl App {
         self.command = prepared.connection.command().clone();
         self.connection = Some(prepared.connection);
         self.session = Some(prepared.session);
-        self.load_history();
+        self.drafts.opening = None;
         self.ready(now);
         prepared.receiver
     }

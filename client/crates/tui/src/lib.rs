@@ -129,6 +129,9 @@ async fn event_loop(
     let mut dirty = false;
     let mut last = Instant::now();
     let mut bell = notify::Bell::default();
+    // The history belongs to the profile. Loading it again at each agent
+    // switch would prepend another copy to the same composer.
+    app.load_history();
     let picking = app.command.command.is_empty();
     if picking {
         app.pick_first_agent(last);

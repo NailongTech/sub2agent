@@ -10,6 +10,16 @@ use crate::attach::Attachments;
 use crate::editor::Editor;
 use crate::history::{self, Entry};
 
+/// The in-memory parts of the composer that belong to a conversation.
+/// A placeholder must move together with the paste or image it refers to.
+#[derive(Default)]
+pub(crate) struct Draft {
+    editor: Editor,
+    shell: bool,
+    attachments: Attachments,
+    stash: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Composer {
     pub editor: Editor,
@@ -40,6 +50,25 @@ struct Browsing {
 }
 
 impl Composer {
+    pub(crate) fn add_image(&mut self, image: crate::attach::Image) {
+        let chip = self.attachments.image(image);
+        self.editor.insert(&format!("{chip} "));
+    }
+    /// Keep the shared input history, but reset its cursor. A history
+    /// search or completion must never restore the previous session's input.
+    pub(crate) fn replace_draft(&mut self, draft: Draft) -> Option<Draft> {
+        self.browsing = None;
+        self.completing = None;
+        self.early_up = false;
+        let old = Draft {
+            editor: std::mem::replace(&mut self.editor, draft.editor),
+            shell: std::mem::replace(&mut self.shell, draft.shell),
+            attachments: std::mem::replace(&mut self.attachments, draft.attachments),
+            stash: std::mem::replace(&mut self.stash, draft.stash),
+        };
+        (!old.editor.is_empty() || old.shell || old.stash.is_some()).then_some(old)
+    }
+
     pub fn new(cwd: PathBuf, file: Option<PathBuf>) -> Self {
         Self {
             cwd,

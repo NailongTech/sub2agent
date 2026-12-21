@@ -616,3 +616,160 @@ fn agent_picker_reports_running_turns_and_reopens_the_same_session() {
     assert!(app.ended());
     stop_host(app.dir.path());
 }
+
+/// A draft and the message saved with Ctrl+S must follow their original
+/// conversation even when two sessions use the same agent in the same cwd.
+#[test]
+fn switching_sessions_never_moves_an_unsent_draft_or_stash_to_another_turn() {
+    let mut app = managed(
+        tempfile::tempdir().expect("dir"),
+        &["--agent", "local:mock"],
+    );
+    app.see("Mock Fast");
+    app.send("first topic");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.send("/new");
+    app.gone("Quick answer");
+    app.see("Mock Fast");
+    app.send("second topic");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.keys("a private note\x13");
+    app.gone("a private note");
+    app.keys("unfinished work");
+    app.see("❯ unfinished work");
+    app.keys("\x1bs");
+    app.see("first topic");
+    app.keys("first topic\r");
+    app.see("❯ first topic");
+    assert!(!app.text().contains("unfinished work"), "{}", app.text());
+    app.send("another question");
+    app.until("second answer", |s| {
+        s.contents().matches("Quick answer").count() == 2
+    });
+    assert!(!app.text().contains("a private note"), "{}", app.text());
+    app.gone("esc to interrupt");
+    app.keys("\x1bs");
+    app.see("second topic");
+    app.keys("second topic\r");
+    app.see("❯ second topic");
+    app.see("❯ unfinished work");
+    app.keys("\r");
+    app.see("❯ a private note");
+    app.gone("esc to interrupt");
+    app.keys("\x15");
+    app.send("/exit");
+    assert!(app.ended());
+    stop_host(app.dir.path());
+}
+
+#[test]
+fn opening_a_new_conversation_does_not_append_a_second_copy_of_the_input_history() {
+    let mut app = managed(
+        tempfile::tempdir().expect("dir"),
+        &["--agent", "local:mock"],
+    );
+    app.see("Mock Fast");
+    app.send("original message");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.send("/clear");
+    app.gone("Quick answer");
+    app.see("Mock Fast");
+    app.send("new topic");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.keys(crate::UP);
+    app.see("❯ new topic");
+    app.keys(crate::UP);
+    app.see("❯ /clear");
+    app.keys(crate::UP);
+    app.see("❯ original message");
+    app.keys(crate::UP);
+    app.keys("!");
+    app.see("❯ original message!");
+    app.keys("\x15");
+    app.send("/exit");
+    assert!(app.ended());
+    stop_host(app.dir.path());
+}
+
+/// The user may open the session list while a clipboard program still has
+/// the image. The eventual result must stay in the originating draft.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_clipboard_read_cannot_attach_an_image_to_another_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("project");
+    let (mut setup, _) = setup(dir.path());
+    let cfg = config(dir.path());
+    let mut text = std::fs::read_to_string(&cfg).expect("config");
+    text.push_str("prompt = [\"image\"]\n");
+    std::fs::write(cfg, text).expect("config");
+    let helper = dir.path().join("wl-paste");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+touch clipboard-started
+for i in $(seq 1 500); do
+  if test -f clipboard-go; then
+    printf '\211PNG\r\n\032\n0000'
+    touch clipboard-done
+    exit 0
+  fi
+  sleep .02
+done
+exit 1
+"#,
+    )
+    .expect("clipboard");
+    std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    setup.env.extend([
+        ("WAYLAND_DISPLAY".into(), "test".into()),
+        (
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", dir.path().display()),
+        ),
+    ]);
+    let mut app = setup.args(&["--agent", "local:mock"]).start_bare(dir);
+    let barrier = |app: &App, path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.dir.path().join(path).exists() {
+            assert!(Instant::now() < deadline, "missing {path}: {}", app.text());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    app.see("Mock Fast");
+    app.send("destination");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.send("/new");
+    app.gone("Quick answer");
+    app.see("Mock Fast");
+    app.send("origin");
+    app.see("Quick answer");
+    app.gone("esc to interrupt");
+    app.keys("here only ");
+    app.keys("\x16");
+    barrier(&app, "clipboard-started");
+    app.keys("\x1bs");
+    app.see("destination");
+    app.keys("destination\r");
+    app.see("❯ destination");
+    std::fs::write(app.dir.path().join("clipboard-go"), "").expect("release");
+    barrier(&app, "clipboard-done");
+    app.send("other question");
+    app.until("other turn finished", |s| {
+        s.contents().matches("Quick answer").count() == 2
+    });
+    assert!(!app.text().contains("[Image"), "{}", app.text());
+    app.keys("\x1bs");
+    app.see("origin");
+    app.keys("origin\r");
+    app.see("❯ here only [Image #1]");
+    app.keys("\x15");
+    app.send("/exit");
+    assert!(app.ended());
+    stop_host(app.dir.path());
+}

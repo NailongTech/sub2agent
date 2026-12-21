@@ -8,6 +8,7 @@ mod sessions;
 mod status;
 mod viewing;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -160,6 +161,8 @@ pub struct App {
     /// The login dialog while a question of the agent covers it.
     covered_auth: Option<Auth>,
     pub composer: Composer,
+    drafts: host::Drafts,
+    pending_images: HashMap<String, Vec<crate::attach::Image>>,
     pub menu: Menu,
     pub page: Option<Page>,
     pages: u64,
@@ -245,6 +248,8 @@ impl App {
         let history = crate::history::state_dir().map(|dir| dir.join("history.jsonl"));
         Self {
             composer: Composer::new(cwd.clone(), history),
+            drafts: host::Drafts::default(),
+            pending_images: HashMap::new(),
             cwd,
             command,
             stage: Stage::Connecting,
@@ -325,7 +330,6 @@ impl App {
     }
 
     pub fn connect(&mut self) {
-        self.load_history();
         let command = self.command.clone();
         let options = Self::client_options();
         let job = self.spawn(async move {
