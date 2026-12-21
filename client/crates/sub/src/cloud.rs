@@ -93,7 +93,7 @@ pub fn prog_name(argv0: &str, from_launcher: &str) -> String {
     base.to_string()
 }
 
-fn prog() -> String {
+pub fn prog() -> String {
     let argv0 = std::env::args_os().next().unwrap_or_default();
     let launcher = std::env::var("SUB2AGENT_PROG").unwrap_or_default();
     prog_name(&argv0.to_string_lossy(), &launcher)
@@ -132,8 +132,25 @@ pub async fn acp(args: AcpArgs) -> ! {
         }
     }
     let agent = args.agent.unwrap_or_default();
-    if agent.starts_with("local:") {
-        // Local agents run under the Local Host (spec §13.3).
+    if let Some(name) = agent.strip_prefix(sub_host::cloud::PREFIX) {
+        if let Err(e) = sub_wire::proto::valid_agent_name(name) {
+            fail_with("acp", e, 2);
+        }
+        if args.server.is_some()
+            || args.token.is_some()
+            || args.cwd.is_some()
+            || args.model.is_some()
+        {
+            fail_with(
+                "acp",
+                "cloud:<agent> uses the Host's config and session cwd. For command line overrides use the unqualified agent name.",
+                2,
+            );
+        }
+    }
+    if agent.starts_with("local:") || agent.starts_with(sub_host::cloud::PREFIX) {
+        // Both qualified ids select the Host. Bare names keep the editor
+        // adapter, which is also what the Host starts as its own worker.
         let local = tokio::task::spawn_blocking(move || crate::local::acp(&path, &agent)).await;
         match local {
             Ok(Ok(())) => std::process::exit(0),
@@ -146,11 +163,14 @@ pub async fn acp(args: AcpArgs) -> ! {
         let path = path.clone();
         move || -> Result<ClientConfig, String> {
             let mut config = config::load_client(&path).map_err(|e| e.to_string())?;
-            if let Some(server) = &server {
-                config.server = server.clone();
-            }
-            if let Some(token) = &token {
-                config.token = Secret::new(token.clone());
+            config.override_identity(server.clone(), token.clone());
+            if let Some(expected) = std::env::var_os(sub_host::cloud::WORKER_SCOPE)
+                && sub_host::cloud::scope(&config)
+                    .as_deref()
+                    .map(std::ffi::OsStr::new)
+                    != Some(&expected)
+            {
+                return Err("the cloud sign-in changed before the worker connected".into());
             }
             Ok(config)
         }
@@ -170,7 +190,7 @@ pub async fn acp(args: AcpArgs) -> ! {
         network: sub_remote::Network::from_env(),
         reload: Arc::new(load),
         log: Arc::new(|line| eprintln!("{line}")),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: sub_host::VERSION.into(),
     };
     let served =
         sub_remote::acp::serve(config, options, tokio::io::stdin(), tokio::io::stdout()).await;
@@ -180,10 +200,9 @@ pub async fn acp(args: AcpArgs) -> ! {
     }
 }
 
-/// Points the client at a server with a key, changing only what it is
-/// given: run again with another key to switch keys. The key comes from
-/// --token or, kept off the command line, SUB2AGENT_TOKEN.
-pub fn init(args: InitArgs) -> ! {
+/// Verify a supplied key before replacing a working sign-in. A server
+/// change without a new key leaves the client signed out.
+pub async fn init(args: InitArgs) -> ! {
     let path = config_path(args.config);
     let token = args
         .token
@@ -197,18 +216,41 @@ pub fn init(args: InitArgs) -> ! {
         fail_with("init", e, 2);
     }
     let agent = args.agent.unwrap_or_default();
-    let written = config::update_client(&path, |c| {
-        if !server.is_empty() {
-            c.server = server;
+    let read = || config::read_client_file(&path).unwrap_or_else(|e| fail("init", e));
+    let mut cfg = read();
+    let server = (!server.is_empty()).then_some(server);
+    let token = (!token.is_empty()).then_some(token);
+    if let Some(key) = token.as_ref() {
+        let selected = server.as_ref().unwrap_or(&cfg.server);
+        if let Err(e) = account::secret_url(selected, "/v1/me") {
+            fail("init", e);
         }
-        if !token.is_empty() {
-            c.token = Secret::new(token);
+        if account::fetch_me(selected, &Secret::new(key))
+            .await
+            .is_err()
+        {
+            // Never print server-controlled data that may echo the API key.
+            fail(
+                "init",
+                "could not verify the API key at /v1/me. Check the server address and key. Nothing was saved.",
+            );
         }
-        if !agent.is_empty() {
-            c.default_agent = agent;
+        // Verification may take seconds. Keep edits to other settings and
+        // never pair a verified key with a different server.
+        let current = read();
+        if current.server != cfg.server || current.token != cfg.token {
+            fail(
+                "init",
+                "The sign-in changed during verification. Retry to switch accounts.",
+            );
         }
-    });
-    if let Err(e) = written {
+        cfg = current;
+    }
+    cfg.override_identity(server, token);
+    if !agent.is_empty() {
+        cfg.default_agent = agent;
+    }
+    if let Err(e) = config::write_client(&path, &cfg) {
         fail("init", e);
     }
     println!("Wrote 0600 client config to {}", path.display());
@@ -220,6 +262,15 @@ pub fn init(args: InitArgs) -> ! {
 pub async fn login(args: LoginArgs) -> ! {
     let path = config_path(args.config);
     let config = config::load_client(&path).unwrap_or_else(|e| fail("login", e));
+    let check_identity = |current: &ClientConfig| {
+        if current.token != config.token || current.server != config.server {
+            fail(
+                "login",
+                "the active sign-in differs from the saved config. Remove server and token overrides or run `sub acp --login` first.",
+            );
+        }
+    };
+    check_identity(&config::read_client_file(&path).unwrap_or_else(|e| fail("login", e)));
     let password = prompt::secret("Portal password: ")
         .ok()
         .filter(|p| !p.is_empty())
@@ -230,7 +281,10 @@ pub async fn login(args: LoginArgs) -> ! {
     };
     let key = account::fetch_transcript_key(&config.server, &config.token, &password).await;
     let key = key.unwrap_or_else(|e| fail("login", e));
-    if let Err(e) = config::update_client(&path, |c| c.transcript.key = key) {
+    if let Err(e) = config::update_client(&path, |c| {
+        check_identity(c);
+        c.transcript.key = key;
+    }) {
         fail("login", e);
     }
     eprintln!(

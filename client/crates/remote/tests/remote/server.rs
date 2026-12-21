@@ -90,6 +90,15 @@ impl Server {
     /// a frame within three of them, and unoptimised tests decode a large
     /// frame slower than 300 ms.
     pub fn start_keepalive(agents: &[Agent], idle: &str, keepalive: &str) -> Option<Server> {
+        Self::start_with_engine(agents, idle, keepalive, "none")
+    }
+
+    pub fn start_with_engine(
+        agents: &[Agent],
+        idle: &str,
+        keepalive: &str,
+        engine: &str,
+    ) -> Option<Server> {
         let program = binary()?;
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
@@ -111,7 +120,7 @@ impl Server {
             "listen = {address:?}\ndata_dir = {:?}\nidle_hibernate = {idle:?}\n\
              keepalive = {keepalive:?}\nquota_after_use = \"off\"\n\
              [admin]\nlisten = \"\"\n[database]\ndriver = \"sqlite\"\ndsn = {:?}\n\
-             [security]\nmaster_key_file = {:?}\n[sandbox]\nengine = \"none\"\n\
+             [security]\nmaster_key_file = {:?}\n[sandbox]\nengine = {engine:?}\n\
              [binaries]\n{binaries}[acp_binaries]\n{acp_binaries}",
             at("data"),
             at("db.sqlite"),

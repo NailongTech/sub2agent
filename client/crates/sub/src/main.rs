@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
     let run = match Cli::parse().command {
         Command::Run(run) => run,
         Command::Acp(args) => cloud::acp(args).await,
-        Command::Init(args) => cloud::init(args),
+        Command::Init(args) => cloud::init(args).await,
         Command::Login(args) => cloud::login(args).await,
         Command::Sync(args) => cloud::sync(args).await,
         Command::Host {
