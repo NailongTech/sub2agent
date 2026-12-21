@@ -13,7 +13,12 @@ pub struct Home {
 impl Home {
     pub fn new(files: &[(&str, &str)]) -> Home {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let path = dir.path().canonicalize().unwrap();
+        // canonicalize produces a verbatim device path on Windows. The
+        // gate deliberately refuses that spelling from an agent.
+        #[cfg(windows)]
+        let path = dir.path().to_path_buf();
         let ws = path.join("proj");
         std::fs::create_dir(&ws).unwrap();
         let home = Home {

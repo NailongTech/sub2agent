@@ -162,10 +162,11 @@ async fn set_config_option_round_trips() {
 
 #[tokio::test]
 async fn list_and_load_replay_history() {
+    let other = tempfile::tempdir().expect("seeded workspace");
     let agent = MockAgent::new(Some(json!({
         "sessions": [{
             "session_id": "seeded",
-            "cwd": "/somewhere/else",
+            "cwd": other.path(),
             "title": "Seeded",
             "updated_at": "2026-01-01T00:00:00Z",
             "history": [{"sessionUpdate": "notice", "severity": "info", "title": "live only"},

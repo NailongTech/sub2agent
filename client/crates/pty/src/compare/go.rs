@@ -46,7 +46,10 @@ fn build() -> Option<PathBuf> {
         return None;
     }
     let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let exe = client.join("target/compare-pty-go-helper");
+    let exe = client.join(format!(
+        "target/compare-pty-go-helper{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     std::fs::create_dir_all(client.join("target")).unwrap();
     let status = Command::new("go")
         .current_dir(client.join(".."))

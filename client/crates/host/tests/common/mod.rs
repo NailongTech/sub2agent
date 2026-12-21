@@ -62,17 +62,27 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        // Keep Unix socket names short on macOS. Windows has no /tmp.
+        #[cfg(unix)]
+        let temp = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let temp = std::env::temp_dir();
         let dir = tempfile::Builder::new()
             .prefix("h")
-            .tempdir_in("/tmp")
+            .tempdir_in(temp)
             .expect("dir");
-        let run = dir.path().join("run");
+        #[cfg(unix)]
+        let run = dir.path().join("run/sub2agent");
+        #[cfg(windows)]
+        let run = dir.path().join("sub2agent/run");
         let config = dir.path().join("cfg").join("config.toml");
         std::fs::create_dir_all(config.parent().expect("parent")).expect("cfg");
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
-        let ws = ws.canonicalize().expect("ws").display().to_string();
-        let paths = Paths::in_run_dir(&config, run.join("sub2agent")).expect("paths");
+        #[cfg(unix)]
+        let ws = ws.canonicalize().expect("ws");
+        let ws = ws.display().to_string();
+        let paths = Paths::in_run_dir(&config, run).expect("paths");
         Self {
             dir,
             config,

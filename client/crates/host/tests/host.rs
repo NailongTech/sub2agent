@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::time::Duration;
 
 use common::*;
@@ -16,7 +17,7 @@ use sub_host::paths::Paths;
 
 fn host(scenario: Value) -> (Fixture, Running) {
     let f = Fixture::new();
-    std::fs::create_dir_all(format!("{}/child", f.ws)).expect("child");
+    std::fs::create_dir_all(Path::new(&f.ws).join("child")).expect("child");
     let r = Running::start(&f.paths, "1.0", f.mock_config(scenario), fast());
     (f, r)
 }
@@ -30,7 +31,7 @@ fn local_host_runs_agent_in_session_workspace() {
     let (f, _r) = host(echo());
     let mut c = Client::dial(&f.paths, "1.0", "");
     c.init(false);
-    let child = format!("{}/child", f.ws);
+    let child = Path::new(&f.ws).join("child").display().to_string();
     let id = c.new_session(&child);
     assert_eq!(c.prompt(&id, "hi"), "end_turn");
     let updates: Vec<_> = c
@@ -55,13 +56,14 @@ fn local_host_lists_sessions_by_exact_workspace() {
     let mut a = Client::dial(&f.paths, "1.0", "");
     a.init(false);
     let parent = a.new_session(&f.ws);
-    let child = a.new_session(&format!("{}/child", f.ws));
+    let child_dir = Path::new(&f.ws).join("child").display().to_string();
+    let child = a.new_session(&child_dir);
     let mut b = Client::dial(&f.paths, "1.0", "");
     b.init(false);
     assert_eq!(list_ids(&mut b, &f.ws), [parent]);
-    assert_eq!(list_ids(&mut b, &format!("{}/child", f.ws)), [child]);
+    assert_eq!(list_ids(&mut b, &child_dir), [child]);
     assert_eq!(
-        list_ids(&mut a, &format!("{}/", f.ws)),
+        list_ids(&mut a, &format!("{}{}", f.ws, std::path::MAIN_SEPARATOR)),
         list_ids(&mut b, &f.ws)
     );
     let all = b.ok("session/list", json!({}));
@@ -115,7 +117,7 @@ fn local_host_load_replays_under_host_id() {
 
     let mut b = Client::dial(&f.paths, "1.0", "");
     b.init(false);
-    let other = json!({ "sessionId": id, "cwd": format!("{}/child", f.ws), "mcpServers": [] });
+    let other = json!({ "sessionId": id, "cwd": Path::new(&f.ws).join("child").display().to_string(), "mcpServers": [] });
     assert_eq!(code(&b.err("session/load", other)), -32002);
     b.ok(
         "session/load",

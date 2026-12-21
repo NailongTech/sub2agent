@@ -267,6 +267,7 @@ mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::SessionConfigKind;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     #[test]
     fn empty_scenario_is_the_demo() {
@@ -282,8 +283,9 @@ mod tests {
 
     #[test]
     fn parses_full_scenario() {
+        let dir = tempfile::tempdir().expect("session directory");
         let scenario = Scenario::parse(
-            r#"{
+            &json!({
                 "agent_info": {"name": "mock", "title": "Mock Agent", "version": "1.0.0"},
                 "capabilities": {"load_session": false, "list": true, "mcp_http": true},
                 "auth_methods": [
@@ -291,19 +293,19 @@ mod tests {
                     {"type": "terminal", "id": "tlogin", "name": "Terminal login", "args": ["--login"], "env": {}}
                 ],
                 "require_auth": true,
-                "state_dir": "/tmp/mock-state",
+                "state_dir": dir.path().join("mock-state"),
                 "config_options": [
                     {"id": "model", "name": "Model", "type": "select", "currentValue": "a",
                      "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}
                 ],
                 "modes": null,
                 "commands": [{"name": "web", "description": "Search", "input": {"hint": "query"}}],
-                "sessions": [{"session_id": "s1", "cwd": "/abs", "title": "t",
+                "sessions": [{"session_id": "s1", "cwd": dir.path(), "title": "t",
                               "updated_at": "2026-01-01T00:00:00Z",
                               "history": [{"sessionUpdate": "user_message_chunk",
                                            "content": {"type": "text", "text": "hi"}}]}],
                 "turns": [{"match": "hello", "steps": [{"text": "hi"}], "stop_reason": "refusal"}]
-            }"#,
+            }).to_string(),
         )
         .expect("parse");
         assert_eq!(scenario.agent_info.title.as_deref(), Some("Mock Agent"));
@@ -322,6 +324,7 @@ mod tests {
             SessionConfigKind::Select(_)
         ));
         assert!(scenario.modes.is_none());
+        assert_eq!(scenario.sessions[0].cwd, dir.path());
         assert_eq!(scenario.sessions[0].history.len(), 1);
         let turn = scenario.find_turn("say hello there").expect("turn");
         assert_eq!(turn.stop_reason, StopReason::Refusal);
@@ -356,19 +359,28 @@ mod tests {
     }
 
     #[test]
-    fn validates_session_seeds() {
-        let seed = |fields: &str| format!(r#"{{"sessions": [{{"session_id": "s1", {fields}}}]}}"#);
-        Scenario::parse(&seed(
-            r#""cwd": "/abs", "updated_at": "2026-01-01T00:00:00+02:00""#,
-        ))
-        .expect("valid seed");
-        let err = Scenario::parse(&seed(r#""cwd": "rel/dir""#)).expect_err("relative cwd");
+    fn validates_session_seeds_with_native_absolute_paths() {
+        let dir = tempfile::tempdir().expect("session directory");
+        let seed = |cwd: &Path, date: &str| {
+            json!({"sessions": [{"session_id": "s1", "cwd": cwd, "updated_at": date}]}).to_string()
+        };
+        let date = "2026-01-01T00:00:00+02:00";
+        Scenario::parse(&seed(dir.path(), date)).expect("valid seed");
+        let err = Scenario::parse(&seed(Path::new("rel/dir"), date)).expect_err("relative cwd");
         assert!(format!("{err:#}").contains("absolute"), "{err:#}");
-        let err = Scenario::parse(&seed(r#""cwd": "/abs", "updated_at": "yesterday""#))
-            .expect_err("bad timestamp");
+        #[cfg(windows)]
+        assert!(
+            Scenario::parse(&seed(Path::new("/abs"), date)).is_err(),
+            "missing drive"
+        );
+        let err = Scenario::parse(&seed(dir.path(), "yesterday")).expect_err("bad timestamp");
         assert!(format!("{err:#}").contains("ISO 8601"), "{err:#}");
         let err = Scenario::parse(
-            r#"{"sessions": [{"session_id": "s1", "cwd": "/a"}, {"session_id": "s1", "cwd": "/b"}]}"#,
+            &json!({"sessions": [
+                {"session_id": "s1", "cwd": dir.path().join("a")},
+                {"session_id": "s1", "cwd": dir.path().join("b")}
+            ]})
+            .to_string(),
         )
         .expect_err("duplicate");
         assert!(err.to_string().contains("duplicate session id"), "{err}");
