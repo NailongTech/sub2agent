@@ -349,3 +349,24 @@ fn shell_mode_completes_paths_and_earlier_commands() {
         cursor_row(s) == "! cat './notes/todo list.txt'"
     });
 }
+
+#[test]
+fn ctrl_r_finds_an_earlier_prompt_and_esc_keeps_the_draft() {
+    let mut app = App::mock(Value::Null);
+    for text in ["alpha one", "beta two", "alpha three"] {
+        app.send(text);
+        app.see(&format!("You said: {text}"));
+    }
+    app.keys("draft");
+    app.keys("\x12");
+    app.see("Search");
+    app.keys("alp");
+    app.until("the newest match", |s| cursor_row(s) == "❯ alpha three");
+    app.keys("\x12");
+    app.until("the older match", |s| cursor_row(s) == "❯ alpha one");
+    app.keys(ESC);
+    app.until("the draft", |s| cursor_row(s) == "❯ draft");
+    app.keys("\x12beta\r");
+    app.until("the match in place", |s| cursor_row(s) == "❯ beta two");
+    app.gone("esc cancels");
+}

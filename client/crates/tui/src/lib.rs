@@ -16,6 +16,7 @@ mod menu;
 mod modes;
 mod outside;
 mod page;
+mod search;
 mod settings;
 mod shell;
 mod signals;

@@ -1,7 +1,7 @@
 //! The message being written: shell mode, pastes, the history of sent
 //! messages and the stash.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use sub_core::Queued;
@@ -300,22 +300,6 @@ impl Composer {
             .as_ref()
             .and_then(|(_, at)| self.history.get(*at))
             .is_some_and(|entry| entry.text[1..] == *self.editor.text())
-    }
-
-    /// Entries for the search, newest first, without repeats.
-    #[expect(dead_code, reason = "used by completion and search, which come next")]
-    pub fn searchable(&self, everywhere: bool) -> Vec<usize> {
-        let mut seen = std::collections::HashSet::new();
-        (0..self.history.len())
-            .rev()
-            .filter(|index| everywhere || self.mine(*index))
-            .filter(|index| seen.insert(self.history[*index].text.as_str()))
-            .collect()
-    }
-
-    #[expect(dead_code, reason = "used by completion and search, which come next")]
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
     }
 }
 

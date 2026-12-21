@@ -12,6 +12,7 @@ use super::{App, HINT_TIME, Task};
 use crate::attach::Image;
 use crate::history::{self, Entry};
 use crate::outside::{Back, Outside};
+use crate::search::Search;
 use crate::shell::{self, Running};
 use crate::theme;
 
@@ -131,6 +132,10 @@ impl App {
             KeyCode::Char('s') if ctrl && chord => self.send_now(now),
             KeyCode::Char('x') if ctrl => self.chord = true,
             KeyCode::Char('g') if ctrl => self.open_editor(),
+            KeyCode::Char('r') if ctrl => {
+                self.search = Some(Search::new(self.composer.full()));
+                self.show_match();
+            }
             KeyCode::Char('s') if ctrl => {
                 let had = !empty || self.composer.shell;
                 if self.composer.stash() && had {
@@ -166,6 +171,63 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// Keys while Ctrl+R searches: the composer shows the selected match.
+    pub(super) fn search_key(&mut self, key: &KeyEvent) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('c' | 'g') if key.code == KeyCode::Esc || ctrl => {
+                let draft = std::mem::take(&mut search.draft);
+                self.search = None;
+                self.composer.show(&draft);
+                return;
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                self.search = None;
+                return;
+            }
+            KeyCode::Char('s') if ctrl => search.cycle(),
+            // Ctrl+R again goes on to an older match, as in a shell.
+            KeyCode::Up | KeyCode::Char('r') if key.code == KeyCode::Up || ctrl => {
+                search.at += 1;
+            }
+            KeyCode::Down => search.at = search.at.saturating_sub(1),
+            KeyCode::Backspace => search.back(),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                search.type_char(c);
+            }
+            _ => return,
+        }
+        self.show_match();
+    }
+
+    /// Puts the selected match in the composer, or the draft if none fits.
+    fn show_match(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let matches = search.matches(&self.composer.history, &self.composer.cwd);
+        search.at = search.at.min(matches.len().saturating_sub(1));
+        match matches.get(search.at) {
+            Some(&index) => self.composer.recall(index),
+            None => {
+                let draft = search.draft.clone();
+                self.composer.show(&draft);
+            }
+        }
+    }
+
+    pub fn search_lines(&self, width: u16, rows: usize) -> Vec<ratatui::text::Line<'static>> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        let history = &self.composer.history;
+        let matches = search.matches(history, &self.composer.cwd);
+        search.lines(history, &matches, width, rows)
     }
 
     /// Pasted text: a placeholder if it is long, an image if it names one.

@@ -295,6 +295,11 @@ fn an_agent_that_never_answers_does_not_block_the_window() {
     app.see("Starting sh…");
     app.keys("early\r");
     app.see("queued");
+    // Quitting before the agent has run would leave no process id to check.
+    let pid = app.dir.path().join("agent.pid");
+    app.until("the agent", |_| {
+        std::fs::read_to_string(&pid).is_ok_and(|t| t.ends_with('\n'))
+    });
     app.keys(CTRL_C);
     app.keys(CTRL_C);
     assert!(app.ended());

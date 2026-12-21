@@ -151,6 +151,8 @@ pub struct App {
     model_draft: Option<String>,
     /// Files for `@` and the entries last found.
     files: complete::Files,
+    /// Ctrl+R is searching the history.
+    pub search: Option<crate::search::Search>,
 }
 
 impl App {
@@ -195,6 +197,7 @@ impl App {
             chord: false,
             model_draft: None,
             files: complete::Files::default(),
+            search: None,
         }
     }
 
@@ -849,6 +852,9 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) {
+        if self.search.is_some() {
+            return self.search_key(&key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
