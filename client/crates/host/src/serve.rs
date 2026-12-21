@@ -1,0 +1,209 @@
+//! Serves a [`Host`] on its socket, as the Go `Serve` does.
+
+use std::io::{self, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use socket2::Socket;
+
+use crate::host::Host;
+use crate::ipc::{Hello, HelloReply, Listener, MAX_HELLO, PROTOCOL_VERSION, write_json};
+use crate::jsonrpc::{MAX_MESSAGE_BYTES, read_line};
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Ends a serving loop, from any thread.
+#[derive(Clone, Default)]
+pub struct Stop {
+    flag: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Stop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let waker = lock(&self.waker).clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Accepts clients until `stop` is called, a client asks the Host to stop,
+/// or the Host stays idle for `idle_exit`. Ends every session before it
+/// returns.
+pub fn serve(
+    host: &Arc<Host>,
+    listener: &Arc<Listener>,
+    stop: &Stop,
+    idle_exit: Option<Duration>,
+) -> io::Result<()> {
+    {
+        let listener = listener.clone();
+        *lock(&stop.waker) = Some(Arc::new(move || listener.wake()));
+    }
+    if stop.stopped() {
+        listener.close();
+        return Ok(());
+    }
+    let end = {
+        let stop = stop.clone();
+        Arc::new(move || stop.stop())
+    };
+    if let Some(limit) = idle_exit {
+        let (host, stop, end) = (host.clone(), stop.clone(), end.clone());
+        thread::spawn(move || {
+            if host.wait_idle(limit, || stop.stopped()) {
+                host.log(&format!("idle for {}s: exiting", limit.as_secs()));
+                end();
+            }
+        });
+    }
+    let peers: Arc<Mutex<Vec<Socket>>> = Arc::default();
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut result = Ok(());
+    loop {
+        let accepted = listener.accept();
+        if stop.stopped() {
+            break;
+        }
+        let socket = match accepted {
+            Ok(socket) => socket,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        if let Ok(clone) = socket.try_clone() {
+            lock(&peers).push(clone);
+        }
+        let (host, end) = (host.clone(), end.clone());
+        workers.push(thread::spawn(move || handle(&host, socket, &*end)));
+        workers.retain(|w| !w.is_finished());
+    }
+    *lock(&stop.waker) = None;
+    listener.close();
+    host.shutdown();
+    for peer in lock(&peers).iter() {
+        let _ = peer.shutdown(std::net::Shutdown::Both);
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    result
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs one client connection: the hello, then ACP lines.
+fn handle(host: &Arc<Host>, socket: Socket, stop_host: &dyn Fn()) {
+    let Ok(read_half) = socket.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(64 << 10, read_half);
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+    let Ok(Some(line)) = read_line(&mut reader, MAX_HELLO) else {
+        return;
+    };
+    let _ = socket.set_read_timeout(None);
+    let version = host.version();
+    let reply = |mut r: HelloReply| {
+        r.proto = PROTOCOL_VERSION;
+        r.version.clone_from(&version);
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = write_json(&socket, &r);
+        let _ = socket.set_write_timeout(None);
+    };
+    let refuse = |error: &str, live: usize| HelloReply {
+        error: error.into(),
+        live,
+        ..HelloReply::default()
+    };
+    let Some(hello) = serde_json::from_slice::<Hello>(&line)
+        .ok()
+        .filter(|h| h.proto != 0)
+    else {
+        return reply(refuse("expected a sub2agent Host hello", 0));
+    };
+    match hello.op.as_str() {
+        "ping" => {
+            return reply(HelloReply {
+                ok: true,
+                live: host.live_count(),
+                ..HelloReply::default()
+            });
+        }
+        "stop" => {
+            // Sessions only kept for a reconnect resume from the index.
+            let live = host.busy_count();
+            if live > 0 {
+                return reply(refuse("sessions are live: close them first", live));
+            }
+            reply(HelloReply {
+                ok: true,
+                ..HelloReply::default()
+            });
+            host.log("stop requested");
+            return stop_host();
+        }
+        "acp" => {}
+        op => return reply(refuse(&format!("unknown op {op}"), 0)),
+    }
+    if hello.proto != PROTOCOL_VERSION || hello.version != version {
+        return reply(refuse("version mismatch", 0));
+    }
+    reply(HelloReply {
+        ok: true,
+        ..HelloReply::default()
+    });
+
+    let conn = host.connect(&hello.agent);
+    let writer = {
+        let (out, Ok(socket)) = (conn.out.clone(), socket.try_clone()) else {
+            host.release(conn.id);
+            return;
+        };
+        thread::spawn(move || {
+            out.run(|line| {
+                let mut framed = Vec::with_capacity(line.len() + 1);
+                framed.extend_from_slice(line);
+                framed.push(b'\n');
+                (&socket).write_all(&framed)
+            });
+            // A client cut off for falling behind loses its socket too.
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        })
+    };
+    loop {
+        match read_line(&mut reader, MAX_MESSAGE_BYTES) {
+            Ok(Some(line)) => {
+                if !line.trim_ascii().is_empty() {
+                    host.receive(conn.id, &line);
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                host.log(&format!("client: {e}"));
+                break;
+            }
+        }
+    }
+    // Flush what is queued (replies to the last requests), then close.
+    host.release(conn.id);
+    conn.out.wait_done(Duration::from_secs(5));
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    let _ = writer.join();
+}

@@ -262,9 +262,19 @@ impl App {
         self.child.process_id().expect("pid")
     }
 
+    /// The agent writes its pid when it starts, which can be after the
+    /// screen already shows it starting on a busy machine.
     pub fn agent_pid(&self) -> u32 {
-        let text = std::fs::read_to_string(self.dir.path().join("agent.pid")).expect("agent.pid");
-        text.trim().parse().expect("pid")
+        let path = self.dir.path().join("agent.pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in agent.pid: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Waits for `sub-next` to end; true if it reported success.

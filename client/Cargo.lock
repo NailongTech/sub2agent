@@ -3154,13 +3154,18 @@ version = "0.0.0"
 dependencies = [
  "acp-client",
  "anyhow",
+ "chrono",
  "clap",
+ "crossterm",
  "portable-pty",
  "rcgen",
  "rustls",
  "serde_json",
+ "sub-host",
  "sub-pty",
+ "sub-remote",
  "sub-tui",
+ "sub-wire",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3209,6 +3214,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sub-host"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.3.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "sub-gate",
+ "sub-wire",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sub-pty"
 version = "0.0.0"
 dependencies = [
@@ -3229,8 +3251,10 @@ name = "sub-remote"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures",
  "rcgen",
+ "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",

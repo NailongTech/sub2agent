@@ -27,7 +27,7 @@ mod transcript;
 mod winpath;
 
 pub use gate::{Gate, Policy, Refused, Shell, inside_dir, sensitive_path};
-pub use gopath::glob_match;
+pub use gopath::{clean as clean_path, glob_match};
 pub use ids::{valid_session_id, valid_subpath};
 pub use proc::find_program;
 pub use runtime::{Cancel, Runtime, ToolCall, ToolDef, ToolResult, default_profile_for_agent};
