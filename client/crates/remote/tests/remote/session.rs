@@ -248,13 +248,39 @@ print('STAGED=' + open(sys.stdin.readline().strip()).read(), flush=True)
         .await
         .unwrap();
     watch.until_output("STAGED=from-here").await;
-    let big = vec![0; (25 << 20) + 1];
+}
+
+/// Go: TestAttachmentTooLargeForAFrameIsNotStaged. Base64 made the frame
+/// larger than the 32 MiB the server reads, and it dropped the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn attachment_too_large_for_a_frame_is_not_staged() {
+    let script = "
+import sys
+print('UP', flush=True)
+print('STAGED=' + open(sys.stdin.readline().strip()).read(), flush=True)
+";
+    let Some(server) = Server::start(&[pty("fakeagent", script)]) else {
+        return;
+    };
+    let (session, events) = connect(&server.config(), server.options("fakeagent"))
+        .await
+        .unwrap();
+    let mut watch = Watch::new(events);
+    watch.until_output("UP").await;
+    let big = vec![0; 49 << 19]; // 24.5 MiB
+    let refused = session.stage_file("big.png", &big).await.unwrap_err();
+    assert!(refused.contains("over 20 MB"), "{refused}");
+    // The connection is the same one: nothing was lost.
+    let path = session.stage_file("notes.txt", b"after").await.unwrap();
+    session
+        .send_input(format!("{path}\r").as_bytes())
+        .await
+        .unwrap();
+    watch.until_output("STAGED=after").await;
     assert!(
-        session
-            .stage_file("big", &big)
-            .await
-            .unwrap_err()
-            .contains("over 25 MB")
+        !watch.notices.iter().any(|n| n.contains("reconnect")),
+        "{:?}",
+        watch.notices
     );
 }
 
@@ -312,4 +338,37 @@ async fn empty_config_explains_setup_instead_of_dialing() {
         assert!(error.contains(want), "{error}");
     }
     assert_eq!(relay.connections.load(Ordering::SeqCst), 0);
+}
+
+/// Go: ReadLocalClipboard counts too much content as none, for the same
+/// 32 MiB frame limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_too_large_for_a_frame_is_answered_empty() {
+    let script = "
+import subprocess, sys
+for size in ['big', 'small']:
+    r = subprocess.run([SERVER_BIN, '_xclip-shim', '-o', '-t', 'image/png'], capture_output=True)
+    print('CLIP=%s:%d:%s' % (size, len(r.stdout), r.stderr.decode().strip()), flush=True)
+";
+    let Some(server) = Server::start(&[pty("fakeagent", script)]) else {
+        return;
+    };
+    let (session, events) = connect(&server.config(), server.options("fakeagent"))
+        .await
+        .unwrap();
+    let mut watch = Watch::new(events);
+    for size in [21 << 20, 5] {
+        let Event::Clipboard { req_id, .. } = watch.event().await else {
+            panic!("no clipboard request: {}", watch.output);
+        };
+        session
+            .answer_clipboard(&req_id, "image/png", &vec![7; size])
+            .await;
+    }
+    watch.until_output("CLIP=small:5:").await;
+    assert!(
+        watch.output.contains("CLIP=big:0:clipboard empty"),
+        "{}",
+        watch.output
+    );
 }

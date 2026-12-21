@@ -18,7 +18,10 @@ pub struct Server {
     pub url: String,
     pub address: String,
     pub key: String,
+    /// The user's one-time portal password.
+    pub password: String,
     pub dir: TempDir,
+    keepalive: String,
     child: Child,
 }
 
@@ -80,6 +83,13 @@ impl Server {
     }
 
     pub fn start_with(agents: &[Agent], idle: &str) -> Option<Server> {
+        Self::start_keepalive(agents, idle, "100ms")
+    }
+
+    /// With a longer keepalive: the server drops a client that has not read
+    /// a frame within three of them, and unoptimised tests decode a large
+    /// frame slower than 300 ms.
+    pub fn start_keepalive(agents: &[Agent], idle: &str, keepalive: &str) -> Option<Server> {
         let program = binary()?;
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
@@ -99,7 +109,7 @@ impl Server {
         let address = free_port();
         let config = format!(
             "listen = {address:?}\ndata_dir = {:?}\nidle_hibernate = {idle:?}\n\
-             keepalive = \"100ms\"\nquota_after_use = \"off\"\n\
+             keepalive = {keepalive:?}\nquota_after_use = \"off\"\n\
              [admin]\nlisten = \"\"\n[database]\ndriver = \"sqlite\"\ndsn = {:?}\n\
              [security]\nmaster_key_file = {:?}\n[sandbox]\nengine = \"none\"\n\
              [binaries]\n{binaries}[acp_binaries]\n{acp_binaries}",
@@ -137,6 +147,7 @@ impl Server {
             .lines()
             .map(str::trim)
             .find(|l| l.starts_with("sub_k_"));
+        let password = one_time_password(&made);
 
         let log = std::fs::File::create(at("server.log")).unwrap();
         let child = command(&["serve"])
@@ -147,8 +158,10 @@ impl Server {
         let server = Server {
             url: format!("ws://{address}"),
             key: key.unwrap().into(),
+            password,
             address,
             dir,
+            keepalive: keepalive.into(),
             child,
         };
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -157,6 +170,18 @@ impl Server {
             std::thread::sleep(Duration::from_millis(20));
         }
         Some(server)
+    }
+
+    /// `sub2agentd user password`: a new one-time password, which also
+    /// drops the user's transcript key, as a reset in the portal does.
+    pub fn reset_password(&mut self) {
+        let program = binary().unwrap();
+        let made = run(Command::new(program)
+            .args(["user", "password", "--config"])
+            .arg(self.path("server.toml"))
+            .arg("tester")
+            .env("HOME", self.path("server-home")));
+        self.password = one_time_password(&String::from_utf8(made.stdout).unwrap());
     }
 
     pub fn stop(&mut self) {
@@ -173,7 +198,7 @@ impl Server {
         ClientConfig {
             server: self.url.clone(),
             token: Secret::new(self.key.clone()),
-            keepalive: "100ms".into(),
+            keepalive: self.keepalive.clone(),
             ..ClientConfig::default()
         }
     }
@@ -190,6 +215,11 @@ impl Server {
             ..Options::new(agent, self.path("local"))
         }
     }
+}
+
+fn one_time_password(said: &str) -> String {
+    let (_, rest) = said.split_once("one-time password ").unwrap();
+    rest.split_whitespace().next().unwrap().to_string()
 }
 
 /// A port free a moment ago, below the range the system hands out: the

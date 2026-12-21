@@ -35,8 +35,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5);
 /// Starting an agent may take the server this long, beyond the keepalive.
 const WELCOME_WAIT: Duration = Duration::from_secs(30);
 const STAGE_WAIT: Duration = Duration::from_secs(15);
-/// The server drops a larger file without a word.
-const MAX_STAGED: usize = 25 << 20;
+/// The largest file or clipboard content sent: the server closes a
+/// connection that sends a frame over 32 MiB, and base64 adds a third.
+const MAX_STAGED: usize = 20 << 20;
 /// How long the server may take to end a session we closed.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const WAITING_EVENTS: usize = 256;
@@ -189,6 +190,12 @@ impl Session {
     /// Answers [`Event::Clipboard`]; no data means an empty clipboard. Kept
     /// for the next connection when this one is down.
     pub async fn answer_clipboard(&self, req_id: &str, mime_type: &str, data: &[u8]) {
+        // Too much content counts as none, as in Go.
+        let (mime_type, data) = if data.len() > MAX_STAGED {
+            ("", &[][..])
+        } else {
+            (mime_type, data)
+        };
         let answer = ClipRespPayload {
             data_b64: Base64::encode(data),
             empty: data.is_empty(),
