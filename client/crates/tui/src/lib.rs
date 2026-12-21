@@ -129,6 +129,9 @@ async fn event_loop(
     let mut dirty = false;
     let mut last = Instant::now();
     let mut bell = notify::Bell::default();
+    let mut herdr = std::env::var_os("HC_TERMINAL_ID")
+        .filter(|id| !id.is_empty())
+        .map(|_| notify::Herdr::default());
     // The history belongs to the profile. Loading it again at each agent
     // switch would prepend another copy to the same composer.
     app.load_history();
@@ -142,6 +145,9 @@ async fn event_loop(
     }
 
     while !app.quit {
+        if let Some(reporter) = &mut herdr {
+            reporter.update(app)?;
+        }
         if let Some(text) = app.copy.take() {
             clipboard::copy(&text);
         }

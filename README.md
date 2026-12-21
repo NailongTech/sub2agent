@@ -25,6 +25,8 @@ sub pty claude              # open Claude Code's own terminal UI
 
 See [快速开始](docs/guide/quickstart.md) for a walkthrough and [CLI 命令](docs/reference/cli.md) for scripting, editor integration and session management.
 
+[Herdr App integration](integrations/herdr-app/README.md) adds sub2agent to the launch menu and explains how to verify live agent status.
+
 ## Install the client
 
 ```sh

@@ -21,9 +21,16 @@ type Shared = Arc<(Mutex<vt100::Parser<Seen>>, Condvar)>;
 pub struct Seen {
     pub title: String,
     pub bells: usize,
+    pub reports: Vec<String>,
 }
 
 impl vt100::Callbacks for Seen {
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let [b"7501", report] = params {
+            self.reports
+                .push(String::from_utf8_lossy(report).into_owned());
+        }
+    }
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
         self.bells += 1;
     }
@@ -270,6 +277,19 @@ impl App {
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
         read(self.screen.0.lock().expect("lock").screen())
+    }
+
+    pub fn wait_for_report(&self, report: &str) {
+        let screen = self.screen.0.lock().expect("lock");
+        let (screen, _) = self
+            .screen
+            .1
+            .wait_timeout_while(screen, TIMEOUT, |p| {
+                !p.callbacks().reports.iter().any(|r| r == report)
+            })
+            .expect("lock");
+        let reports = &screen.callbacks().reports;
+        assert!(reports.iter().any(|r| r == report), "{reports:?}");
     }
 
     pub fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
