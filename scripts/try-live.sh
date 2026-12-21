@@ -9,6 +9,7 @@
 # operation / shell command is executed back on this side through Reverse-MCP,
 # inside the container at /work (a bind mount of $WORKDIR).
 set -euo pipefail
+umask 077
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-$PWD}"
@@ -17,21 +18,32 @@ PORT="${PORT:-8443}"
 SERVER_WS="${SERVER_WS:-ws://127.0.0.1:$PORT/v1/session}"
 CTR="${CTR:-s2a-demo}"
 IMAGE="${IMAGE:-sub2agent-client:dev}"
-STATE_DIR="${STATE_DIR:-/tmp/s2a-test}"
+STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sub2agent/demo}"
+mkdir -p "$STATE_DIR"
+STATE_DIR=$(cd "$STATE_DIR" && pwd)
 TOKEN_FILE="$STATE_DIR/token"
 SERVER_CFG="${SERVER_CFG:-$STATE_DIR/server-live.toml}"
 
-mkdir -p "$STATE_DIR"
-
-# Demo server config: same as the repo config, but release session leases fast
-# (a per-agent account has max_concurrency=1, so an 8m lingering session would
-# make an immediate re-run fail with "no available account").
-if [ "$SERVER_CFG" = "$STATE_DIR/server-live.toml" ]; then
-  sed 's/^idle_hibernate = .*/idle_hibernate = "5s"/' "$REPO/config.toml" > "$SERVER_CFG"
-fi
-
 say() { printf '\033[36m[try-live]\033[0m %s\n' "$*"; }
 die() { printf '\033[31m[try-live]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Release the demo lease promptly. A clean checkout has no config.toml;
+# keep a new demo's accounts and server data in its own private directory.
+if [ "$SERVER_CFG" = "$STATE_DIR/server-live.toml" ]; then
+  if [ -f "$REPO/config.toml" ]; then
+    sed 's/^idle_hibernate = .*/idle_hibernate = "5s"/' "$REPO/config.toml" > "$SERVER_CFG"
+  else
+    [[ "$STATE_DIR" != *"'"* && "$STATE_DIR" != *[[:cntrl:]]* ]] || die "invalid state directory"
+    [[ "$PORT" =~ ^[0-9]+$ ]] || die "invalid server port"
+    cat > "$SERVER_CFG" <<EOF
+listen = "127.0.0.1:$PORT"
+idle_hibernate = "5s"
+data_dir = '$STATE_DIR/server'
+[admin]
+listen = ""
+EOF
+  fi
+fi
 
 # ---------------------------------------------------------------- 1. binaries
 if [ ! -x "$REPO/bin/sub2agentd" ] || [ ! -x "$REPO/bin/sub" ]; then
@@ -41,15 +53,15 @@ fi
 
 # ------------------------------------------------------------------ 2. server
 if ! curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$PORT/healthz"; then
-  say "starting sub2agentd on 127.0.0.1:$PORT (log: /tmp/sub2agentd.log)"
+  say "starting sub2agentd on 127.0.0.1:$PORT (log: $STATE_DIR/sub2agentd.log)"
   ( cd "$REPO" && setsid nohup ./bin/sub2agentd serve --config "$SERVER_CFG" \
-      >/tmp/sub2agentd.log 2>&1 </dev/null & )
+      >"$STATE_DIR/sub2agentd.log" 2>&1 </dev/null & )
   for _ in $(seq 1 40); do
     curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$PORT/healthz" && break
     sleep 0.25
   done
   curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$PORT/healthz" \
-    || die "server did not come up, see /tmp/sub2agentd.log"
+    || die "server did not come up, see $STATE_DIR/sub2agentd.log"
 fi
 
 # ------------------------------------------------------------------- 3. token
@@ -60,7 +72,7 @@ else
   out="$("$REPO/bin/sub2agentd" user create --config "$SERVER_CFG" \
         --name "demo-$(date +%s)" --agents claude,codex,pi,agy --budget 0)"
   TOKEN="$(printf '%s\n' "$out" | awk '/sub_k_/{print $1}')"
-  [ -n "$TOKEN" ] || die "could not parse API key from: $out"
+  [ -n "$TOKEN" ] || die "could not parse the demo API key"
   printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
   chmod 600 "$TOKEN_FILE"
 fi
@@ -72,8 +84,10 @@ declare -A ACCOUNT_DIR=(
   [pi]="$HOME/.pi/agent"
   [agy]="$HOME/.gemini/antigravity-cli"
 )
+# METHOD can be blank and NAME can contain spaces. STATUS has four
+# columns after it (concurrency, priority, proxy and cooldown).
 if ! "$REPO/bin/sub2agentd" account ls --config "$SERVER_CFG" \
-     | awk -v a="$AGENT" '$2==a && $4=="active" {found=1} END{exit found?0:1}'; then
+     | awk -v a="$AGENT" 'NF>=6 && $2==a && $(NF-4)=="active" {found=1} END{exit found?0:1}'; then
   dir="${ACCOUNT_DIR[$AGENT]:-}"
   [ -n "$dir" ] && [ -d "$dir" ] || die "no active '$AGENT' account and no local config at '$dir'"
   say "adding account $AGENT -> $dir"
@@ -110,12 +124,9 @@ say "agent=$AGENT  workspace=$WORKDIR  server=$SERVER_WS"
 say "本地工具（读写文件/命令）都在容器内的 /work 里执行，也就是你的 $WORKDIR"
 say "退出：Ctrl-C 或 /exit"
 echo
+export SUB2AGENT_TOKEN="$TOKEN" SUB2AGENT_SERVER="$SERVER_WS"
 exec docker exec -it \
-  -e SUB2AGENT_TOKEN="$TOKEN" \
+  -e SUB2AGENT_TOKEN -e SUB2AGENT_SERVER \
   -e TERM=xterm-256color \
   -w /work \
-  "$CTR" sub "$AGENT" \
-    --server "$SERVER_WS" \
-    --token "$TOKEN" \
-    --cwd /work \
-    --yolo
+  "$CTR" sub "$AGENT" --cwd /work
