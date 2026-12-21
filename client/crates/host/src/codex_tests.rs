@@ -1,0 +1,353 @@
+//! Ports of internal/acp/codex_test.go, for the Local mode the client runs.
+
+use serde_json::{Value, json};
+
+use super::*;
+
+#[derive(Default)]
+struct Rig {
+    bridge: Option<CodexBridge>,
+    to_agent: Vec<Value>,
+    to_client: Vec<Value>,
+}
+
+fn value(msg: &Msg) -> Value {
+    serde_json::from_slice(&msg.encode()).unwrap()
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            bridge: Some(CodexBridge::new("1")),
+            ..Self::default()
+        }
+    }
+
+    fn take(&mut self, out: Out) {
+        self.to_agent.extend(out.agent.iter().map(value));
+        self.to_client.extend(out.client.iter().map(value));
+    }
+
+    fn client(&mut self, line: Value) {
+        let msg = Msg::parse(line.to_string().as_bytes()).unwrap();
+        let out = self.bridge.as_mut().unwrap().from_client(msg);
+        self.take(out);
+    }
+
+    fn agent(&mut self, line: Value) {
+        let out = self
+            .bridge
+            .as_mut()
+            .unwrap()
+            .from_agent(line.to_string().as_bytes())
+            .unwrap();
+        self.take(out);
+    }
+
+    fn last_agent(&self) -> Value {
+        self.to_agent
+            .last()
+            .expect("nothing sent to app-server")
+            .clone()
+    }
+
+    fn last_client(&self) -> Value {
+        self.to_client
+            .last()
+            .expect("nothing sent to the editor")
+            .clone()
+    }
+
+    fn answer(&mut self, request: &Value, result: Value) {
+        self.agent(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }));
+    }
+
+    fn choose(&mut self, ask: &Value, outcome: Value) {
+        self.client(json!({ "jsonrpc": "2.0", "id": ask["id"], "result": { "outcome": outcome } }));
+    }
+}
+
+fn prompt(id: u64, text: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": { "sessionId": "th1", "prompt": [{ "type": "text", "text": text }] } })
+}
+
+#[test]
+fn codex_bridge_prompt_round_trip() {
+    let mut r = Rig::new();
+    r.client(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 1 } }));
+    let init = r.last_agent();
+    r.answer(&init, json!({ "userAgent": "codex" }));
+    assert_eq!(r.last_agent()["method"], "initialized");
+    assert_eq!(
+        r.last_client()["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+
+    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/p", "mcpServers": [] } }));
+    let start = r.last_agent();
+    assert_eq!(start["method"], "thread/start");
+    r.answer(&start, json!({ "thread": { "id": "th1" } }));
+    assert_eq!(r.last_client()["result"]["sessionId"], "th1");
+
+    r.client(prompt(2, "hi"));
+    let turn = r.last_agent();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"][0]["text"], "hi");
+    // A second prompt while one runs is refused.
+    r.client(prompt(3, "again"));
+    assert_eq!(r.last_client()["id"], 3);
+    assert!(r.last_client()["error"].is_object());
+    r.answer(&turn, json!({ "turn": { "id": "tu1" } }));
+    r.agent(
+        json!({ "jsonrpc": "2.0", "method": "item/agentMessage/delta",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "delta": "PONG" } }),
+    );
+    let update = r.last_client();
+    assert_eq!(
+        update["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(update["params"]["update"]["content"]["text"], "PONG");
+    r.agent(json!({ "jsonrpc": "2.0", "method": "turn/completed",
+        "params": { "threadId": "th1", "turn": { "id": "tu1", "status": "completed" } } }));
+    assert_eq!(r.last_client()["id"], 2);
+    assert_eq!(r.last_client()["result"]["stopReason"], "end_turn");
+}
+
+#[test]
+fn codex_bridge_cancel_before_turn_id_is_known() {
+    let mut r = Rig::new();
+    r.client(prompt(2, "hi"));
+    let turn = r.last_agent();
+    r.client(
+        json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "th1" } }),
+    );
+    assert_eq!(
+        r.last_agent(),
+        turn,
+        "interrupt sent before the turn id was known"
+    );
+    r.answer(&turn, json!({ "turn": { "id": "tu9" } }));
+    let interrupt = r.last_agent();
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(interrupt["params"]["turnId"], "tu9");
+    r.agent(json!({ "jsonrpc": "2.0", "method": "turn/completed",
+        "params": { "threadId": "th1", "turn": { "id": "tu9", "status": "interrupted" } } }));
+    assert_eq!(r.last_client()["result"]["stopReason"], "cancelled");
+}
+
+#[test]
+fn codex_app_server_requests_are_declined() {
+    let mut r = Rig::new();
+    for (method, want) in [
+        ("item/commandExecution/requestApproval", Some("decline")),
+        ("item/fileChange/requestApproval", Some("decline")),
+        ("execCommandApproval", Some("denied")),
+        ("applyPatchApproval", Some("denied")),
+        ("mcpServer/elicitation/request", Some("decline")),
+        ("account/chatgptAuthTokens/refresh", None),
+    ] {
+        r.agent(json!({ "jsonrpc": "2.0", "id": 50, "method": method, "params": {} }));
+        let answer = r.last_agent();
+        match want {
+            None => assert!(answer["error"].is_object(), "{method}: {answer}"),
+            Some(want) => assert!(
+                answer["result"].to_string().contains(want),
+                "{method}: {answer}"
+            ),
+        }
+    }
+    assert!(
+        r.to_client.is_empty(),
+        "app-server requests reached the editor"
+    );
+}
+
+/// codex app-server speaks JSON-RPC without the "jsonrpc" member; found live
+/// against codex-cli 0.174.0, where initialize was never answered.
+#[test]
+fn codex_app_server_replies_without_jsonrpc_field() {
+    let mut r = Rig::new();
+    r.client(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 1 } }));
+    let id = r.last_agent()["id"].clone();
+    r.agent(json!({ "id": id, "result": { "userAgent": "codex" } }));
+    assert_eq!(r.to_client.len(), 1);
+    assert!(r.last_client()["result"].is_object());
+    r.agent(json!({ "id": 51, "method": "item/fileChange/requestApproval", "params": {} }));
+    assert_eq!(r.last_agent()["result"]["decision"], "decline");
+}
+
+fn remote_approval(id: u64, thread: &str, tool: &str) -> Value {
+    json!({ "id": id, "method": "mcpServer/elicitation/request", "params": {
+        "threadId": thread, "turnId": "u1", "serverName": "remote", "mode": "form",
+        "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_name": tool, "tool_params": { "cmd": "echo hi" } },
+        "message": format!("Allow the remote MCP server to run tool {tool:?}?"),
+        "requestedSchema": { "type": "object", "properties": {} },
+    } })
+}
+
+#[test]
+fn codex_remote_tool_approval_asks_the_editor() {
+    for (option, want) in [("allow_once", "accept"), ("reject", "decline")] {
+        let mut r = Rig::new();
+        r.agent(remote_approval(50, "th1", "exec_command"));
+        let ask = r.last_client();
+        assert_eq!(ask["method"], "session/request_permission");
+        let p = &ask["params"];
+        assert_eq!(p["sessionId"], "th1");
+        assert!(
+            p["toolCall"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("exec_command")
+        );
+        assert_eq!(p["toolCall"]["kind"], "execute");
+        assert_eq!(p["toolCall"]["rawInput"]["cmd"], "echo hi");
+        assert_eq!(p["options"].as_array().unwrap().len(), 3);
+        assert!(
+            r.to_agent.is_empty(),
+            "answered app-server before the editor did"
+        );
+        r.choose(&ask, json!({ "outcome": "selected", "optionId": option }));
+        let answer = r.last_agent();
+        assert_eq!(answer["id"], 50);
+        assert_eq!(answer["result"]["action"], want, "{option}");
+    }
+}
+
+#[test]
+fn codex_remote_tool_allow_always_is_per_thread_and_tool() {
+    let mut r = Rig::new();
+    r.agent(remote_approval(50, "th1", "exec_command"));
+    let ask = r.last_client();
+    r.choose(
+        &ask,
+        json!({ "outcome": "selected", "optionId": "allow_always" }),
+    );
+    let asked = r.to_client.len();
+    r.agent(remote_approval(51, "th1", "exec_command"));
+    assert_eq!(
+        r.to_client.len(),
+        asked,
+        "an always-allowed tool was asked for again"
+    );
+    assert_eq!(r.last_agent()["result"]["action"], "accept");
+    r.agent(remote_approval(52, "th1", "apply_patch"));
+    r.agent(remote_approval(53, "th2", "exec_command"));
+    assert_eq!(
+        r.to_client.len(),
+        asked + 2,
+        "another tool or thread was not asked for"
+    );
+}
+
+/// A cancelled or unparsable editor answer, and an elicitation that is not a
+/// remote tool approval, are declined.
+#[test]
+fn codex_other_elicitations_are_declined() {
+    let mut r = Rig::new();
+    r.agent(remote_approval(50, "th1", "exec_command"));
+    let ask = r.last_client();
+    r.choose(&ask, json!({ "outcome": "cancelled" }));
+    assert_eq!(r.last_agent()["result"]["action"], "decline");
+    for request in [
+        json!({ "id": 60, "method": "mcpServer/elicitation/request", "params": { "threadId": "th1", "serverName": "other",
+            "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_name": "x" } } }),
+        json!({ "id": 61, "method": "mcpServer/elicitation/request", "params": { "threadId": "th1", "serverName": "remote", "message": "your password?" } }),
+    ] {
+        let n = r.to_client.len();
+        r.agent(request.clone());
+        assert_eq!(r.to_client.len(), n, "{request}");
+        assert_eq!(r.last_agent()["result"]["action"], "decline", "{request}");
+    }
+}
+
+/// The user's own codex places threads in the session's cwd and keeps their
+/// sandbox settings.
+#[test]
+fn local_codex_thread_uses_session_cwd() {
+    let mut r = Rig::new();
+    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/home/u/proj", "mcpServers": [] } }));
+    let start = r.last_agent();
+    assert_eq!(start["method"], "thread/start");
+    assert_eq!(start["params"], json!({ "cwd": "/home/u/proj" }));
+    r.client(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": { "sessionId": "th1", "cwd": "/home/u/proj", "mcpServers": [] } }));
+    let resume = r.last_agent();
+    assert_eq!(resume["method"], "thread/resume");
+    assert_eq!(
+        resume["params"],
+        json!({ "cwd": "/home/u/proj", "threadId": "th1" })
+    );
+    r.client(json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new", "params": { "cwd": "rel", "mcpServers": [] } }));
+    assert_eq!(r.last_client()["error"]["code"], INVALID_PARAMS);
+}
+
+/// Codex's own command and file approvals reach the editor and its choice
+/// goes back as codex's decision.
+#[test]
+fn local_codex_harness_approval_asks_the_editor() {
+    for (method, option, want) in [
+        (
+            "item/commandExecution/requestApproval",
+            "allow_once",
+            "accept",
+        ),
+        (
+            "item/commandExecution/requestApproval",
+            "allow_always",
+            "acceptForSession",
+        ),
+        ("item/fileChange/requestApproval", "reject", "decline"),
+    ] {
+        let mut r = Rig::new();
+        r.agent(
+            json!({ "jsonrpc": "2.0", "id": 60, "method": method, "params": {
+            "threadId": "th1", "turnId": "tu1", "itemId": "it9", "startedAtMs": 1,
+            "command": "make test", "cwd": "/p", "reason": null } }),
+        );
+        let ask = r.last_client();
+        assert_eq!(ask["method"], "session/request_permission");
+        assert_eq!(ask["params"]["toolCall"]["toolCallId"], "it9");
+        assert_eq!(ask["params"]["sessionId"], "th1");
+        assert!(
+            r.to_agent.is_empty(),
+            "answered codex before the editor did"
+        );
+        r.choose(&ask, json!({ "outcome": "selected", "optionId": option }));
+        let answer = r.last_agent();
+        assert_eq!(answer["id"], 60);
+        assert_eq!(answer["result"]["decision"], want, "{method} {option}");
+    }
+    let mut r = Rig::new();
+    r.agent(
+        json!({ "jsonrpc": "2.0", "id": 61, "method": "item/fileChange/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "it1", "startedAtMs": 1 } }),
+    );
+    let ask = r.last_client();
+    r.choose(&ask, json!({ "outcome": "cancelled" }));
+    assert_eq!(r.last_agent()["result"]["decision"], "decline");
+}
+
+/// An answer to an ask that was never made, and a turn/start reply after the
+/// turn ended, change nothing.
+#[test]
+fn codex_late_replies_are_dropped() {
+    let mut r = Rig::new();
+    r.client(json!({ "jsonrpc": "2.0", "id": "codex-approval-9", "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } } }));
+    assert!(r.to_agent.is_empty());
+    r.client(prompt(2, "hi"));
+    let turn = r.last_agent();
+    r.agent(json!({ "jsonrpc": "2.0", "method": "turn/completed",
+        "params": { "threadId": "th1", "turn": { "id": "tu1", "status": "failed", "error": { "message": "boom" } } } }));
+    assert_eq!(r.last_client()["error"]["message"], "boom");
+    let n = r.to_client.len();
+    r.agent(
+        json!({ "jsonrpc": "2.0", "id": turn["id"], "error": { "code": -1, "message": "late" } }),
+    );
+    assert_eq!(
+        r.to_client.len(),
+        n,
+        "a late turn/start error answered the prompt twice"
+    );
+}

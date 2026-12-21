@@ -1,0 +1,322 @@
+//! One running agent process: the live generation of one session.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use crate::agents::Agent;
+use crate::codex::CodexBridge;
+use crate::jsonrpc::{MAX_MESSAGE_BYTES, Msg, read_line};
+use crate::outbox::Outbox;
+
+/// What a runtime reports to the Host.
+pub enum Event {
+    Message(Msg),
+    /// A line that is no ACP message; the Host logs why.
+    Bad(String),
+    /// The process is gone, with the reason if it failed.
+    Exited(Option<String>),
+}
+
+pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A running agent as the Host sees it. Crate `remote` adds one that runs
+/// in the cloud; the Host treats both alike.
+pub trait Link: Send + Sync {
+    /// Queues one message for the agent.
+    fn send(&self, msg: &Msg);
+    /// Ends the agent: it gets `grace` to exit on its own. Does not wait.
+    fn stop(&self, grace: Duration);
+}
+
+/// The process and whether it has been reaped: only an unreaped process's
+/// group may be signalled, since a reaped id can belong to another one.
+struct Proc {
+    child: Child,
+    reaped: bool,
+}
+
+pub struct Runtime {
+    /// ACP for the agent; with a bridge, translated by its own thread.
+    input: Arc<Outbox>,
+    stdin: Arc<Outbox>,
+    bridged: bool,
+    proc: Arc<Mutex<Proc>>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    stopping: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Runtime {
+    /// Starts `agent` in `dir`. `sink` gets every message and, last, the exit.
+    pub fn start(
+        agent: &Agent,
+        dir: &str,
+        version: &str,
+        log: Log,
+        sink: Sink,
+    ) -> Result<Self, String> {
+        let bridge = match agent.translate.as_str() {
+            "" => None,
+            "codex" => Some(Arc::new(Mutex::new(CodexBridge::new(version)))),
+            other => return Err(format!("{}: unknown translation {other:?}", agent.id)),
+        };
+        let (program, args) = agent
+            .command
+            .split_first()
+            .ok_or_else(|| format!("{} has no command", agent.id))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(dir)
+            .envs(agent.env.iter().map(|(k, v)| (k, v.expose())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        own_group(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", agent.id))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(format!("start {}: no pipes", agent.id));
+        };
+        let rt = Runtime {
+            input: Arc::default(),
+            stdin: Arc::default(),
+            bridged: bridge.is_some(),
+            proc: Arc::new(Mutex::new(Proc {
+                child,
+                reaped: false,
+            })),
+            exited: Arc::default(),
+            stopping: AtomicBool::new(false),
+        };
+        let prefix = format!("{}: ", agent.id);
+        spawn(move || log_lines(stderr, &prefix, &log));
+        let out = rt.stdin.clone();
+        spawn(move || write_lines(&out, stdin));
+        if let Some(bridge) = &bridge {
+            let (input, stdin, bridge, sink) = (
+                rt.input.clone(),
+                rt.stdin.clone(),
+                bridge.clone(),
+                sink.clone(),
+            );
+            spawn(move || {
+                input.run(|line| {
+                    let Ok(msg) = Msg::parse(line) else {
+                        return Ok(());
+                    };
+                    let out = {
+                        let mut bridge = lock(&bridge);
+                        let out = bridge.from_client(msg);
+                        out.agent.iter().for_each(|m| stdin.push(m.encode()));
+                        out.client
+                    };
+                    out.into_iter().for_each(|m| sink(Event::Message(m)));
+                    Ok(())
+                });
+            });
+        }
+        let (proc, exited, input, stdin) = (
+            rt.proc.clone(),
+            rt.exited.clone(),
+            rt.input.clone(),
+            rt.stdin.clone(),
+        );
+        spawn(move || {
+            let failed = read_agent(stdout, bridge.as_deref(), &stdin, &sink);
+            if failed.is_some() {
+                kill(&proc);
+            }
+            let status = reap(&proc);
+            input.close();
+            stdin.close();
+            *lock(&exited.0) = true;
+            exited.1.notify_all();
+            sink(Event::Exited(failed.or(status)));
+        });
+        Ok(rt)
+    }
+}
+
+impl Link for Runtime {
+    fn send(&self, msg: &Msg) {
+        let target = if self.bridged {
+            &self.input
+        } else {
+            &self.stdin
+        };
+        target.push(msg.encode());
+    }
+
+    fn stop(&self, grace: Duration) {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (input, stdin, bridged) = (self.input.clone(), self.stdin.clone(), self.bridged);
+        let (proc, exited) = (self.proc.clone(), self.exited.clone());
+        spawn(move || {
+            // What was queued still reaches the agent, then its stdin closes.
+            input.close();
+            if bridged {
+                input.wait_done(grace);
+            }
+            stdin.close();
+            let (done, changed) = &*exited;
+            let waited = changed
+                .wait_timeout_while(lock(done), grace, |done| !*done)
+                .map(|(done, _)| *done)
+                .unwrap_or(false);
+            if !waited {
+                kill(&proc);
+            }
+        });
+    }
+}
+
+fn spawn(f: impl FnOnce() + Send + 'static) {
+    // Without a thread the runtime cannot work; the spawn fails only when
+    // the system is out of resources, and the Host then sees the agent exit.
+    let _ = thread::Builder::new().spawn(f);
+}
+
+/// Reads the agent's messages until its stdout ends. Returns why reading
+/// failed, if it did.
+fn read_agent(
+    stdout: impl Read,
+    bridge: Option<&Mutex<CodexBridge>>,
+    stdin: &Outbox,
+    sink: &Sink,
+) -> Option<String> {
+    let mut reader = BufReader::with_capacity(64 << 10, stdout);
+    loop {
+        let line = match read_line(&mut reader, MAX_MESSAGE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => return None,
+            Err(e) => return Some(e.to_string()),
+        };
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some(bridge) = bridge else {
+            sink(match Msg::parse(line.trim_ascii()) {
+                Ok(msg) => Event::Message(msg),
+                Err(why) => Event::Bad(why),
+            });
+            continue;
+        };
+        let out = {
+            let mut bridge = lock(bridge);
+            match bridge.from_agent(&line) {
+                Ok(out) => {
+                    out.agent.iter().for_each(|m| stdin.push(m.encode()));
+                    out.client
+                }
+                Err(why) => {
+                    sink(Event::Bad(why));
+                    continue;
+                }
+            }
+        };
+        out.into_iter().for_each(|m| sink(Event::Message(m)));
+    }
+}
+
+fn write_lines(out: &Outbox, mut stdin: ChildStdin) {
+    out.run(|line| {
+        stdin.write_all(line)?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()
+    });
+}
+
+/// Labels each line an agent writes to stderr. Control characters go: the
+/// log may be shown in a terminal.
+fn log_lines(stderr: impl Read, prefix: &str, log: &Log) {
+    let reader = BufReader::with_capacity(64 << 10, stderr);
+    for line in reader.split(b'\n') {
+        let Ok(line) = line else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&line);
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        log(&format!("{prefix}{clean}"));
+    }
+}
+
+/// Waits for the process to end and reaps it, under the lock that `kill`
+/// takes, so a kill never reaches a reused id.
+fn reap(proc: &Mutex<Proc>) -> Option<String> {
+    loop {
+        {
+            let mut p = lock(proc);
+            match p.child.try_wait() {
+                Ok(Some(status)) => {
+                    p.reaped = true;
+                    return (!status.success()).then(|| status.to_string());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    p.reaped = true;
+                    return Some(e.to_string());
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn own_group(cmd: &mut Command) {
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+}
+
+#[cfg(windows)]
+fn own_group(cmd: &mut Command) {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::os::windows::process::CommandExt::creation_flags(
+        cmd,
+        CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+    );
+}
+
+#[cfg(not(any(unix, windows)))]
+fn own_group(_cmd: &mut Command) {}
+
+/// Kills the process and everything it started.
+fn kill(proc: &Mutex<Proc>) {
+    let mut p = lock(proc);
+    if p.reaped {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        // Fails only when nothing is left to kill.
+        let _ = kill_process_group(Pid::from_child(&p.child), Signal::KILL);
+    }
+    #[cfg(windows)]
+    {
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| {
+                std::path::PathBuf::from(r)
+                    .join("System32")
+                    .join("taskkill.exe")
+            })
+            .unwrap_or_else(|| "taskkill".into());
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &p.child.id().to_string()])
+            .output();
+    }
+    let _ = p.child.kill();
+}

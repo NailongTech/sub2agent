@@ -57,6 +57,9 @@ type vtCell struct {
 	known bool
 }
 
+// maxGlyphBytes bounds a glyph with its combining marks.
+const maxGlyphBytes = 31
+
 type vtSaved struct {
 	valid      bool
 	cx, cy     int
@@ -124,8 +127,7 @@ func (s *vtScreen) reset(cols, rows int) {
 	if rows < 1 {
 		rows = 1
 	}
-	alt := s.alt
-	*s = vtScreen{cols: cols, rows: rows, alt: alt}
+	*s = vtScreen{cols: cols, rows: rows}
 	s.grid = newGrid(cols, rows)
 	s.other = newGrid(cols, rows)
 	s.cursorVisible = true
@@ -153,15 +155,17 @@ func defaultTabs(cols int) []bool {
 
 // resize: the local terminal changed size and may have reflowed. Nothing
 // on it can be trusted until the server repaints and positions the cursor.
+// Its modes, pen, saved cursors and a half-read sequence stay.
 func (s *vtScreen) resize(cols, rows int) {
 	if cols == s.cols && rows == s.rows {
 		return
 	}
-	st := *s
-	s.reset(cols, rows)
-	s.cursorVisible, s.autowrap = st.cursorVisible, st.autowrap
-	s.insertMode, s.pen = st.insertMode, st.pen
-	s.g0, s.g1, s.gl = st.g0, st.g1, st.gl
+	n := newVTScreen(cols, rows)
+	s.cols, s.rows, s.grid, s.other = n.cols, n.rows, n.grid, n.other
+	s.cx, s.cy, s.wrapNext, s.certain = 0, 0, false, false
+	s.top, s.bot, s.tabs = n.top, n.bot, n.tabs
+	// The terminal may have moved what they point at.
+	s.saved.certain, s.saved47.certain = false, false
 }
 
 // forget marks the whole screen unknown and the cursor uncertain.
@@ -359,12 +363,7 @@ func (s *vtScreen) escape(b byte) {
 			s.tabs[s.cx] = true
 		}
 	case 'c':
-		alt := s.alt
 		s.reset(s.cols, s.rows)
-		if alt {
-			s.grid, s.other = s.other, s.grid
-			s.alt = false
-		}
 		for i := range s.grid {
 			for j := range s.grid[i] {
 				s.grid[i][j] = s.blank()
@@ -519,6 +518,10 @@ func (s *vtScreen) printRune(r rune) {
 				c := &s.grid[s.cy][col]
 				if c.s == "" && col > 0 {
 					c = &s.grid[s.cy][col-1]
+				}
+				if len(c.s)+len(glyph) > maxGlyphBytes {
+					c.known = false // terminals keep only so many marks
+					return
 				}
 				c.s += glyph
 				s.lastGlyph = c.s

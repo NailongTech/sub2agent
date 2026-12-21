@@ -1,0 +1,89 @@
+//! Runs the agent's tool calls, all of them through the gate.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use sub_gate::{Cancel, Policy, ProjectSync, Runtime, Shell, SyncBundle, ToolCall, ToolResult};
+use sub_wire::config::{ClientConfig, ShellPolicy};
+use sub_wire::proto::McpCallPayload;
+
+use crate::Error;
+use crate::session::Options;
+
+pub(crate) struct Tools {
+    runtime: Arc<Runtime>,
+    stop: Cancel,
+}
+
+impl Tools {
+    pub fn new(config: &ClientConfig, options: &Options) -> Result<Tools, Error> {
+        let policy = Policy {
+            shell: match config.policy.shell {
+                ShellPolicy::Allow => Shell::Allow,
+                ShellPolicy::Deny => Shell::Deny,
+            },
+            deny_paths: config.policy.deny_paths.clone(),
+            add_dirs: config.policy.add_dirs.clone(),
+        };
+        let home = options.home.as_deref();
+        let profile = &config.tools.profile;
+        let runtime = Runtime::new(&options.cwd, home, &options.agent, profile, policy)
+            .map_err(|e| Error::Setup(e.to_string()))?;
+        Ok(Tools {
+            runtime: Arc::new(runtime),
+            stop: Cancel::default(),
+        })
+    }
+
+    pub fn profile(&self) -> &str {
+        self.runtime.profile()
+    }
+
+    pub fn list(&self) -> Value {
+        json!({"tools": self.runtime.tool_defs()})
+    }
+
+    /// Reads the project's files: blocks.
+    pub fn project(&self, config: &ClientConfig, agent: &str) -> Result<SyncBundle, String> {
+        let want = ProjectSync {
+            instructions: config.project.sync_instructions,
+            skills: config.project.sync_skills,
+            safe_settings: config.project.sync_safe_settings,
+        };
+        sub_gate::collect_project_sync(self.runtime.gate(), agent, want).map_err(|e| e.to_string())
+    }
+
+    /// Always answers: the agent waits for it.
+    pub async fn run(&self, call: McpCallPayload) -> ToolResult {
+        let arguments = match call.arguments.as_str() {
+            "" => Ok(Value::Null),
+            _ => call.arguments.decode::<Value>(),
+        };
+        let call_id = call.call_id;
+        let failed = |why: String| ToolResult {
+            call_id: call_id.clone(),
+            content: json!([{"type": "text", "text": why}]),
+            is_error: true,
+        };
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(e) => return failed(format!("bad arguments: {e}")),
+        };
+        let call = ToolCall {
+            call_id: call_id.clone(),
+            name: call.name,
+            arguments,
+        };
+        let (runtime, stop) = (self.runtime.clone(), self.stop.clone());
+        tokio::task::spawn_blocking(move || runtime.execute(&call, &stop))
+            .await
+            .unwrap_or_else(|_| failed("the local tool crashed".into()))
+    }
+
+    /// Stops what runs, background jobs too.
+    pub async fn stop(&self) {
+        self.stop.cancel();
+        let runtime = self.runtime.clone();
+        let _ = tokio::task::spawn_blocking(move || runtime.kill_background_jobs()).await;
+    }
+}
