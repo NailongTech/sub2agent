@@ -31,6 +31,8 @@ type AgentStatus struct {
 	Name    string `json:"name"`
 	Allowed bool   `json:"allowed"`
 	Ready   bool   `json:"ready"`
+	// Optional on older servers. Independent of the key's current quota.
+	ACP *bool `json:"acp,omitempty"`
 }
 
 // UsageTotals sums usage_logs rows; each row is one reported turn.

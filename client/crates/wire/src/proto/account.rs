@@ -33,6 +33,9 @@ pub struct AgentStatus {
     pub name: String,
     pub allowed: bool,
     pub ready: bool,
+    /// Older gateways report PTY readiness only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp: Option<bool>,
 }
 
 /// One UTC day. The counts are repeated in [`UsageModel`] because serde's

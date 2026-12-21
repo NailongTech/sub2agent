@@ -122,3 +122,26 @@ func TestAccountReadsRefuseBadKeysAndRanges(t *testing.T) {
 		t.Errorf("default days = %d, want %d", len(u.Days), proto.UsageDefaultDays)
 	}
 }
+
+func TestMeSeparatesPTYReadinessFromACPAvailability(t *testing.T) {
+	srv := startTestServer(t, map[string]string{"claude": "/bin/true", "codex": "/bin/true", "pi": "/bin/true"}, nil)
+	var me struct {
+		Agents []struct {
+			Name string
+			ACP  *bool
+		}
+	}
+	accountGet(t, srv, proto.MePath, srv.Key, http.StatusOK, &me)
+	wanted := map[string]bool{"claude": true, "codex": true, "pi": false}
+	for _, a := range me.Agents {
+		if want, ok := wanted[a.Name]; ok {
+			if a.ACP == nil || *a.ACP != want {
+				t.Errorf("agent %s missing or incorrect acp flag, want %v", a.Name, want)
+			}
+			delete(wanted, a.Name)
+		}
+	}
+	if len(wanted) != 0 {
+		t.Fatalf("missing agents %v", wanted)
+	}
+}
