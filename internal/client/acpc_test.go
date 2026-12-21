@@ -20,6 +20,15 @@ type acpcFile struct {
 	} `toml:"agents"`
 }
 
+func TestMissingACPCPointsToExternalBinaryOnly(t *testing.T) {
+	t.Setenv("SUB2AGENT_ACPC", "")
+	t.Setenv("PATH", t.TempDir())
+	_, err := FindACPC(filepath.Join(t.TempDir(), "sub"))
+	if err == nil || !strings.Contains(err.Error(), "SUB2AGENT_ACPC") || strings.Contains(err.Error(), "just build") {
+		t.Fatalf("external client instructions: %v", err)
+	}
+}
+
 // TestACPCConfigStartsSubACP: every generated acpc agent runs `sub acp`,
 // with odd paths quoted, and the model only goes to the chosen agent.
 func TestACPCConfigStartsSubACP(t *testing.T) {

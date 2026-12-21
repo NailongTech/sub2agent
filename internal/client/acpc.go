@@ -18,7 +18,7 @@ import (
 var ACPCAgents = []string{"claude", "codex"}
 
 // ACPCOptions parameterizes `sub acpc [agent]`: the optional acpc terminal
-// UI (third_party/acpc), driving `sub acp <agent>` as its ACP agent.
+// UI installed separately, driving `sub acp <agent>` as its ACP agent.
 type ACPCOptions struct {
 	Agent string
 	Model string
@@ -50,8 +50,7 @@ func FindACPC(self string) (string, error) {
 	if p, err := exec.LookPath("acpc"); err == nil {
 		return p, nil
 	}
-	return "", errors.New(`acpc not found: it is optional. Build it from third_party/acpc (just build)
-  and put it on PATH or next to sub, or set SUB2AGENT_ACPC=/path/to/acpc`)
+	return "", errors.New(`acpc is optional. Install it next to sub or on PATH, or set SUB2AGENT_ACPC to its path`)
 }
 
 func isFile(p string) bool {

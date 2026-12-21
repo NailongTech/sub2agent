@@ -37,10 +37,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          # Dependabot and recursive clones must be able to fetch every pin.
-          submodules: recursive
-          persist-credentials: false
+      - name: Client builds without a source submodule
+        run: test -z "$(git ls-files --stage -- third_party/acpc)"
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
