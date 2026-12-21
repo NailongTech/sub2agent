@@ -3,9 +3,11 @@
 //! index and lets several terminals share a session.
 //!
 //! [`Host`] is the state machine; [`serve`] puts it on a local socket and
-//! [`ipc`] reaches it from a client.
+//! [`ipc`] reaches it from a client. [`client`] is the API for in-process
+//! users such as the TUI.
 
 pub mod agents;
+pub mod client;
 pub mod codex;
 pub mod host;
 pub mod index;
