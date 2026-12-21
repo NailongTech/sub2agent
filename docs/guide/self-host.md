@@ -11,7 +11,7 @@ docker compose up -d
 docker compose logs sub2agentd | grep -i password
 ```
 
-不需要任何配置：
+默认部署使用以下设置。
 
 - 如果没有现成的发布镜像，第一次 `up` 会从源码构建镜像，需要几分钟。
 - 自带的 Caddy 会自动探测本机公网 IP，并申请 Let's Encrypt 的 IP 证书。客户端连接 `wss://<公网 IP>`。
@@ -28,16 +28,34 @@ docker compose logs sub2agentd | grep -i password
 
 ## 不用 Docker 手动部署
 
-下面以一台 Linux 主机为例，先在回环地址启动服务，再通过 HTTPS 提供给团队。准备 Go 1.22 或更新版本、`make`、Bubblewrap（`bwrap`）以及至少一个打算提供的 Agent CLI。CLI 要能在沙箱中启动，例如安装在 `/usr/local/bin`。
+下面以一台 Linux 主机为例，先在回环地址启动服务，再通过 HTTPS 提供给团队。准备 Go 1.24.2 或更新版本、`make`、Bubblewrap（`bwrap`）以及至少一个打算提供的 Agent CLI。CLI 要能在沙箱中启动，例如安装在 `/usr/local/bin`。
+
+### 为全屏客户端准备 Agent
+
+要让用户通过 `sub --agent claude` 连接，请确保沙箱内可以启动 `claude` 和 `claude-agent-acp`。对于 `sub --agent codex`，请安装支持 `codex app-server` 的 Codex CLI。仓库的 Dockerfile 已包含这两套程序。手动部署时，若需要指定路径，可以把下面的字段加入服务端配置的对应表中。
+
+```toml
+[binaries]
+claude = "/usr/local/bin/claude"
+codex = "/usr/local/bin/codex"
+
+[acp_binaries]
+claude = "/usr/local/bin/claude-agent-acp"
+```
+
+还需要[配置账户和用户权限](#添加-agent-账户和团队用户)。每个云端会话都会单独使用沙箱和账户并发额度。仅支持原生终端的驱动可通过 `sub pty <名称>` 连接。
 
 ### 构建客户端和服务端
 
-进入仓库根目录执行以下命令。`make clients` 会构建用于门户分发的 macOS、Linux 和 Windows 客户端。
+服务端仍使用 Go。在仓库根目录运行 `make build-server` 即可。要通过门户分发 Rust 客户端，还需要 rustup、Zig 0.15.2 和 cargo-zigbuild 0.23.0。macOS 目标需要设置 `SDKROOT` 指向已有 SDK，或者让构建脚本下载并校验带版本号的 SDK 归档，提取链接所需的文件。将 `zig` 放入 PATH，再执行以下命令构建 macOS、Linux 和 Windows 的 x64 与 arm64 客户端。
 
 ```sh
-make build
+make build-server
+(cd client && cargo install --locked cargo-zigbuild@0.23.0)
 make clients
 ```
+
+如果使用预构建客户端，也可以把同一版本的 `sub2agent-系统-架构` 文件放进 `bin/clients`。Windows 文件需保留 `.exe` 扩展名。只提供服务、不分发客户端时，跳过客户端构建，在下文配置中省略 `client_dir`。
 
 在 Debian 或 Ubuntu 上可以通过 `sudo apt install bubblewrap` 安装 Bubblewrap。服务启动时会探测沙箱。如果日志显示无法创建用户命名空间，请查阅[常见问题](./troubleshooting.md)。
 
@@ -91,4 +109,4 @@ client_dir = "./bin/clients"
 
 ## 网络链路检查
 
-如果使用非ACP模式，对于网络延迟要求较高，建议部署在国内的服务器上。
+PTY 模式需要频繁传输按键和终端画面。延迟较高时，可优先使用 `sub --agent codex` 等全屏 ACP 入口。通过代理部署时，请同时检查 `/v1/me` 的认证请求和 `/v1/session` 的 WebSocket 连接。

@@ -2,15 +2,44 @@
 
 ## 找不到 `sub` 命令
 
-macOS 和 Linux 请确认 `~/.local/bin` 在 `PATH` 中。Windows 安装后请重新打开 PowerShell，然后运行 `sub --version`。手动下载或构建时，也可直接运行名为 `sub2agent` 的程序。
+使用门户脚本安装时，macOS 和 Linux 请确认 `~/.local/bin` 在 `PATH` 中。Windows 请重新打开 PowerShell，再运行 `sub --version`。手动下载或构建时，也可直接运行名为 `sub2agent` 的程序。
+
+如果运行 `sub codex` 时看到 Codex 原生界面，请改用 `sub --agent codex` 打开内置全屏界面。如果 `sub --help` 中没有 `--agent` 和 `sessions`，请先[检查客户端版本](./quickstart.md)。
 
 ## 门户可打开，客户端连不上
 
-检查 **Use key** 给出的地址是否是从客户端可达的 HTTPS 地址，并确认代理把 `/v1/session` 转发到主监听器且支持 WebSocket。`GET /healthz` 可以检查主监听器是否可达。认证失败时，检查客户端是否使用 **My keys** 中的有效 API key，以及 `SUB2AGENT_SERVER` 或 `SUB2AGENT_TOKEN` 是否覆盖了配置文件里的值。
+检查服务地址是否是从客户端可达的 HTTPS 地址。代理应把 `/v1/*` 和 `/healthz` 转发到网关，并支持在 `/v1/session` 升级为 WebSocket。客户端使用 `/v1/me` 验证密钥和查询 Agent。仅能访问 `/healthz` 还不足以登录。
+
+认证失败时，先确认 `SUB2AGENT_SERVER` 或 `SUB2AGENT_TOKEN` 有没有覆盖配置。用 `sub acp --login` 重新输入服务地址和 **API keys** 中的有效密钥。验证失败时会保留原配置。
 
 ## Agent 启动失败
 
-请管理员确认用户拥有该 Agent 的权限、Agent CLI 已安装且可在沙箱里启动、账户池中有可用账户。账户可能因并发上限或上游限额而暂时不可用。查看服务日志可以进一步定位。
+- 本机看不到 Agent 时，检查 `PATH` 中是否有 `claude-agent-acp` 或支持 `app-server` 的 `codex`。自定义 Agent 还需检查[命令、ID 和启用状态](../reference/configuration.md#local-agents)。
+- 云端 Agent 无法使用时，打开 `/status` 和 `/account` 查看连接和额度。请管理员检查用户授权、账户并发限制和沙箱里的 CLI。只支持 PTY 的 Agent 可以通过 `sub pty <名称>` 打开。
+
+## 退出终端后，任务还会继续吗？ {#background}
+
+| 情况 | 接下来怎么做 |
+| --- | --- |
+| 已用 `/bg` 或选择 **Continue in background** | 本轮可以继续。回到原目录运行 `sub sessions`，然后用 `sub attach <ID>` 接回仍在线的会话。 |
+| 状态是 `waiting` | 进入该会话检查待答问题。没有终端连接时不会自动批准。 |
+| 直接关掉最后一个终端，未授权后台执行 | Host 默认保留 15 秒重连时间。超过后会取消无人接管的当前轮。 |
+| 任务完成后，`attach` 提示已经离线 | 空闲且没有终端连接的会话默认约 60 秒后卸载。用 `sub -r` 查找可恢复的历史。 |
+| 本机重启或云端 ACP 连接中断 | 先检查工作区和任务结果。客户端不会自动重发未确认的命令。恢复历史后再决定如何继续。 |
+
+## 列表里找不到原会话 {#missing-session}
+
+返回原来的工作目录。父目录、子目录和其他 Git 工作树各有独立的列表。确认使用了同一个配置路径。云端会话还与服务地址和 API key 绑定，切换服务或更换密钥后，原来的云端会话可能不再显示。原生 PTY 的会话 ID 与本机 Host 的 `s_…` ID 分开使用。
+
+如果曾用 `--config` 选择文件，请用同一路径运行 `sub sessions --config <文件>`。移动或重命名配置后，先切回原路径查看。不同配置的存放位置见[使用多份客户端配置](../reference/configuration.md#profiles)。
+
+早期版本把同目录的会话索引和输入历史写到同一份文件里，无法判断每条记录属于哪份配置。升级后，文件名为 `config.toml` 的配置沿用这些记录。其他文件名会启用各自的独立目录，客户端不会自动复制或删除旧记录。如需整理旧记录，请先退出相关会话、停止对应 Host，再备份原配置目录中的 `host/sessions.json` 和 `tui/history.jsonl`。确认归属后再迁移，避免用旧文件覆盖新会话。
+
+## 升级后提示 Host 版本不匹配
+
+运行 `sub host status` 查看进程。先在原版本中结束任务并退出所有已连接的会话，再用 `sub host stop` 停止旧 Host，重新打开 `sub`。有任务或客户端仍在使用 Host 时，停止请求会被拒绝。
+
+从源码构建时，`make build-client` 默认生成 Rust 客户端。需要回退时，`make build-client CLIENT=go` 可以生成旧版 Go 客户端。该回退版本能保留 `[tui]` 设置，更早的发行版可能拒绝该配置。
 
 ## Bubblewrap 探测失败
 
@@ -27,4 +56,4 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap
 
 ## 转到另一台设备后看不到会话
 
-在新设备上用同一个门户用户配置 API key，运行 `sub login`，再用相应 Agent 打开项目。如果最近更改过门户密码，请在旧设备上也重新登录。排查前先保留本地会话副本。
+加密归档用于延续历史记录。新设备无法直接接入另一台电脑的 Local Host。用同一个门户用户配置 API key，运行 `sub login`，再用相应 Agent 打开项目。如果最近更改过门户密码，请在旧设备上也重新登录。排查前先保留本地会话副本。

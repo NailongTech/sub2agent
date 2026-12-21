@@ -1,25 +1,125 @@
 # CLI 命令
 
-`sub` 是客户端命令，`sub2agent` 是同一个程序的全名。客户端安装在使用者的机器上，`sub2agentd` 运行在提供 Agent 的 Linux 主机上。
+`sub` 和 `sub2agent` 是同一个 Rust 客户端。交互终端中直接运行 `sub` 会打开内置全屏界面。云端服务 `sub2agentd` 运行在 Linux 上。
 
-## 客户端
+## 选择 Agent
 
 | 命令 | 用途 |
 | --- | --- |
-| `sub` | 在交互终端打开启动器。 |
-| `sub ui` | 打开启动器，可用 `--cwd` 或 `--model` 设置初始值。 |
-| `sub init --server https://agent.example.com` | 配置服务地址，从 `SUB2AGENT_TOKEN` 读取 API key，也接受 `--token` 和 `--agent`。 |
-| `sub <agent>` | 直接启动指定 Agent，可附加 `--model`、`--cwd` 或 `--resume`。 |
-| `sub acp <agent>` | 通过标准输入输出提供 ACP，支持 `claude` 或 `codex`。 |
-| `sub acpc <agent>` | 用可选的 `acpc` 终端界面运行 Claude 或 Codex。 |
-| `sub login` | 使用门户密码取得会话同步密钥并保存到客户端配置。 |
+| `sub`、`sub ui` | 在当前目录打开 Agent 选择器。 |
+| `sub --agent codex` | 在全屏界面打开云端 Codex。也可以写 `--agent cloud:codex`。 |
+| `sub --agent local:claude` | 在全屏界面使用本机的 Claude Code 适配器。 |
+| `sub run -- <程序> [参数...]` | 直接连接通过标准输入输出提供 ACP v1 的程序。该程序自己管理会话，通常没有 Local Host 的后台功能。 |
+| `sub codex`、`sub pty codex` | 打开服务端 Codex 的原生终端界面，沿用 PTY 参数和原生会话 ID。 |
 | `sub --help`、`sub --version` | 查看帮助和版本。 |
 
-驱动名包括 `claude`、`codex`、`gemini`、`opencode`、`pi` 和 `agy`。实际可用的驱动取决于管理员为服务安装的 CLI、可用的账户和用户权限。
+全屏入口可以用 `-C` 或 `--cwd` 指定工作目录，用 `--config` 指定客户端配置。以下示例从当前目录的子目录启动本地 Codex。
 
 ```sh
-sub codex --cwd ./project
+sub --agent local:codex -C ./project
 ```
+
+全屏界面按 Agent 声明的能力显示 `/model`、`/effort` 和 `/mode` 等选项。原生终端可以用 `sub pty codex --model <模型名> --cwd ./project`。云端全屏入口需要支持 ACP 的驱动。当前内置的 Claude 和 Codex 驱动支持 ACP，`gemini`、`opencode`、`pi` 和 `agy` 走 PTY。实际可用性还取决于管理员安装的 CLI、账户和权限。
+
+## 会话管理 {#sessions}
+
+下列命令使用本机后台进程 Local Host。请从原工作目录运行，并使用同一份客户端配置。可先运行 `sub sessions`，把输出第一列的 `s_…` ID 用在后续命令中。
+
+| 命令 | 用途 |
+| --- | --- |
+| `sub sessions` | 列出当前目录的会话 ID、Agent、状态和标题。 |
+| `sub sessions --json` | 输出 JSON 数组。用 `session_id` 选择会话，`status` 查看进度，`live` 判断能否直接接回，`background` 查看本轮是否已获准后台运行。 |
+| `sub -c`、`sub --continue` | 继续本目录最近的对话。 |
+| `sub -r`、`sub resume` | 从本目录的会话列表中选择。 |
+| `sub -r "登录测试"` | 用标题查找会话。标题重名时从列表选择。 |
+| `sub --resume=<ID>`、`sub resume <ID>` | 接入现有会话。如果进程已结束，尝试从 Agent 支持的历史记录恢复。 |
+| `sub attach <ID>` | 只加入仍在运行或保持连接的会话。已卸载的会话需要用 `resume`。 |
+| `sub stop <ID>` | 请求停止这个会话的当前轮，丢弃它在 Host 上的排队消息。影响所有连接到该会话的终端，其他会话继续运行。 |
+| `sub host status` | 查看本机 Host 的版本、会话数和通信地址。 |
+| `sub host stop` | 停止空闲的 Host。有终端仍连接着会话或任务仍在执行时会拒绝。 |
+| `sub host --foreground` | 在前台运行 Host，便于调试。正常使用时会按需启动。 |
+
+`sessions`、`attach`、`resume` 和 `stop` 都接受 `-C <目录>` 和 `--config <文件>`。停止任务时请完整复制 `s_…` ID，标题和 ID 前缀都不能用于停止。`Stopping` 表示 Host 已接受请求。再次运行 `sub sessions` 可以查看结果。
+
+### 全屏命令和按键
+
+输入 `/` 查看可用命令，↑↓ 选择，Tab 补全，Enter 执行。不同 Agent 提供的命令可能不同。遇到同名的 Agent 命令时，请优先使用表中的完整命令。
+
+| 操作 | 作用 |
+| --- | --- |
+| `/resume [关键词]`、Alt+S | 选择当前工作区的活动会话或历史记录。 |
+| `/attach` | 只列出本目录中可以直接接回的其他会话。 |
+| `/rename <标题>` | 在本机为当前会话设置单行标题，最多 128 个字符。 |
+| `/background`、`/bg` | 保留正在执行的这一轮，待 Host 确认后返回 Agent 选择器。 |
+| `/exit`、`/quit` | 退出界面。当前轮还在执行时，可选择停止、转入后台或取消退出。 |
+| `/clear`、`/new` | 使用当前 Agent 新建会话。 |
+| `/agent` | 切换 Agent。可选择重新开始，或在当前轮结束后预览交接内容。 |
+| `/handoff` | 选择另一个 Agent，预览文字后按 Ctrl+Y 确认，Esc 取消。 |
+| `/diff` | 查看整个 Git 工作区的改动，包括同一目录其他会话的改动。 |
+| `/copy`、`/export` | 复制回复或代码，将对话导出为 Markdown。 |
+| `/status`、`/context`、`/account` | 查看当前会话和服务连接、上下文占用、账户和用量。 |
+| `/settings`、`/theme`、`/vim` | 配置连接和策略，选择主题，开关 Vim 按键。 |
+| Ctrl+O | 查看完整对话。用 `/` 搜索，`{` 和 `}` 跳转到上一条和下一条用户消息，`?` 查看按键。 |
+| Ctrl+S、Ctrl+R | 暂存或取回草稿，搜索输入历史。 |
+| Shift+Enter 或 Ctrl+J | 插入换行。任务执行期间按 Enter 会把消息排队。 |
+| Esc | 关闭当前面板。在对话中可中断正在执行的任务。 |
+
+在同一界面用 **Alt+S** 切换会话时，未发送的草稿、Ctrl+S 暂存内容和正在读取的粘贴图片都留在原会话。切回来即可继续编辑。退出界面后不会保留这些草稿。
+
+**接回**会话保留原 Agent 和当前任务。**交接**会创建新会话，将筛选后的首条需求和近期对话摘录随下一条普通消息发送。需先等待当前轮、排队消息和本地命令结束。交接会过滤工具内容、代码块及常见凭据，确认前请检查目标和实际文字。具体操作见[后台任务与交接](../guide/quickstart.md#background)。
+
+## 脚本模式
+
+`-p` 或 `--print` 发送一轮消息并退出。指定 `--agent` 可以明确执行位置。新会话未指定 Agent 时使用 `default_agent`。也可以把提示和标准输入合在一起，管道内容会附在提示后面。
+
+```sh
+sub --agent local:codex -p "列出项目的测试入口"
+git diff | sub --agent claude -p "检查这份改动" --output-format json
+```
+
+输出格式可选 `text`（默认）、`json` 或 `stream-json`（每行一个事件）。脚本模式会拒绝需要交互的权限请求。不要把它当作只读模式，Agent 仍可使用无需审批的工具。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 正常完成。 |
+| `1` | 执行失败、提前结束或连接中断。 |
+| `2` | 命令行或输入错误。 |
+| `3` | Agent 要求登录。 |
+| `4` | 拒绝了权限请求，随后该轮正常结束。 |
+| `130` | 任务被中断。 |
+
+## 连接和同步
+
+| 命令 | 用途 |
+| --- | --- |
+| `sub acp --login` | 在终端输入服务地址和 API key，验证通过后保存。 |
+| `sub init --server https://agent.example.com` | 写入服务地址。若提供 `SUB2AGENT_TOKEN` 或 `--token`，先验证密钥。可用 `--agent` 设置默认 Agent。 |
+| `sub login` | 用门户密码取得会话归档密钥。密码不会写入配置。 |
+| `sub sync [ID...]` | 上传当前项目中归档缺少的本地 Claude 会话记录。可用 `--cwd` 选择项目。默认先列出计划并询问，`--yes` 跳过确认。 |
+
+`sub sync` 使用 Claude 原生记录的 ID。全屏界面中 `/login` 和 `/logout` 由 Agent 自身提供，只有支持时才会出现。
+
+## 编辑器和外部界面
+
+在支持 ACP 的编辑器中，把可执行文件设为 `sub`，参数按下表拆开传入。例如，加入本机 Host 管理的云端项目时使用 `["acp", "cloud:codex"]`。
+
+| 命令 | 连接方式 |
+| --- | --- |
+| `sub acp cloud:codex` | 通过本机 Host 连接云端。工作目录来自 ACP 会话，服务地址和密钥来自 Host 配置。 |
+| `sub acp local:codex` | 通过本机 Host 启动本机的 Codex。 |
+| `sub acp codex` | 编辑器直接连接云端适配器。支持原有的 `--cwd` 和 `--model` 等覆盖参数。 |
+
+### 可选的 acpc 兼容入口
+
+使用内置全屏界面时只需运行 `sub`。要继续使用外部 `acpc` 的历史会话，可运行以下命令。
+
+```sh
+sub acpc codex --cwd ./project -- resume --last
+```
+
+`--` 后的参数传给外部程序。可用 `--model` 指定所选 Agent 的模型，用 `--config` 指定客户端配置。`sub` 按 `--acpc`、`SUB2AGENT_ACPC`、自身所在目录和 `PATH` 的顺序查找程序。
+
+每次运行会生成临时 `ACPC_CONFIG`，退出时清理。原有的 `ACPC_HOME` 和用户配置保持不变。切换服务器时请同时提供对应的 `SUB2AGENT_TOKEN`，旧服务器的密钥不能沿用。请只使用可信的外部程序，它会继承当前进程的环境变量。兼容入口不支持 `--yolo`。
 
 ## 服务端
 

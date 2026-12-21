@@ -1,38 +1,91 @@
 # 快速开始
 
-你需要一个 sub2agent 服务地址和由管理员创建的账户。服务端负责运行 Agent，你在 macOS、Linux 或 Windows 上安装 `sub` 即可。如果你负责搭建服务，请先看[自建服务](./self-host.md)。
+在项目目录里运行 `sub`，就可以在同一个全屏界面里使用本地或云端 Agent。只用本地 Agent 时，可以跳过云端配置。
 
-## 登录门户并安装
+## 安装客户端
 
-1. 打开管理员给你的服务地址。用邮箱或用户名和门户密码登录。首次使用临时密码时，页面会要求你设置自己的密码。
-2. 在 **My keys** 创建一个 API key，然后选择 **Use key**。
-3. 按系统选择安装命令。启用了客户端下载的服务可以用一条命令安装客户端并写入配置。如果管理员另行提供了客户端，可以直接用 **Use key** 里的 `sub2agent init` 命令配置连接。
+如果已安装 Node.js 和 npm，可以用 npm 安装客户端。
 
-macOS 和 Linux 上，安装目录默认为 `~/.local/bin`。Windows 上安装到 `%LOCALAPPDATA%\Programs\sub2agent`，安装后请重新打开 PowerShell，让新 PATH 生效。运行 `sub --version` 可以检查安装。
+```sh
+npm install -g sub2agent
+sub --version
+sub --help
+```
 
-## 在项目里启动 Agent
+也可以使用团队门户 **Get started** 提供的安装脚本。macOS 和 Linux 默认安装到 `~/.local/bin`，Windows 默认安装到 `%LOCALAPPDATA%\Programs\sub2agent`。Windows 用户安装后请重新打开 PowerShell。
 
-在终端进入你的项目目录，然后打开启动器。启动器里可以选择 Agent、模型和工作目录。
+本文介绍当前源码中的 Rust 客户端。如果帮助里没有 `--agent` 和 `sessions`，请使用包含这些命令的客户端版本，或在仓库根目录用 `make build-client` 构建后运行 `./bin/sub`。构建需要 Rust 工具链，版本见 `client/rust-toolchain.toml`。
+
+### 从源码验证客户端 {#verify-client}
+
+在 macOS 或 Linux 上，可以用仓库自带的测试 Agent 检查客户端。下面的对话在本机完成，无需登录或消耗模型额度。首次构建可能需要下载依赖。
+
+```sh
+make build-client
+(cd client && cargo build --locked -p acpc-mock-agent --target-dir target)
+./bin/sub --version
+./bin/sub run -p "hello" -- ./client/target/debug/acpc-mock-agent
+```
+
+输出应包含 `You said: hello`。再运行 `./bin/sub run -- ./client/target/debug/acpc-mock-agent` 打开全屏界面，输入 `plan` 查看计划，输入 `edit` 查看模拟审批，输入 `/exit` 退出。这个例子通过标准输入输出直连测试程序。要验证后台运行和接回，请按下文选择由 Local Host 管理的 Agent。
+
+## 准备一个 Agent
+
+### 本地
+
+安装 Agent 并用它自己的方式登录，确认终端能找到对应程序。内置的本地 Codex 通过 `codex app-server` 工作，本地 Claude Code 通过 `claude-agent-acp` 工作。其他支持标准输入输出的 ACP 程序也可以[加入本地列表](../reference/configuration.md#local-agents)。
+
+### 云端
+
+1. 打开管理员提供的服务地址，用用户名或邮箱和门户密码登录。首次使用临时密码时，先设置自己的密码。
+2. 打开 **API keys**，选择 **+ New key** 创建一把密钥。使用门户 **Use key** 提供的一键安装命令时，客户端会同时配置该密钥。请妥善保管包含密钥的命令。
+3. 如果已安装客户端但还没有配置连接，运行下面的命令，在提示中输入 HTTPS 服务地址和 API key。验证成功后，客户端会保存到自己的 `config.toml`。
+
+```sh
+sub acp --login
+```
+
+云端 Agent 由管理员[部署在服务器上](./self-host.md)。使用者只需安装客户端。全屏界面要求服务器驱动支持 ACP，并且你的账户有权限、对应的 Agent 账户可用。
+
+## 在项目里发起任务
 
 ```sh
 cd path/to/project
 sub
 ```
 
-也可以直接打开一个已获授权的 Agent。以 Codex 为例：
+在 **Agent** 列表里输入名称搜索，用 ↑↓ 选择，按 Enter 打开。名称旁的 `local` 和 `cloud` 表示 Agent 运行的位置。先试着问一句「请阅读 README，告诉我如何运行测试」。按 Ctrl+O 查看完整对话，输入 `/help` 查看当前可用的命令。
+
+也可以直接指定 Agent。下列命令各自启动一个会话，按需选择其中一条。
 
 ```sh
-sub codex
+sub --agent local:codex  # 本地 Codex，全屏界面
+sub --agent claude       # 云端 Claude Code，全屏界面
+sub codex                # 云端 Codex 自己的终端界面
 ```
 
-在编辑器里使用 Claude 或 Codex 时，把 `sub acp claude` 或 `sub acp codex` 配置为编辑器的 ACP 启动命令。命令列表见 [CLI 参考](../reference/cli.md)。
+## 退出后继续运行 {#background}
+
+假设你想在测试运行时处理另一件事。下面的操作适用于由本机后台进程 Local Host 管理的全屏会话。
+
+1. 输入 `/rename 登录测试` 为会话命名，再让 Agent 运行测试。
+2. 当前轮运行期间，输入 `/bg` 把它放入后台，返回 Agent 列表。要直接退出界面，输入 `/exit`，选择 **Continue in background**，等待确认后再关闭终端。
+3. 选择另一个 Agent 开始工作。按 **Alt+S** 回到会话列表，搜索「登录测试」。如果已经退出，回到原目录运行 `sub -r`。看到 `waiting` 时，打开对应会话查看并回答请求。
+
+后台授权只对当前轮有效。若还有排队消息，先用 ↑ 取回或等待处理完成。多个会话可以同时修改同一目录，请协调彼此的改动。保持本机和 Local Host 运行，云端会话还需要联网。直接关闭终端、断网和重启的处理方式见[常见问题](./troubleshooting.md#background)。
+
+## 交给另一个 Agent
+
+当前轮和排队工作都结束后，输入 `/handoff`，选择目标 Agent。核对目标、运行位置和交接文字，按 **Ctrl+Y** 确认，或按 **Esc** 取消。确认后，在新会话输入下一条消息，例如「根据上面的分析补充一个测试」。交接文字会随这条消息发送，原会话保留。
+
+交接只摘取部分对话。工具输出、审批和运行中的进程不会一起转移。客户端会过滤常见的敏感信息，但仍需你检查预览中的私密内容。仅想切回已有会话时，用 **Alt+S** 即可。
 
 ## 启用会话同步 {#enabling-transcript-sync}
 
-Claude 和 Codex 的会话记录默认镜像到本地。要在服务端启用加密归档并在其他设备同步，用同一个门户账户配置好 `sub`，再运行以下命令并输入门户密码。
+Claude 和 Codex 支持将会话记录镜像到本机。要使用服务端的加密归档，请先设置 API key，再运行以下命令并输入门户密码。
 
 ```sh
 sub login
 ```
 
-更改门户密码后，在使用同步的设备上重新运行 `sub login`。归档和本地镜像的区别见[工作原理与权限](./architecture.md)。
+更改门户密码后，在使用同步的设备上重新运行 `sub login`。归档用于恢复历史记录，正在运行的任务仍由原来的 Local Host 管理。详情见[工作原理与权限](./architecture.md)和 [CLI 命令](../reference/cli.md)。

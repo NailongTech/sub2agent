@@ -1,11 +1,29 @@
-# sub2agent (`sub` / `sub2agentd`) Agent多人共享的新尝试
+# sub2agent
 
-以不反代的形式共享Agents订阅： Agents跑在云端，不需要担心本机环境设置；
+在本地项目里打开 `sub`，选择本机或云端的 Coding Agent。你可以让一个会话在后台继续，切换到另一个会话，或者把任务交给其他 Agent。项目文件和开发工具都在本机。
 
-Instead of spoofing upstream HTTP APIs or replaying OAuth tokens over HTTP, `sub2agent` runs **genuine official coding CLIs** (`claude`, `codex`, `gemini`, `opencode`, `pi`, `agy`) inside isolated server sandboxes, streams their native interactive **PTY** (or structured **ACP**) over a single outbound WebSocket, executes all tools locally on the user's machine via **Reverse-MCP**, and mirrors transcripts locally for seamless native resumption.
+**`sub` / `sub2agent`** is a Rust client for macOS, Linux and Windows. Its full-screen interface uses ACP to work with one agent at a time. A background process on your machine, the Local Host, can keep several sessions running in the same directory.
 
-- **`sub2agentd` (Server)**: Linux single binary managing WSS sessions, reconnect spool, built-in account pool & scheduling (`config.toml`), per-session OS sandboxes (`bwrap`), multi-agent CLI drivers, passive usage/rate-limit tapping, and hidden `_mcp-shim` / `_xclip-shim` helpers.
-- **`sub` / `sub2agent` (Client)**: Cross-platform single binary (macOS / Linux / Windows) providing lossless PTY rendering, zero-trust local policy gate (approvals come from each CLI's own prompt), Harness-native local tools, project-level config syncing, local transcript mirroring, `@file` & clipboard image bridging, and optional ACP output.
+**`sub2agentd`** is the Go server for cloud agents. It assigns an account and runs each agent in an isolated Linux sandbox. The agent requests local file and shell operations over the outbound WebSocket. The client checks local policy before execution. Compatible peers negotiate MCP over ACP for those tools. Native PTY sessions and older peers use Reverse-MCP.
+
+## Try the full-screen client
+
+This guide covers the Rust client built from this checkout. Check `sub --help` for `--agent` and `sessions` if you have a packaged version. To try the new client before upgrading, [build it locally](#quick-start-dev) and run `./bin/sub`.
+
+```sh
+cd path/to/project
+sub                         # choose an agent
+sub --agent local:codex     # use the locally installed Codex
+sub --agent claude          # use the server's Claude Code
+sub pty claude              # open Claude Code's own terminal UI
+```
+
+- **Local agents** use their own login and tools. Local Codex needs `codex app-server`. Local Claude Code uses `claude-agent-acp`. You can also connect a trusted stdio ACP program directly with `sub run -- <command>`.
+- **Cloud agents** require a server and a key from **API keys** in the portal. Run `sub acp --login` to enter the server address and key interactively. For the full-screen client, the server needs an ACP-capable driver and an available account. The bundled drivers support Claude Code and Codex over ACP.
+- **Background work** starts with `/bg` while a turn is running. To close the UI, use `/exit` and select **Continue in background**. Keep your machine and Local Host running, and stay connected for cloud work. A pending approval waits for your answer. Use **Alt+S** or `sub -r` in the same directory to return.
+- **Handoff** is available after a turn ends. Run `/handoff`, pick the next agent and review the excerpts. **Ctrl+Y** confirms and **Esc** cancels. The approved text goes with your next message in a separate conversation.
+
+See [快速开始](docs/guide/quickstart.md) for a walkthrough and [CLI 命令](docs/reference/cli.md) for scripting, editor integration and session management.
 
 ## Install the client
 
@@ -13,10 +31,10 @@ Instead of spoofing upstream HTTP APIs or replaying OAuth tokens over HTTP, `sub
 npm i -g sub2agent
 ```
 
-This installs the `sub` and `sub2agent` commands: the native client for your platform (macOS, Linux, Windows; x64 and arm64), started by a small Node launcher. A `sub2agentd` server also serves its own matching client without Node:
+The npm package installs `sub` and `sub2agent` and uses a small Node launcher to start the native x64 or arm64 binary. If your server offers downloads, use the installer from its portal to get a matching binary without Node.
 
 ```sh
-curl -fsSL https://<your-server>/install.sh | sh
+curl -fsSL https://agent.example.com/install.sh | sh
 ```
 
 Every release on GitHub carries the same binaries with a `SHA256SUMS` file and build provenance (`gh attestation verify <file> -R yama-lei/sub2agent`). The server image is `ghcr.io/yama-lei/sub2agentd:<version>`.
@@ -31,7 +49,7 @@ docker compose up -d
 docker compose logs sub2agentd | grep -i password   # the admin's one-time password
 ```
 
-No configuration is needed: Caddy finds the host's public IP and gets a Let's Encrypt certificate for it, and the image is built from the checkout when no release image is available. Open `https://<public IP>/admin/` and sign in as `admin`. For a domain, a proxy, or the admin's own email and password, copy `.env.example` to `.env` (see [自建服务](https://yama-lei.github.io/sub2agent/guide/self-host)).
+Caddy finds the host's public IP and requests a Let's Encrypt certificate. When no release image is available, Compose builds one from the checkout. Open `https://<public IP>/`, sign in as `admin` and add an agent account under **Accounts**. Grant users access to the agent under **Users**. For a domain, a proxy, or a custom admin login, copy `.env.example` to `.env` and follow [自建服务](docs/guide/self-host.md).
 
 ## Releasing
 
@@ -51,7 +69,7 @@ Then, for each of the eight packages (`sub2agent`, `sub2agent-cli` and `@sub2age
 
 [在线文档](https://yama-lei.github.io/sub2agent/)
 
-- [快速开始](docs/guide/quickstart.md)安装客户端
+- [快速开始](docs/guide/quickstart.md)
 - [自建服务](docs/guide/self-host.md)
 - [CLI 命令](docs/reference/cli.md)
 - [配置文件](docs/reference/configuration.md)
@@ -67,13 +85,26 @@ GitHub Actions 的 **Docs** 工作流会构建文档 PR。首次启用时，在 
 
 ## Quick Start (Dev)
 
-`make` alone lists every command and the variables it takes.
+Install Go 1.24.2 or newer for the server and comparison tests, and Rust via `rustup` for the client. The Rust workspace pins its toolchain in `client/rust-toolchain.toml`. Run `make` to list the targets.
 
 ```sh
-make build      # bin/sub2agentd, bin/sub2agent, bin/sub
-make check      # gofmt, vet, race tests, cross-compile
-make install    # into ~/.local/bin; PREFIX=/usr/local copies with sudo
+make build           # Rust bin/sub2agent and bin/sub, Go bin/sub2agentd
+make check           # Go checks and cross-build, Rust fmt, clippy and tests
+make install         # into ~/.local/bin; PREFIX=/usr/local copies with sudo
+make build-server    # server only, Go toolchain
+make build-client    # native client only, Rust toolchain
 ```
+
+Release builds use Zig 0.15.2 on PATH and cargo-zigbuild 0.23.0. For macOS targets, set `SDKROOT` to an installed SDK or let `scripts/darwin-sdk.sh` download a checksum-pinned SDK archive and extract only the required linker stubs and metadata. Linux builds need curl, tar, xz and sha256sum for that step. The npm packaging step also needs Node.js 24. Run these commands on Linux to prepare and test the artifacts locally.
+
+```sh
+(cd client && cargo install --locked cargo-zigbuild@0.23.0)
+make cross-rust      # six client binaries for Linux, macOS and Windows
+make dist            # server, clients, manifests and npm packages in dist/
+scripts/npm-smoke.sh dist/npm
+```
+
+The Go client is still available with `make build-client CLIENT=go` or `make install-client CLIENT=go`. Finish active work and stop the previous Local Host with `sub host stop` before switching clients. The rollback build in this checkout preserves `[tui]` settings. Earlier Go releases may reject that section.
 
 ## Vendor API-key accounts
 
