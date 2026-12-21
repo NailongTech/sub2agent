@@ -21,7 +21,9 @@ sub-remote = { workspace = true }
 sub-render = { workspace = true }
 sub-tui = { workspace = true }
 sub-wire = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-std"] }
+toml = { workspace = true }
 
 # The tests drive the binary in a real PTY, which only Unix has.
 [target.'cfg(unix)'.dev-dependencies]
@@ -29,7 +31,6 @@ portable-pty = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls = { workspace = true }
 vt100 = { workspace = true }

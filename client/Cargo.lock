@@ -3170,6 +3170,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "toml",
  "vt100",
 ]
 
