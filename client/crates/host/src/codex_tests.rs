@@ -393,7 +393,7 @@ fn compact_is_not_sent_as_a_model_prompt() {
 #[test]
 fn resumed_thread_replays_assistant_response() {
     let mut r = Rig::new();
-    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"th1","cwd":"/p"}}));
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"th1","cwd":std::env::temp_dir()}}));
     r.answer(&r.last_agent(),json!({"thread":{"id":"th1","turns":[{"items":[{"type":"agentMessage","text":"yesterday"}]}]}}));
     assert!(
         r.to_client
@@ -405,7 +405,7 @@ fn resumed_thread_replays_assistant_response() {
 #[test]
 fn commands_follow_new_session_id() {
     let mut r = Rig::new();
-    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/p"}}));
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":std::env::temp_dir()}}));
     r.answer(
         &r.last_agent(),
         json!({"thread":{"id":"th1"},"model":"test"}),
@@ -436,7 +436,7 @@ fn review_completion_shows_native_findings() {
 #[test]
 fn codex_plan_accepts_question_and_records_context_usage() {
     let mut r = Rig::new();
-    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/p"}}));
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":std::env::temp_dir()}}));
     r.answer(
         &r.last_agent(),
         json!({"thread":{"id":"th1"},"model":"one"}),
