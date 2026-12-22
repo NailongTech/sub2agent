@@ -1,5 +1,7 @@
 # 常见问题
 
+先运行 `sub doctor`。它会检查配置、服务器、密钥、本机 Agent 和 Local Host，并给出下一步命令。输出不包含 API key。
+
 ## 找不到 `sub` 命令
 
 使用门户脚本安装时，macOS 和 Linux 请确认 `~/.local/bin` 在 `PATH` 中。Windows 请重新打开 PowerShell，再运行 `sub --version`。手动下载或构建时，也可直接运行名为 `sub2agent` 的程序。

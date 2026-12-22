@@ -54,6 +54,8 @@ cd path/to/project
 sub
 ```
 
+首次运行时如果没有可用的 Agent，列表会提供 **Connect to a server**，并显示各个本地 Agent 的安装命令。
+
 在 **Agent** 列表里输入名称搜索，用 ↑↓ 选择，按 Enter 打开。名称旁的 `local` 和 `cloud` 表示 Agent 运行的位置。先试着问一句「请阅读 README，告诉我如何运行测试」。按 Ctrl+O 查看完整对话，输入 `/help` 查看当前可用的命令。
 
 也可以直接指定 Agent。下列命令各自启动一个会话，按需选择其中一条。

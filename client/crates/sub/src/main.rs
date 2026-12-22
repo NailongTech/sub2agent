@@ -2,6 +2,7 @@
 
 mod agents;
 mod cloud;
+mod doctor;
 mod local;
 mod managed;
 mod print;
@@ -76,6 +77,12 @@ enum Command {
     Login(cloud::LoginArgs),
     /// Upload this project's local sessions
     Sync(cloud::SyncArgs),
+    /// Check the setup and say how to fix what is missing
+    Doctor {
+        /// Path to config.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Run the Local Host here, or `status` / `stop` it
     Host {
         op: Option<String>,
@@ -187,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Init(args) => cloud::init(args).await,
         Command::Login(args) => cloud::login(args).await,
         Command::Sync(args) => cloud::sync(args).await,
+        Command::Doctor { config } => std::process::exit(doctor::run(config).await?),
         Command::Host {
             op, config, auto, ..
         } => return run_host(config, op.unwrap_or_default(), auto).await,
