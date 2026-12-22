@@ -125,7 +125,7 @@ func VisibleQuotas(all []AccountQuota, allowed []string, admin bool, readable fu
 }
 
 // AccountQuotas lists every active account with its last reading, each
-// agent's accounts in the order leases pick them.
+// agent's accounts by priority.
 func (p *SQLiteProvider) AccountQuotas(ctx context.Context) ([]AccountQuota, error) {
 	rows, err := p.db.QueryContext(ctx, `
 		SELECT a.id, a.name, a.agent, COALESCE(q.windows, '[]'), COALESCE(q.read_at, 0), COALESCE(q.tried_at, 0), COALESCE(q.error, '')
