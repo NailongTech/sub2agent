@@ -1,10 +1,21 @@
 # sub2agent
 
-在本地项目里打开 `sub`，选择本机或云端的 Coding Agent。你可以让一个会话在后台继续，切换到另一个会话，或者把任务交给其他 Agent。项目文件和开发工具都在本机。
+<p align="center">
+  <img src="docs/public/shades.svg" width="160" alt="Shades, sub2agent pixel rabbit mascot">
+</p>
 
-**`sub` / `sub2agent`** is a Rust client for macOS, Linux and Windows. Its full-screen interface uses ACP to work with one agent at a time. A background process on your machine, the Local Host, can keep several sessions running in the same directory.
+<p align="center">
+  <strong>One local-first workspace for coding agents.</strong><br>
+  Run local and cloud agents in one terminal UI, keep work moving in the background, and switch agents without leaving your project.
+</p>
 
-**`sub2agentd`** is the Go server for cloud agents. It assigns an account and runs each agent in an isolated Linux sandbox. The agent requests local file and shell operations over the outbound WebSocket. The client checks local policy before execution. Compatible peers negotiate MCP over ACP for those tools. Native PTY sessions and older peers use Reverse-MCP.
+<p align="center">
+  <a href="https://yama-lei.github.io/sub2agent/">Documentation</a> ·
+  <a href="https://github.com/yama-lei/sub2agent/releases">Releases</a> ·
+  <a href="docs/integrations/herdr-app.md">Herdr App integration</a>
+</p>
+
+---
 
 ## Try the full-screen client
 
@@ -25,7 +36,7 @@ sub pty claude              # open Claude Code's own terminal UI
 
 See [快速开始](docs/guide/quickstart.md) for a walkthrough and [CLI 命令](docs/reference/cli.md) for scripting, editor integration and session management.
 
-[Herdr App integration](integrations/herdr-app/README.md) adds sub2agent to the launch menu and explains how to verify live agent status.
+[Herdr App integration](integrations/herdr-app/README.md) adds sub2agent to the launch menu with the Shades pixel mascot and live agent status.
 
 ## Install the client
 

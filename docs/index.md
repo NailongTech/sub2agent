@@ -4,6 +4,9 @@ hero:
   name: sub2agent
   text: 在本地项目里使用编程助手
   tagline: 打开全屏终端，选择本地或云端 Agent。任务可以在后台继续，也可以交给另一个 Agent。
+  image:
+    src: /shades.svg
+    alt: Shades，sub2agent 的像素兔子吉祥物
   actions:
     - theme: brand
       text: 快速开始

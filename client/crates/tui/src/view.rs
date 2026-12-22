@@ -59,6 +59,9 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         .draw(rest, frame.buffer_mut(), &header, blocks);
     app.screen.clone_from(frame.buffer_mut());
     app.selection.paint(frame.buffer_mut());
+    if app.welcome_until.is_some() {
+        draw_welcome(frame, screen, now, app.since);
+    }
     crate::look::paint(app.look, frame.buffer_mut());
 }
 
@@ -132,6 +135,52 @@ fn take(rest: &mut Rect, rows: u16) -> Rect {
         y: rest.bottom(),
         height: rows,
         ..*rest
+    }
+}
+
+fn draw_welcome(frame: &mut Frame<'_>, area: Rect, now: Instant, since: Instant) {
+    if area.width < 32 || area.height < 17 {
+        return;
+    }
+    use ratatui::style::Color;
+    let elapsed = now.saturating_duration_since(since).as_millis() as usize;
+    let phase = elapsed / 90;
+    let mascot = crate::shades::mascot(phase);
+    let width = mascot
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(15) / 2;
+    let lift = [8, 5, 2, 0, 0, 0, 0, 0, 0, 0, 0][phase.min(10)];
+    for (row, pixels) in mascot.iter().enumerate() {
+        let draw_y = y.saturating_add(row as u16).saturating_sub(lift);
+        for (column, pixel) in pixels.chars().enumerate() {
+            let color = match pixel {
+                'o' => Some(Color::Rgb(36, 28, 52)),
+                'W' => Some(Color::Rgb(255, 248, 231)),
+                'P' => Some(Color::Rgb(255, 129, 144)),
+                _ => None,
+            };
+            if let Some(color) = color {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x + column as u16, draw_y)) {
+                    cell.set_symbol("█").set_fg(color);
+                }
+            }
+        }
+    }
+    let label = "sub2agent";
+    let label_x = area.x + area.width.saturating_sub(label.len() as u16) / 2;
+    let label_y = y.saturating_add(13);
+    for (column, ch) in label.chars().enumerate() {
+        if let Some(cell) = frame
+            .buffer_mut()
+            .cell_mut((label_x + column as u16, label_y))
+        {
+            cell.set_symbol(&ch.to_string())
+                .set_fg(Color::Rgb(103, 247, 206));
+        }
     }
 }
 

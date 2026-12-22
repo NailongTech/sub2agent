@@ -4,8 +4,14 @@
       "name": "sub2agent",
       "tile": "#245B61",
       "color": "#FFFFFF",
-      "match": ["sub", "sub-next"],
-      "run": ["sub"]
+      "match": [
+        "sub",
+        "sub-next"
+      ],
+      "run": [
+        "sub"
+      ],
+      "icon": "integrations/herdr-app/shades.svg"
     }
   }
 }

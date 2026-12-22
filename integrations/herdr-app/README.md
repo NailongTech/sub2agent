@@ -1,5 +1,7 @@
 # Herdr App
 
+完整步骤和故障排查见 [Herdr App 集成指南](../../docs/integrations/herdr-app.md)。
+
 在 Herdr App 的终端里启动包含此改动的全屏客户端，直接运行 `sub` 或 `sub2agent` 即可出现在 Agents 列表。客户端在检测到 `HC_TERMINAL_ID` 时通过 OSC 7501 上报状态。无需安装 JavaScript mod。
 
 ## 添加到新建菜单
