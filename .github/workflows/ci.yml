@@ -120,7 +120,14 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: tests
         timeout-minutes: 35
-        run: cargo test --locked --no-fail-fast
+        run: |
+          # A private short path keeps test sockets below Darwin's sun_path limit.
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            TMPDIR=$(mktemp -d /private/tmp/sub.XXXXXX)
+            export TMPDIR
+            trap 'rm -rf "$TMPDIR"' EXIT
+          fi
+          cargo test --locked --no-fail-fast
 
   # Exercise the exact npm packages built on Linux on each native platform.
   client:
@@ -129,7 +136,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, platform: darwin-arm64 }
+          - { os: macos-latest, platform: darwin-arm64 }
           - { os: macos-15-intel, platform: darwin-x64 }
           - { os: windows-latest, platform: win32-x64 }
           - { os: windows-11-arm, platform: win32-arm64 }

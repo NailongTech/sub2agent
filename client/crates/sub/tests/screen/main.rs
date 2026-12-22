@@ -442,7 +442,7 @@ fn a_question_for_another_session_is_cancelled() {
     let script = r#"
         reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
         while IFS= read -r line; do
-            id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\|[0-9]*\).*/\1/p')
+            id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
             case $line in
             *'"initialize"'*) reply "$id" '{"protocolVersion":1,"agentCapabilities":{}}' ;;
             *'"session/new"'*) reply "$id" '{"sessionId":"mine"}' ;;
