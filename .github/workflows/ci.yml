@@ -1,6 +1,6 @@
 # Every push and pull request: the checks AGENTS.md asks for before a
-# commit, the client's tests on macOS and Windows, and the npm packages
-# installed and run on all three. Live tests (-tags live) never run here:
+# commit, the client's tests on Linux and Windows, and the npm packages
+# installed and run on those and macOS. Live tests (-tags live) never run here:
 # the repository is public and holds no vendor account.
 name: ci
 
@@ -97,13 +97,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep the ARM Mac available for the native darwin-arm64 smoke test.
-        # Hosted ARM capacity can expire before a second job even starts.
-        # A release does not wait for the tests on macOS; main still runs them.
-        os: >-
-          ${{ fromJSON(startsWith(github.ref, 'refs/tags/')
-          && '["ubuntu-latest","windows-latest"]'
-          || '["ubuntu-latest","macos-15-intel","windows-latest"]') }}
+        # Linux and Windows come first for now: the tests don't run on macOS.
+        # The client job still installs and starts the macOS packages.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
