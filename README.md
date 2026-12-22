@@ -19,7 +19,7 @@
 
 ## Try the full-screen client
 
-This guide covers the Rust client built from this checkout. Check `sub --help` for `--agent` and `sessions` if you have a packaged version. To try the new client before upgrading, [build it locally](#quick-start-dev) and run `./bin/sub`.
+The full-screen client needs version 0.2.0 or newer (`sub --version`). [Install it](#install-the-client) or [build it locally](#quick-start-dev) and run `./bin/sub`.
 
 ```sh
 cd path/to/project
@@ -70,15 +70,9 @@ Caddy finds the host's public IP and requests a Let's Encrypt certificate. When 
 
 Tag a commit on `main` with `vX.Y.Z` and push the tag. `.github/workflows/release.yml` builds every binary once (`make dist`), tests them on Linux, macOS and Windows, and publishes the same files to the GitHub Release, npm and ghcr.io. A tag such as `v0.2.0-rc.1` makes a pre-release, published on npm under the `next` dist-tag.
 
-The first npm release is published by hand, because npm trusts a workflow only for packages that already exist:
+npm accepts the workflow through trusted publishing, so no npm token is stored. Each of the eight packages (`sub2agent`, `sub2agent-cli` and `@sub2agent/{darwin,linux,win32}-{arm64,x64}`) needs it set once on npmjs.com: **Settings → Trusted publishing → GitHub Actions**, repository `yama-lei/sub2agent`, workflow `release.yml`, environment `npm`.
 
-```sh
-npm login                                  # an account that owns the npm org "sub2agent"
-make dist VERSION=0.1.0
-scripts/npm-publish.sh dist/npm            # skips whatever is already published
-```
-
-Then, for each of the eight packages (`sub2agent`, `sub2agent-cli` and `@sub2agent/{darwin,linux,win32}-{arm64,x64}`), open **Settings → Trusted publishing** on npmjs.com and add GitHub Actions with repository `yama-lei/sub2agent`, workflow `release.yml` and environment `npm`. Also create the `npm` environment under the GitHub repository's **Settings → Environments**. After that, push the tag `v0.1.0`: the release workflow skips the npm packages that already exist and publishes everything else; every later tag publishes to npm by itself.
+If only the npm job fails, fix the settings and re-run the failed jobs. Packages that are already published are skipped. To publish by hand instead, run `npm login`, download `dist.tar` from the workflow run's `dist` artifact so the binaries stay identical, unpack it and run `scripts/npm-publish.sh dist/npm`.
 
 ## 文档
 
