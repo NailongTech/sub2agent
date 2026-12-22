@@ -14,12 +14,14 @@ This guide covers the Rust client built from this checkout. Check `sub --help` f
 cd path/to/project
 sub                         # choose an agent
 sub --agent local:codex     # use the locally installed Codex
+sub --agent local:pi        # requires pi and pi-acp on PATH
+sub --agent local:omp       # requires omp acp
 sub --agent claude          # use the server's Claude Code
 sub pty claude              # open Claude Code's own terminal UI
 ```
 
 - **Local agents** use their own login and tools. Local Codex needs `codex app-server`. Local Claude Code uses `claude-agent-acp`. You can also connect a trusted stdio ACP program directly with `sub run -- <command>`.
-- **Cloud agents** require a server and a key from **API keys** in the portal. Run `sub acp --login` to enter the server address and key interactively. For the full-screen client, the server needs an ACP-capable driver and an available account. The bundled drivers support Claude Code and Codex over ACP.
+- **Cloud agents** require a server and a key from **API keys** in the portal. Run `sub acp --login` to enter the server address and key interactively. For the full-screen client, the server needs an ACP-capable driver and an available account. Claude Code and Codex support ACP. Administrators can enable pi and omp in the [server configuration](docs/guide/self-host.md).
 - **Background work** starts with `/bg` while a turn is running. To close the UI, use `/exit` and select **Continue in background**. Keep your machine and Local Host running, and stay connected for cloud work. A pending approval waits for your answer. Use **Alt+S** or `sub -r` in the same directory to return.
 - **Handoff** is available after a turn ends. Run `/handoff`, pick the next agent and review the excerpts. **Ctrl+Y** confirms and **Esc** cancels. The approved text goes with your next message in a separate conversation.
 

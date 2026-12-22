@@ -383,3 +383,78 @@ fn codex_final_message_without_deltas_is_emitted_once() {
         .collect();
     assert_eq!(chunks, ["你", "好", "done", "!", "x"]);
 }
+
+#[test]
+fn compact_is_not_sent_as_a_model_prompt() {
+    let mut r = Rig::new();
+    r.client(prompt(1, "/compact"));
+    assert_eq!(r.last_agent()["method"], "thread/compact/start");
+}
+#[test]
+fn resumed_thread_replays_assistant_response() {
+    let mut r = Rig::new();
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"th1","cwd":"/p"}}));
+    r.answer(&r.last_agent(),json!({"thread":{"id":"th1","turns":[{"items":[{"type":"agentMessage","text":"yesterday"}]}]}}));
+    assert!(
+        r.to_client
+            .iter()
+            .any(|v| v["params"]["update"]["content"]["text"] == "yesterday")
+    );
+}
+
+#[test]
+fn commands_follow_new_session_id() {
+    let mut r = Rig::new();
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/p"}}));
+    r.answer(
+        &r.last_agent(),
+        json!({"thread":{"id":"th1"},"model":"test"}),
+    );
+    assert_eq!(r.to_client[0]["result"]["sessionId"], "th1");
+    assert_eq!(
+        r.to_client[1]["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+}
+
+#[test]
+fn review_completion_shows_native_findings() {
+    let mut r = Rig::new();
+    r.client(prompt(1, "/review branch main"));
+    assert_eq!(
+        r.last_agent()["params"]["target"],
+        json!({"type":"baseBranch","branch":"main"})
+    );
+    r.agent(json!({"method":"item/completed","params":{"threadId":"th1","turnId":"rev","item":{"type":"exitedReviewMode","id":"item","review":"findings"}}}));
+    assert!(
+        r.to_client
+            .iter()
+            .any(|v| v["params"]["update"]["content"]["text"] == "findings")
+    );
+}
+
+#[test]
+fn codex_plan_accepts_question_and_records_context_usage() {
+    let mut r = Rig::new();
+    r.client(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/p"}}));
+    r.answer(
+        &r.last_agent(),
+        json!({"thread":{"id":"th1"},"model":"one"}),
+    );
+    r.answer(&r.last_agent(),json!({"data":[{"model":"one","displayName":"One","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}));
+    r.client(prompt(2, "/plan inspect"));
+    assert_eq!(
+        r.last_agent()["params"]["collaborationMode"]["mode"],
+        "plan"
+    );
+    r.agent(json!({"id":42,"method":"item/tool/requestUserInput","params":{"threadId":"th1","questions":[{"id":"test","question":"Pick","header":"Example"}]}}));
+    let ask = r.last_client();
+    assert_eq!(ask["method"], "elicitation/create");
+    r.client(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"action":"accept","content":{"test":"yes"}}}));
+    assert_eq!(
+        r.last_agent()["result"]["answers"]["test"]["answers"],
+        json!(["yes"])
+    );
+    r.agent(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"th1","tokenUsage":{"last":{"totalTokens":5},"modelContextWindow":10}}}));
+    assert_eq!(r.last_client()["params"]["update"]["used"], 5);
+}

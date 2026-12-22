@@ -19,7 +19,7 @@
 sub --agent local:codex -C ./project
 ```
 
-全屏界面按 Agent 声明的能力显示 `/model`、`/effort` 和 `/mode` 等选项。原生终端可以用 `sub pty codex --model <模型名> --cwd ./project`。云端全屏入口需要支持 ACP 的驱动。当前内置的 Claude 和 Codex 驱动支持 ACP，`gemini`、`opencode`、`pi` 和 `agy` 走 PTY。实际可用性还取决于管理员安装的 CLI、账户和权限。
+全屏界面按 Agent 声明的能力显示 `/model`、`/effort` 和 `/mode` 等选项。原生终端可以用 `sub pty codex --model <模型名> --cwd ./project`。云端全屏入口需要支持 ACP 的驱动。Claude 和 Codex 支持 ACP，管理员可以另行启用 pi 和 omp 的 ACP 驱动。pi 保留 PTY，omp 仅提供 ACP。实际可用性还取决于管理员安装的 CLI、账户和权限。
 
 ## 会话管理 {#sessions}
 
@@ -68,6 +68,18 @@ sub --agent local:codex -C ./project
 
 **接回**会话保留原 Agent 和当前任务。**交接**会创建新会话，将筛选后的首条需求和近期对话摘录随下一条普通消息发送。需先等待当前轮、排队消息和本地命令结束。交接会过滤工具内容、代码块及常见凭据，确认前请检查目标和实际文字。具体操作见[后台任务与交接](../guide/quickstart.md#background)。
 
+### Codex 工作流
+
+| 输入 | 操作 |
+| --- | --- |
+| `/model`、`/effort` | 从当前服务提供的模型和推理强度中选择，下一轮生效。 |
+| `/plan [任务]`、`/plan off` | 使用 Codex Plan 模式，或回到默认模式。 |
+| `/compact` | 请求 Codex 压缩对话上下文。 |
+| `/review` | 审查当前改动。本地支持 `/review branch main` 和 `/review commit <SHA>`。云端通过审查指令要求使用本机工具。 |
+| `/skills`、`/skills <名称> [任务]` | 先列出 Skills，再选择调用。 |
+| `/mcp` | 查看 MCP 工具名称。云端仅显示 remote。 |
+| `/init` | 请 Codex 编写项目说明，并要求它在修改已有 AGENTS.md 前先征得确认。 |
+
 ## 脚本模式
 
 `-p` 或 `--print` 发送一轮消息并退出。指定 `--agent` 可以明确执行位置。新会话未指定 Agent 时使用 `default_agent`。也可以把提示和标准输入合在一起，管道内容会附在提示后面。
@@ -95,7 +107,7 @@ git diff | sub --agent claude -p "检查这份改动" --output-format json
 | `sub acp --login` | 在终端输入服务地址和 API key，验证通过后保存。 |
 | `sub init --server https://agent.example.com` | 写入服务地址。若提供 `SUB2AGENT_TOKEN` 或 `--token`，先验证密钥。可用 `--agent` 设置默认 Agent。 |
 | `sub login` | 用门户密码取得会话归档密钥。密码不会写入配置。 |
-| `sub sync [ID...]` | 上传当前项目中归档缺少的本地 Claude 会话记录。可用 `--cwd` 选择项目。默认先列出计划并询问，`--yes` 跳过确认。 |
+| `sub sync [ID...]` | 上传当前项目中归档缺少的本地会话记录。默认使用 Claude，其他 Agent 请指定 `--agent codex`、`--agent pi` 或 `--agent omp`。可用 `--cwd` 选择项目。默认先列出计划并询问，`--yes` 跳过确认。 |
 
 `sub sync` 使用 Claude 原生记录的 ID。全屏界面中 `/login` 和 `/logout` 由 Agent 自身提供，只有支持时才会出现。
 

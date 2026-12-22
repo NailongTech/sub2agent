@@ -45,6 +45,27 @@ func LocalAgents(cfg config.LocalConfig, look LookPath) []Agent {
 	byID := map[string]Agent{}
 	byID["claude"] = claudeAgent(look)
 	byID["codex"] = codexAgent(look)
+	for _, id := range []string{"pi", "omp"} {
+		a := Agent{ID: "local:" + id, Name: id, Source: SourceLocal, Harness: id, Prompt: PromptCaps{Image: true, EmbeddedContext: true}}
+		if id == "omp" {
+			a.Name = "oh-my-pi"
+			if bin, err := look("omp"); err == nil {
+				a.Command = []string{bin, "acp"}
+				a.Available = true
+			} else {
+				a.Reason = "omp is not installed"
+			}
+		} else if adapter, err := look("pi-acp"); err != nil {
+			a.Reason = "pi-acp is not installed"
+		} else if pi, err := look("pi"); err != nil {
+			a.Reason = "pi is not installed"
+		} else {
+			a.Command = []string{adapter}
+			a.Env = map[string]string{"PI_ACP_PI_COMMAND": pi, "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true"}
+			a.Available = true
+		}
+		byID[id] = a
+	}
 	for _, c := range cfg.Agents {
 		a := Agent{
 			ID: "local:" + c.ID, Name: c.Name, Source: SourceLocal, Harness: c.ID,

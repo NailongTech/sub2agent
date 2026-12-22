@@ -530,3 +530,37 @@ printf '{"n":3,"mark":"%s","cwd":"%s"}\n' "$ok" "$(pwd -P)" >> "$f"`)
 		t.Fatalf("machine 2 transcript\n%q\nwant it to continue\n%q", got, want)
 	}
 }
+
+func TestCodexArchiveMountAfterLeaseReleased(t *testing.T) {
+	tmp := t.TempDir()
+	fake := filepath.Join(tmp, "codex")
+	script := `#!/bin/sh
+set -eu
+dir="$CODEX_HOME/sessions/2026/01/02"
+mkdir -p "$dir"
+f="$dir/rollout-2026-01-02T02-03-04-` + sidA + `.jsonl"
+if [ -s "$f" ]; then
+ echo '{"mark":"RESUMED"}' >> "$f"
+else
+ printf '{"type":"session_meta","payload":{"id":"` + sidA + `","cwd":"%s"},"timestamp":"2026-01-02T02:03:04Z"}\n' "$PWD" > "$f"
+fi`
+	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	srv := startTestServer(t, map[string]string{"codex": fake}, nil)
+	h := syncHello("/work/project", transcriptKey(t, srv, pw))
+	h.Agent = "codex"
+	for i := 0; i < 2; i++ {
+		rc := srv.dialRaw(t)
+		rc.send(proto.FrameHello, h)
+		if w := welcomeOf(t, rc); w.Transcripts.Status != proto.TranscriptsOn {
+			t.Fatal(w.Transcripts.Status)
+		}
+		sendPrelude(rc, nil)
+		got := collectSyncs(t, rc, nil)[sidA]
+		if !strings.Contains(got, "/work/project") || strings.Contains(got, "RESUMED") != (i == 1) {
+			t.Fatalf("iteration %d: %s", i, got)
+		}
+		h.ResumeID = sidA
+	}
+}
