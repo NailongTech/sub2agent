@@ -11,7 +11,7 @@
       "run": [
         "sub"
       ],
-      "icon": "integrations/herdr-app/shades.svg"
+      "icon": "icons/sub2agent-shades.svg"
     }
   }
 }

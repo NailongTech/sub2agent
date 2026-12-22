@@ -1,22 +1,41 @@
 # Herdr App
 
-完整步骤和故障排查见 [Herdr App 集成指南](../../docs/integrations/herdr-app.md)。
+Run `sub` or `sub2agent` inside a Herdr App terminal to open the full-screen client. Herdr Core discovers it from the terminal's OSC 7501 status reports. The launch-menu icon uses the Shades pixel rabbit.
 
-在 Herdr App 的终端里启动包含此改动的全屏客户端，直接运行 `sub` 或 `sub2agent` 即可出现在 Agents 列表。客户端在检测到 `HC_TERMINAL_ID` 时通过 OSC 7501 上报状态。无需安装 JavaScript mod。
+## Install the launch-menu icon
 
-## 添加到新建菜单
-
-如果还没有自定义程序表，在仓库根目录执行以下命令。
+Copy the icon into Herdr App's icon directory and merge the program entry into `~/.config/herdr-app/programs.json`.
 
 ```sh
-mkdir -p ~/.config/herdr-app
-cp -n integrations/herdr-app/programs.json ~/.config/herdr-app/programs.json
+mkdir -p ~/.config/herdr-app/icons
+cp integrations/herdr-app/shades.svg ~/.config/herdr-app/icons/sub2agent-shades.svg
 ```
 
-如果文件已存在，把示例中的 `programs.sub2agent` 条目合并到已有的 `programs` 对象。Herdr App 会自动重载。默认启动 PATH 中的 `sub`。测试开发版本时，可将 `run` 改为只包含本次构建的 `sub-next` 绝对路径的数组。
+Use this entry inside the existing `programs` object. Herdr App reloads the file automatically.
 
-## 验证
+```json
+{
+  "sub2agent": {
+    "name": "sub2agent",
+    "tile": "#245B61",
+    "color": "#FFFFFF",
+    "icon": "icons/sub2agent-shades.svg",
+    "match": ["sub", "sub-next"],
+    "run": ["sub"]
+  }
+}
+```
 
-在 Herdr App 里打开 sub2agent，从另一个终端运行 `hc ls`，再用对应地址执行 `hc get t1`。检查 `status.app` 为 `sub2agent`。选择 Agent 时为 `idle`，执行任务时为 `working`，等待审批或登录时为 `blocked`，回合结束时为 `done`，连接失败或 Agent 异常退出时为 `error`。
+Change `run` to `["sub2agent"]` if that is the command on your PATH. Remove this entry to remove the menu item. Manually started clients continue to report agent status.
 
-状态跟随前台全屏界面。后台会话不单独注册，`sub pty` 内的原生 CLI 保留自己的上报行为。要移除菜单项，删除程序表里的 `sub2agent` 条目即可。
+## Check status
+
+Use `hc ls` to find the terminal address, then `hc get t1` with that address. The initial picker reports:
+
+```json
+{ "status": { "app": "sub2agent", "state": "idle" } }
+```
+
+The client reports `working` while a turn runs, `blocked` for login or approval, `done` when a turn finishes, and `error` if the agent fails. Status follows the foreground full-screen session. Background sessions are not separately registered. In `sub pty`, the wrapped native CLI controls its own status.
+
+If the menu item is missing, check that the `run` command is on PATH and that `programs.json` is valid JSON. If the status is missing, start a fresh Herdr terminal and check `echo "$HC_TERMINAL_ID"` and `sub --version`.
