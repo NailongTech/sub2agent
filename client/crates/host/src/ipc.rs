@@ -1,5 +1,4 @@
-//! The Host's local socket (spec §13.2): a hello line, then ACP. The wire
-//! is that of the Go client, so either can talk to the other's Host.
+//! The Host’s local socket (spec §13.2) carries a hello line followed by ACP.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};

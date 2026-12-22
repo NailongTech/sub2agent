@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yama-lei/sub2agent/internal/client"
 	"github.com/yama-lei/sub2agent/internal/config"
 	"github.com/yama-lei/sub2agent/internal/password"
 	"github.com/yama-lei/sub2agent/internal/proto"
-	"github.com/yama-lei/sub2agent/internal/tools"
+	client "github.com/yama-lei/sub2agent/internal/testsupport/peer"
+	"github.com/yama-lei/sub2agent/internal/testsupport/tools"
 )
 
 const (

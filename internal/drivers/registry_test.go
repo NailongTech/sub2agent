@@ -10,7 +10,7 @@ import (
 
 	"github.com/yama-lei/sub2agent/internal/config"
 	"github.com/yama-lei/sub2agent/internal/proto"
-	"github.com/yama-lei/sub2agent/internal/tools"
+	"github.com/yama-lei/sub2agent/internal/testsupport/tools"
 )
 
 func TestClaudeAndCodexDriversPrepare(t *testing.T) {
