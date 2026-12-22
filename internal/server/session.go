@@ -52,6 +52,7 @@ type Gateway struct {
 	// quotaEvery is how often an account's quota is read after use
 	// (cfg.QuotaAfterUse); 0 never.
 	quotaEvery time.Duration
+	accounts   accountQueue
 	quota      quotaState
 
 	mu       sync.Mutex
@@ -254,7 +255,7 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(shadowDir, 0o700)
 	_ = os.MkdirAll(stageDir, 0o700)
 
-	lease, err := g.acquire(r.Context(), controlplane.LeaseRequest{
+	lease, err := g.acquireInTurn(r.Context(), conn, hello.EnvMeta[queueOffer] == "1", controlplane.LeaseRequest{
 		Principal:     principal,
 		Agent:         hello.Agent,
 		Model:         hello.Model,
@@ -266,7 +267,11 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, controlplane.ErrAgentDenied) {
 			code = "auth"
 		}
-		writeErrAndClose(conn, code, err.Error())
+		msg := err.Error()
+		if errors.Is(err, controlplane.ErrNoAccount) {
+			msg = fmt.Sprintf("no %s account is free: all are in use, cooling down after a rate limit or switched off; try again later or ask your admin", hello.Agent)
+		}
+		writeErrAndClose(conn, code, msg)
 		return
 	}
 
