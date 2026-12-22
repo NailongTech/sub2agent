@@ -219,6 +219,9 @@ fn exit_dialog_end_of_turn_does_not_need_an_extra_key() {
 /// Two independently managed agents, both using the same local directory.
 fn managed(dir: tempfile::TempDir, args: &[&str]) -> App {
     let (setup, _) = setup(dir.path());
+    // Long enough to find the way through the pickers on a slow machine.
+    let slow = scenario().to_string().replace("3000", "8000");
+    std::fs::write(dir.path().join("host-scenario.json"), slow).expect("scenario");
     let other = dir.path().join("other.json");
     let script = json!({"turns":[{"match":"","steps":[{"text":"Second answered"}]}]});
     std::fs::write(&other, script.to_string()).expect("second script");
