@@ -102,6 +102,21 @@ fn quit_while_running(app: &mut App) {
     app.see("Continue in background");
 }
 
+/// Sends the running turn to the background. "Working" shows before the
+/// Host has confirmed the turn, and until then the interface refuses.
+fn background(app: &mut App) {
+    app.see("for shortcuts");
+    for _ in 0..5 {
+        // Not `send`: the refusal hides the hint that it waits for.
+        app.keys("/bg\r");
+        std::thread::sleep(Duration::from_millis(300));
+        if !app.text().contains("has not confirmed this turn") {
+            return;
+        }
+    }
+    panic!("the Host never confirmed the turn:\n{}", app.text());
+}
+
 /// Picks the answer at `at` in the exit dialog.
 fn pick(app: &mut App, at: usize) {
     app.keys(&crate::DOWN.repeat(at));
@@ -308,7 +323,7 @@ fn bg_returns_to_agent_picker_and_alt_s_joins_live_work() {
     app.see("Mock Fast");
     app.send("slow job");
     app.see("Working");
-    app.send("/bg");
+    background(&mut app);
     app.see("Second");
     app.keys("\x1bs");
     app.see("Resume a conversation");
@@ -606,7 +621,7 @@ fn agent_picker_reports_running_turns_and_reopens_the_same_session() {
     app.see("Mock Fast");
     app.send("slow job");
     app.see("Working");
-    app.send("/bg");
+    background(&mut app);
     app.see("1 running");
     app.keys("\x1bs");
     app.see("local:mock");
