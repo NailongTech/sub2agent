@@ -163,10 +163,10 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, now: Instant, since: Instant)
                 'P' => Some(Color::Rgb(255, 129, 144)),
                 _ => None,
             };
-            if let Some(color) = color {
-                if let Some(cell) = frame.buffer_mut().cell_mut((x + column as u16, draw_y)) {
-                    cell.set_symbol("█").set_fg(color);
-                }
+            if let Some(color) = color
+                && let Some(cell) = frame.buffer_mut().cell_mut((x + column as u16, draw_y))
+            {
+                cell.set_symbol("█").set_fg(color);
             }
         }
     }
