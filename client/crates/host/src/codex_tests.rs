@@ -84,7 +84,8 @@ fn codex_bridge_prompt_round_trip() {
         true
     );
 
-    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/p", "mcpServers": [] } }));
+    let cwd = tempfile::tempdir().unwrap();
+    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": cwd.path(), "mcpServers": [] } }));
     let start = r.last_agent();
     assert_eq!(start["method"], "thread/start");
     r.answer(&start, json!({ "thread": { "id": "th1" } }));
@@ -268,17 +269,16 @@ fn codex_other_elicitations_are_declined() {
 #[test]
 fn local_codex_thread_uses_session_cwd() {
     let mut r = Rig::new();
-    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/home/u/proj", "mcpServers": [] } }));
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    r.client(json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": cwd, "mcpServers": [] } }));
     let start = r.last_agent();
     assert_eq!(start["method"], "thread/start");
-    assert_eq!(start["params"], json!({ "cwd": "/home/u/proj" }));
-    r.client(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": { "sessionId": "th1", "cwd": "/home/u/proj", "mcpServers": [] } }));
+    assert_eq!(start["params"], json!({ "cwd": cwd }));
+    r.client(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": { "sessionId": "th1", "cwd": cwd, "mcpServers": [] } }));
     let resume = r.last_agent();
     assert_eq!(resume["method"], "thread/resume");
-    assert_eq!(
-        resume["params"],
-        json!({ "cwd": "/home/u/proj", "threadId": "th1" })
-    );
+    assert_eq!(resume["params"], json!({ "cwd": cwd, "threadId": "th1" }));
     r.client(json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new", "params": { "cwd": "rel", "mcpServers": [] } }));
     assert_eq!(r.last_client()["error"]["code"], INVALID_PARAMS);
 }
