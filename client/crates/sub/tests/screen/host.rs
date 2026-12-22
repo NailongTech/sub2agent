@@ -219,9 +219,13 @@ fn exit_dialog_end_of_turn_does_not_need_an_extra_key() {
 /// Two independently managed agents, both using the same local directory.
 fn managed(dir: tempfile::TempDir, args: &[&str]) -> App {
     let (setup, _) = setup(dir.path());
-    // Long enough to find the way through the pickers on a slow machine.
-    let slow = scenario().to_string().replace("3000", "8000");
-    std::fs::write(dir.path().join("host-scenario.json"), slow).expect("scenario");
+    // Speaks first, which shows that the Host has confirmed the turn, and then
+    // runs long enough to get through the pickers on a slow machine.
+    let mut script = scenario();
+    script["turns"][0]["steps"] = json!([
+        {"text": "Slow work began. "}, {"sleep_ms": 8000}, {"text": "Slow work done"}
+    ]);
+    std::fs::write(dir.path().join("host-scenario.json"), script.to_string()).expect("scenario");
     let other = dir.path().join("other.json");
     let script = json!({"turns":[{"match":"","steps":[{"text":"Second answered"}]}]});
     std::fs::write(&other, script.to_string()).expect("second script");
@@ -257,7 +261,7 @@ fn switching_agents_keeps_the_old_task_and_reattaches_without_a_duplicate_prompt
     );
     app.see("Mock Fast");
     app.send("slow job");
-    app.see("Working");
+    app.see("Slow work began");
     app.send("/agent");
     app.see("Second");
     app.keys("Second\r");
