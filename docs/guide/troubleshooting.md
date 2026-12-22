@@ -17,6 +17,7 @@
 ## Agent 启动失败
 
 - 本机看不到 Agent 时，检查 `PATH` 中是否有 `claude-agent-acp` 或支持 `app-server` 的 `codex`。自定义 Agent 还需检查[命令、ID 和启用状态](../reference/configuration.md#local-agents)。
+- 打开云端 Agent 时长时间停在 `Starting…`，可能是账户都在使用中，会话正在排队，最多等 4 分钟。按 Esc 取消。
 - 云端 Agent 无法使用时，打开 `/status` 和 `/account` 查看连接和额度。请管理员检查用户授权、账户并发限制和沙箱里的 CLI。只支持 PTY 的 Agent 可以通过 `sub pty <名称>` 打开。
 
 ## 退出终端后，任务还会继续吗？ {#background}
