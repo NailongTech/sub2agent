@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
@@ -15,6 +15,11 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const DIALOG_OPENS: Duration = Duration::from_millis(800);
 
 type Shared = Arc<(Mutex<vt100::Parser<Seen>>, Condvar)>;
+
+/// A failed assertion poisons the lock, but the screen itself stays sound.
+fn locked(screen: &Shared) -> MutexGuard<'_, vt100::Parser<Seen>> {
+    screen.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What the terminal was told besides the screen.
 #[derive(Default)]
@@ -250,11 +255,9 @@ impl App {
         std::thread::spawn(move || {
             let mut bytes = [0; 65536];
             while let Ok(count @ 1..) = output.read(&mut bytes) {
-                let Ok(mut parser) = shared.0.lock() else {
-                    return; // the test has failed
-                };
-                parser.process(&bytes[..count]);
-                drop(parser);
+                // Also after a failed assertion, which poisons the lock: on
+                // macOS a process cannot end while its output is unread.
+                locked(&shared).process(&bytes[..count]);
                 shared.1.notify_all();
             }
         });
@@ -276,24 +279,24 @@ impl App {
     }
 
     pub fn with<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> T {
-        read(self.screen.0.lock().expect("lock").screen())
+        read(locked(&self.screen).screen())
     }
 
     pub fn wait_for_report(&self, report: &str) {
-        let screen = self.screen.0.lock().expect("lock");
+        let screen = locked(&self.screen);
         let (screen, _) = self
             .screen
             .1
             .wait_timeout_while(screen, TIMEOUT, |p| {
                 !p.callbacks().reports.iter().any(|r| r == report)
             })
-            .expect("lock");
+            .unwrap_or_else(PoisonError::into_inner);
         let reports = &screen.callbacks().reports;
         assert!(reports.iter().any(|r| r == report), "{reports:?}");
     }
 
     pub fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
-        read(self.screen.0.lock().expect("lock").callbacks())
+        read(locked(&self.screen).callbacks())
     }
 
     pub fn text(&self) -> String {
@@ -304,7 +307,7 @@ impl App {
     #[track_caller]
     pub fn until(&self, what: &str, fits: impl Fn(&vt100::Screen) -> bool) -> Duration {
         let start = Instant::now();
-        let mut screen = self.screen.0.lock().expect("lock");
+        let mut screen = locked(&self.screen);
         while !fits(screen.screen()) {
             let left = TIMEOUT.saturating_sub(start.elapsed());
             assert!(
@@ -312,7 +315,8 @@ impl App {
                 "never saw {what}; the screen:\n{}",
                 screen.screen().contents()
             );
-            screen = self.screen.1.wait_timeout(screen, left).expect("lock").0;
+            let waited = self.screen.1.wait_timeout(screen, left);
+            screen = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
         start.elapsed()
     }
@@ -358,12 +362,7 @@ impl App {
             cols: columns,
             ..PtySize::default()
         };
-        self.screen
-            .0
-            .lock()
-            .expect("lock")
-            .screen_mut()
-            .set_size(rows, columns);
+        locked(&self.screen).screen_mut().set_size(rows, columns);
         self.master.resize(size).expect("resize");
     }
 
@@ -471,4 +470,21 @@ pub fn rows(screen: &vt100::Screen) -> String {
     let text = screen.contents();
     let rows: Vec<_> = text.lines().map(str::trim_end).collect();
     rows.join("\n")
+}
+
+/// After a failed assertion somebody still has to read the terminal: on
+/// macOS a process cannot end while its last output is unread, and the
+/// failed test then waited for it forever.
+#[test]
+fn a_failed_assertion_does_not_leave_the_terminal_unread() {
+    let mut app = App::mock(Value::Null);
+    app.see("for shortcuts");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.with(|_| panic!("on purpose"));
+    }));
+    assert!(failed.is_err());
+    app.keys("still read");
+    app.until("what was typed afterwards", |s| {
+        cursor_row(s) == "❯ still read"
+    });
 }
