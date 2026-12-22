@@ -18,6 +18,8 @@ use crate::{server, theme};
 
 /// How long the list waits for the server.
 const SERVER_WAIT: Duration = Duration::from_secs(5);
+/// No configured agent has such an id: those have a `local:`.
+const DEMO: &str = "demo:";
 const LOOKING: &str = "Asking the server for its agents…";
 
 /// An agent `/agent` can switch to.
@@ -44,6 +46,8 @@ pub struct Agents {
     /// Local agents whose program was not found, with how to get it. They
     /// are listed only when nothing can start.
     missing: Vec<AgentChoice>,
+    /// The scripted agent, listed with them.
+    demo: Option<AgentCommand>,
     /// The settings were opened from the first list, which comes back.
     pub(super) connecting: bool,
     cloud: Option<CloudCommand>,
@@ -85,6 +89,11 @@ impl Agents {
 
     pub fn with_missing(mut self, missing: Vec<AgentChoice>) -> Self {
         self.missing = missing;
+        self
+    }
+
+    pub fn with_demo(mut self, demo: Option<AgentCommand>) -> Self {
+        self.demo = demo;
         self
     }
 
@@ -205,6 +214,12 @@ impl App {
         self.command_label(command).map(|(name, _)| name)
     }
 
+    /// Whether the agent being opened runs on the server.
+    pub(crate) fn opens_cloud(&self) -> bool {
+        let command = self.preparing.as_deref().unwrap_or(&self.command);
+        self.command_label(command).is_some_and(|(_, cloud)| cloud)
+    }
+
     pub(crate) fn agent_label(&self) -> Option<(&str, bool)> {
         self.command_label(&self.command)
     }
@@ -291,6 +306,15 @@ impl App {
             && !self.agents.server
             && shown.iter().all(|choice| choice.unavailable.is_some());
         if first_run {
+            if let Some(command) = self.agents.demo.clone() {
+                shown.push(AgentChoice {
+                    id: DEMO.to_string(),
+                    name: "Try the demo".to_string(),
+                    command,
+                    cloud: false,
+                    unavailable: None,
+                });
+            }
             shown.extend(self.agents.missing.iter().cloned());
         }
         let mut items: Vec<_> = shown
@@ -301,6 +325,7 @@ impl App {
                 Item {
                     label: choice.name.clone(),
                     detail: match &choice.unavailable {
+                        _ if choice.id == DEMO => "scripted · no login, no model".to_string(),
                         Some(why) => format!("{place} · {why}"),
                         None => place.to_string(),
                     },

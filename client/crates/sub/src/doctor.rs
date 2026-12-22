@@ -161,7 +161,10 @@ pub async fn run(given: Option<PathBuf>) -> anyhow::Result<i32> {
 
     let end = match &start {
         Some(command) => format!("\nStart with: {command}"),
-        None => "\nNo agent can start yet. Connect to a server or install a local agent.".into(),
+        None => format!(
+            "\nNo agent can start yet. Connect to a server or install a local agent.\nTo look around first: {} demo",
+            prog()
+        ),
     };
     let _ = writeln!(std::io::stdout(), "{end}");
     Ok(i32::from(broken || start.is_none()))

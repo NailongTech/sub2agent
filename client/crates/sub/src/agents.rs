@@ -38,5 +38,7 @@ pub fn choices(config: &Path) -> Agents {
         .partition(|choice: &AgentChoice| choice.unavailable.is_none());
     let cloud: CloudCommand = Arc::new(move |id| command(&format!("cloud:{id}")));
     let server = !cfg.server.trim().is_empty() && !cfg.token.is_empty();
-    Agents::new(local, Some(cloud), server, cfg.default_agent).with_missing(missing)
+    Agents::new(local, Some(cloud), server, cfg.default_agent)
+        .with_missing(missing)
+        .with_demo(crate::demo::agent().ok())
 }

@@ -90,3 +90,14 @@ fn doctor_reports_an_unreachable_server_without_the_key() {
     assert!(shown.contains("127.0.0.1:1"), "{shown}");
     assert!(!shown.contains("sub_k_private"), "{shown}");
 }
+
+/// `sub update` was taken for the name of a cloud agent, too. A copy that
+/// npm did not install is never replaced.
+#[test]
+fn update_says_how_when_npm_did_not_install_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let out = sub(dir.path(), &["update"]);
+    let shown = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("npm install -g sub2agent@latest"), "{shown}");
+}
