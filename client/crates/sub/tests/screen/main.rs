@@ -1023,3 +1023,24 @@ fn settings_empty_token_input_keeps_the_key_until_explicit_sign_out() {
     let after = sub_wire::config::read_client_file(&file).expect("read");
     assert!(after.token.is_empty());
 }
+
+#[test]
+fn herdr_recognizes_sub_and_approval() {
+    let mut app = App::mock_in(
+        tempfile::tempdir().expect("dir"),
+        Value::Null,
+        &[("HC_TERMINAL_ID", "t1".into())],
+    );
+    app.send("edit it");
+    app.question("Do you want to make this change?");
+    app.keys(DOWN);
+    app.see("❯ 1. Allow once");
+    app.keys("\r");
+    app.see("Applied the edit");
+    app.wait_for_report("state=done:app=sub2agent");
+    assert_eq!(
+        app.seen(|s| s.reports.clone()),
+        ["idle", "working", "blocked", "working", "done"]
+            .map(|state| format!("state={state}:app=sub2agent"))
+    );
+}
