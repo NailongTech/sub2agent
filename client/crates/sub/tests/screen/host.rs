@@ -240,7 +240,7 @@ fn managed(dir: tempfile::TempDir, args: &[&str]) -> App {
     .expect("config");
     writeln!(
         cfg,
-        "\n[[local.agents]]\nid = \"broken\"\nname = \"Broken\"\ncommand = [\"/bin/false\"]"
+        "\n[[local.agents]]\nid = \"broken\"\nname = \"Broken\"\ncommand = [\"sh\", \"-c\", \"exit 1\"]"
     )
     .expect("config");
     setup.args(args).start_bare(dir)

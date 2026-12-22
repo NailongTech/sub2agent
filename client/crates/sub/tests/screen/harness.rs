@@ -21,6 +21,42 @@ fn locked(screen: &Shared) -> MutexGuard<'_, vt100::Parser<Seen>> {
     screen.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const FRAME_BEGINS: &str = "\x1b[?2026h";
+const FRAME_ENDS: &str = "\x1b[?2026l";
+
+/// Output, frame by frame, as a terminal with synchronized updates shows it.
+#[derive(Default)]
+struct Frames {
+    held: Vec<u8>,
+}
+
+impl Frames {
+    /// Takes more output and gives back what may be shown by now.
+    fn whole(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.held.extend_from_slice(bytes);
+        let find = |from: usize, what: &str| {
+            let rest = &self.held[from..];
+            let at = rest.windows(what.len()).position(|w| w == what.as_bytes());
+            at.map(|at| from + at)
+        };
+        let mut done = 0;
+        let ready = loop {
+            let Some(begins) = find(done, FRAME_BEGINS) else {
+                // The beginning of a frame may itself be cut in two.
+                let cut = (1..FRAME_BEGINS.len())
+                    .rev()
+                    .find(|n| self.held[done..].ends_with(&FRAME_BEGINS.as_bytes()[..*n]));
+                break self.held.len() - cut.unwrap_or(0);
+            };
+            let Some(ends) = find(begins, FRAME_ENDS) else {
+                break begins;
+            };
+            done = ends + FRAME_ENDS.len();
+        };
+        self.held.drain(..ready).collect()
+    }
+}
+
 /// What the terminal was told besides the screen.
 #[derive(Default)]
 pub struct Seen {
@@ -254,10 +290,11 @@ impl App {
         let shared = screen.clone();
         std::thread::spawn(move || {
             let mut bytes = [0; 65536];
+            let mut frames = Frames::default();
             while let Ok(count @ 1..) = output.read(&mut bytes) {
                 // Also after a failed assertion, which poisons the lock: on
                 // macOS a process cannot end while its output is unread.
-                locked(&shared).process(&bytes[..count]);
+                locked(&shared).process(&frames.whole(&bytes[..count]));
                 shared.1.notify_all();
             }
         });
@@ -487,4 +524,25 @@ fn a_failed_assertion_does_not_leave_the_terminal_unread() {
     app.until("what was typed afterwards", |s| {
         cursor_row(s) == "❯ still read"
     });
+}
+
+/// macOS hands out a frame in small pieces. A test that saw half of one
+/// took a key hint that was about to go for an open composer.
+#[test]
+fn a_half_drawn_frame_is_never_seen() {
+    let bytes = b"shell$ \x1b[?2026hone\x1b[Ktwo\x1b[?2026l\x1b[?2026hthree\x1b[?2026lend";
+    for size in 1..=bytes.len() {
+        let mut frames = Frames::default();
+        let mut seen = Vec::new();
+        for piece in bytes.chunks(size) {
+            seen.extend(frames.whole(piece));
+            let text = String::from_utf8(seen.clone()).expect("text");
+            assert_eq!(
+                text.matches(FRAME_BEGINS).count(),
+                text.matches(FRAME_ENDS).count(),
+                "in pieces of {size}: {text:?}"
+            );
+        }
+        assert_eq!(seen, bytes, "in pieces of {size}");
+    }
 }
