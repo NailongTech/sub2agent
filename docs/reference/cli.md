@@ -121,18 +121,6 @@ git diff | sub --agent claude -p "检查这份改动" --output-format json
 | `sub acp local:codex` | 通过本机 Host 启动本机的 Codex。 |
 | `sub acp codex` | 编辑器直接连接云端适配器。支持原有的 `--cwd` 和 `--model` 等覆盖参数。 |
 
-### 可选的 acpc 兼容入口
-
-使用内置全屏界面时只需运行 `sub`。要继续使用外部 `acpc` 的历史会话，可运行以下命令。
-
-```sh
-sub acpc codex --cwd ./project -- resume --last
-```
-
-`--` 后的参数传给外部程序。可用 `--model` 指定所选 Agent 的模型，用 `--config` 指定客户端配置。`sub` 按 `--acpc`、`SUB2AGENT_ACPC`、自身所在目录和 `PATH` 的顺序查找程序。
-
-每次运行会生成临时 `ACPC_CONFIG`，退出时清理。原有的 `ACPC_HOME` 和用户配置保持不变。切换服务器时请同时提供对应的 `SUB2AGENT_TOKEN`，旧服务器的密钥不能沿用。请只使用可信的外部程序，它会继承当前进程的环境变量。兼容入口不支持 `--yolo`。
-
 ## 服务端
 
 | 命令 | 用途 |

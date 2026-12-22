@@ -119,7 +119,7 @@ make dist            # server, clients, manifests and npm packages in dist/
 scripts/npm-smoke.sh dist/npm
 ```
 
-The Go client is still available with `make build-client CLIENT=go` or `make install-client CLIENT=go`. Finish active work and stop the previous Local Host with `sub host stop` before switching clients. The rollback build in this checkout preserves `[tui]` settings. Earlier Go releases may reject that section.
+The client is built from the Rust workspace in the client directory. Before upgrading, finish any active work, exit connected terminals and run `sub host stop`.
 
 ## Vendor API-key accounts
 
@@ -146,7 +146,6 @@ From the server CLI, pipe a key on stdin to `sub2agentd account add --agent code
 ## Credits & Acknowledgements
 We draw inspiration from the following works and part of them are a component of our project:
 - [cc-remote: use remote claude code in acp mode at local](https://github.com/AkaraChen/cc-remote)
-- [acpc: an acp client](https://github.com/AkaraChen/acpc)
 - [magpie: a](https://github.com/yetone/magpie)
 
 The name and UI draws inspiration from [sub2api](https://github.com/Wei-Shaw/sub2api)

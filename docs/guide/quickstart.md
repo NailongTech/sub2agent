@@ -22,12 +22,12 @@ sub --help
 
 ```sh
 make build-client
-(cd client && cargo build --locked -p acpc-mock-agent --target-dir target)
+(cd client && cargo build --locked -p sub-mock-agent --target-dir target)
 ./bin/sub --version
-./bin/sub run -p "hello" -- ./client/target/debug/acpc-mock-agent
+./bin/sub run -p "hello" -- ./client/target/debug/sub-mock-agent
 ```
 
-输出应包含 `You said: hello`。再运行 `./bin/sub run -- ./client/target/debug/acpc-mock-agent` 打开全屏界面，输入 `plan` 查看计划，输入 `edit` 查看模拟审批，输入 `/exit` 退出。这个例子通过标准输入输出直连测试程序。要验证后台运行和接回，请按下文选择由 Local Host 管理的 Agent。
+输出应包含 `You said: hello`。再运行 `./bin/sub run -- ./client/target/debug/sub-mock-agent` 打开全屏界面，输入 `plan` 查看计划，输入 `edit` 查看模拟审批，输入 `/exit` 退出。这个例子通过标准输入输出直连测试程序。要验证后台运行和接回，请按下文选择由 Local Host 管理的 Agent。
 
 ## 准备一个 Agent
 
