@@ -52,6 +52,7 @@ type Gateway struct {
 	// quotaEvery is how often an account's quota is read after use
 	// (cfg.QuotaAfterUse); 0 never.
 	quotaEvery time.Duration
+	accounts   accountQueue
 	quota      quotaState
 
 	mu       sync.Mutex
@@ -254,7 +255,7 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(shadowDir, 0o700)
 	_ = os.MkdirAll(stageDir, 0o700)
 
-	lease, err := g.acquire(r.Context(), controlplane.LeaseRequest{
+	lease, err := g.acquireInTurn(r.Context(), conn, hello.EnvMeta[queueOffer] == "1", controlplane.LeaseRequest{
 		Principal:     principal,
 		Agent:         hello.Agent,
 		Model:         hello.Model,
@@ -266,7 +267,11 @@ func (g *Gateway) handleSession(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, controlplane.ErrAgentDenied) {
 			code = "auth"
 		}
-		writeErrAndClose(conn, code, err.Error())
+		msg := err.Error()
+		if errors.Is(err, controlplane.ErrNoAccount) {
+			msg = fmt.Sprintf("no %s account is free: all are in use, cooling down after a rate limit or switched off; try again later or ask your admin", hello.Agent)
+		}
+		writeErrAndClose(conn, code, msg)
 		return
 	}
 
@@ -768,11 +773,14 @@ func (s *Session) waitProcessLoop() {
 	s.Shutdown(controlplane.ReleaseNormal)
 }
 
-// onTapEvent cools an account down when the tap saw it rate limited.
+// onTapEvent cools an account down when the tap saw it rate limited. The
+// session goes on, so it keeps its lease: its usage and slot are still its.
 // Usage is metered from the CLI's own files (meter.go), not the tap.
 func (s *Session) onTapEvent(ev drivers.TapEvent) {
 	if ev.RateLimited {
-		_ = s.gw.cp.ReleaseLease(context.Background(), s.lease.LeaseID, controlplane.ReleaseRateLimited)
+		if err := s.gw.cp.CoolDown(context.Background(), s.lease.AccountID, ev.ResetsAt); err != nil {
+			log.Printf("session %s: cool down account %s: %v", s.id, s.lease.AccountID, err)
+		}
 	}
 }
 

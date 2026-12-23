@@ -44,7 +44,11 @@ type AccountLease struct {
 
 // UsageReport carries exact per-turn token usage captured passively on the server.
 type UsageReport struct {
-	SessionID    string
+	SessionID string
+	// UserID and AccountID are who the usage belongs to. Empty: the
+	// lease's, which is unknown once the lease ended.
+	UserID       string
+	AccountID    string
 	Agent        string
 	Model        string
 	InputTokens  int64
@@ -79,4 +83,10 @@ type Provider interface {
 	StoreCredentials(ctx context.Context, accountID string, files map[string][]byte) error
 	ReportUsage(ctx context.Context, leaseID string, report UsageReport) error
 	ReleaseLease(ctx context.Context, leaseID string, reason ReleaseReason) error
+	// CoolDown keeps new sessions off an account until until, or for the
+	// default time when that is later. Running sessions keep their leases.
+	CoolDown(ctx context.Context, accountID string, until time.Time) error
+	// BudgetReached reports whether the user spent their daily budget, as
+	// it is set now.
+	BudgetReached(ctx context.Context, userID string) (bool, error)
 }

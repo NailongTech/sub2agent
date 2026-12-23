@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,27 @@ type TapEvent struct {
 	CacheRead   int64
 	CacheCreate int64
 	RateLimited bool
+	// ResetsAt is when the vendor said to come back after a 429; zero when
+	// it did not.
+	ResetsAt time.Time
+}
+
+// maxCooldown bounds ResetsAt: the tap's log is written inside the sandbox,
+// so a session must not take an account away from everyone for days. After a
+// longer limit the next 429 cools the account down again.
+const maxCooldown = 6 * time.Hour
+
+func resetTime(limits map[string]string, now time.Time) time.Time {
+	var wait int64 // seconds; compared before it becomes a Duration, which could overflow
+	if at, err := strconv.ParseInt(limits["anthropic-ratelimit-unified-reset"], 10, 64); err == nil && at > 0 {
+		wait = at - now.Unix()
+	} else if s, err := strconv.ParseInt(limits["retry-after"], 10, 64); err == nil {
+		wait = s
+	}
+	if wait <= 0 {
+		return time.Time{}
+	}
+	return now.Add(time.Duration(min(wait, int64(maxCooldown/time.Second))) * time.Second)
 }
 
 // Tap manages the per-session tap.js preload file and passive JSONL log.
@@ -123,11 +145,11 @@ func parseTapLine(line string) (TapEvent, bool) {
 	}
 	switch raw.Kind {
 	case "headers":
-		return TapEvent{
-			Kind:        "headers",
-			Status:      raw.Status,
-			RateLimited: raw.Status == 429,
-		}, true
+		ev := TapEvent{Kind: "headers", Status: raw.Status, RateLimited: raw.Status == 429}
+		if ev.RateLimited {
+			ev.ResetsAt = resetTime(raw.Limits, time.Now())
+		}
+		return ev, true
 	case "usage":
 		return TapEvent{
 			Kind:        "usage",

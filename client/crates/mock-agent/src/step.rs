@@ -21,7 +21,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 /// Placeholder values available to templated step payloads: `prompt`,
-/// `session_id`, `cwd`, and after an accepted elicitation `elicitation` (the
+/// `session_id`, `cwd`, `turn` (unique), and after an accepted elicitation `elicitation` (the
 /// whole content as JSON) plus `elicitation.<field>`.
 pub type Vars = BTreeMap<String, String>;
 

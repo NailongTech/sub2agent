@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yama-lei/sub2agent/internal/crypto"
+	"github.com/yama-lei/sub2agent/internal/proto"
 	_ "modernc.org/sqlite"
 )
 
@@ -380,14 +382,29 @@ func (p *SQLiteProvider) checkBudget(ctx context.Context, principal *Principal) 
 	if principal == nil || principal.DailyBudget <= 0 {
 		return nil
 	}
-	spent, err := p.SpentSince(ctx, principal.UserID, DayStart(time.Now()))
-	if err != nil {
-		return err
+	reached, err := p.spent(ctx, principal.UserID, principal.DailyBudget)
+	if err == nil && reached {
+		err = ErrBudgetReached
 	}
-	if spent >= principal.DailyBudget {
-		return ErrBudgetReached
+	return err
+}
+
+func (p *SQLiteProvider) spent(ctx context.Context, userID string, budget float64) (bool, error) {
+	if budget <= 0 {
+		return false, nil
 	}
-	return nil
+	spent, err := p.SpentSince(ctx, userID, DayStart(time.Now()))
+	return spent >= budget, err
+}
+
+// BudgetReached reads the budget afresh, so an admin's change counts for
+// sessions that already run.
+func (p *SQLiteProvider) BudgetReached(ctx context.Context, userID string) (bool, error) {
+	var budget float64
+	if err := p.db.QueryRowContext(ctx, `SELECT daily_budget_usd FROM users WHERE id = ?`, userID).Scan(&budget); err != nil {
+		return false, err
+	}
+	return p.spent(ctx, userID, budget)
 }
 
 type accountRow struct {
@@ -400,6 +417,45 @@ type accountRow struct {
 	proxyEnc       []byte
 	maxConcurrency int
 	priority       int
+	used           float64 // percent of its tightest allowance window
+}
+
+// spentPercent is where a window's reading counts as used up.
+const spentPercent = 100
+
+// usedPercent is the highest reading among the windows that hold for every
+// model and have not been reset since. Windows of a group or of one model
+// ("weekly_opus") say nothing about the model a session will use.
+func usedPercent(windows []proto.QuotaWindow, now time.Time) float64 {
+	used := 0.0
+	for _, w := range windows {
+		if w.Group != "" || (w.Name != "5h" && w.Name != "weekly") {
+			continue
+		}
+		if w.ResetsAt > now.Unix() {
+			used = max(used, w.UsedPercent)
+		}
+	}
+	return used
+}
+
+// before orders the accounts with a free slot: those with allowance left,
+// then by priority, then the least busy, then the least used. A spent
+// account stays a last resort, since its reading may be out of date.
+func (r accountRow) before(o accountRow, active map[string]int) int {
+	if rs, os := r.used >= spentPercent, o.used >= spentPercent; rs != os {
+		if rs {
+			return 1
+		}
+		return -1
+	}
+	return cmp.Or(
+		cmp.Compare(o.priority, r.priority),
+		// active/max of one against the other, without dividing.
+		cmp.Compare(active[r.id]*o.maxConcurrency, active[o.id]*r.maxConcurrency),
+		cmp.Compare(r.used, o.used),
+		cmp.Compare(r.id, o.id),
+	)
 }
 
 // AcquireLease selects a healthy, non-cooled-down account with free concurrency
@@ -416,10 +472,9 @@ func (p *SQLiteProvider) AcquireLease(ctx context.Context, req LeaseRequest) (*A
 
 	now := time.Now()
 	rows, err := p.db.QueryContext(ctx, `
-		SELECT id, agent, method, config_dir, creds_enc, env_enc, proxy_url_enc, max_concurrency, priority
-		FROM accounts
+		SELECT id, agent, method, config_dir, creds_enc, env_enc, proxy_url_enc, max_concurrency, priority, COALESCE(q.windows, '[]')
+		FROM accounts LEFT JOIN account_quota q ON q.account_id = accounts.id
 		WHERE agent = ? AND status = 'active' AND cooldown_until <= ?
-		ORDER BY priority DESC, id ASC
 	`, req.Agent, now.Unix())
 	if err != nil {
 		return nil, err
@@ -429,9 +484,15 @@ func (p *SQLiteProvider) AcquireLease(ctx context.Context, req LeaseRequest) (*A
 	var candidates []accountRow
 	for rows.Next() {
 		var r accountRow
-		if err := rows.Scan(&r.id, &r.agent, &r.method, &r.configDir, &r.credsEnc, &r.envEnc, &r.proxyEnc, &r.maxConcurrency, &r.priority); err != nil {
+		var quota string
+		if err := rows.Scan(&r.id, &r.agent, &r.method, &r.configDir, &r.credsEnc, &r.envEnc, &r.proxyEnc, &r.maxConcurrency, &r.priority, &quota); err != nil {
 			return nil, err
 		}
+		var windows []proto.QuotaWindow
+		if err := json.Unmarshal([]byte(quota), &windows); err != nil {
+			return nil, fmt.Errorf("account %s: quota windows: %w", r.id, err)
+		}
+		r.used = usedPercent(windows, now)
 		if slices.Contains(req.ExcludeIDs, r.id) {
 			continue
 		}
@@ -458,9 +519,8 @@ func (p *SQLiteProvider) AcquireLease(ctx context.Context, req LeaseRequest) (*A
 	if chosen == nil {
 		for i := range candidates {
 			c := &candidates[i]
-			if p.activeCount[c.id] < c.maxConcurrency {
+			if p.activeCount[c.id] < c.maxConcurrency && (chosen == nil || c.before(*chosen, p.activeCount) < 0) {
 				chosen = c
-				break
 			}
 		}
 	}
@@ -616,9 +676,9 @@ func (p *SQLiteProvider) ReportUsage(ctx context.Context, leaseID string, report
 	p.mu.Lock()
 	l := p.activeByLease[leaseID]
 	p.mu.Unlock()
-	uid, aid := "", ""
+	uid, aid := report.UserID, report.AccountID
 	if l != nil {
-		uid, aid = l.userID, l.accountID
+		uid, aid = cmp.Or(uid, l.userID), cmp.Or(aid, l.accountID)
 	}
 	id, err := crypto.RandomHex(8)
 	if err != nil {
@@ -651,11 +711,7 @@ func (p *SQLiteProvider) ReleaseLease(ctx context.Context, leaseID string, reaso
 		return nil
 	}
 	if reason == ReleaseRateLimited {
-		until := time.Now().Add(p.cooldownDur).Unix()
-		_, err := p.db.ExecContext(ctx,
-			`UPDATE accounts SET cooldown_until = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-			until, string(reason), time.Now().Unix(), l.accountID)
-		return err
+		return p.CoolDown(ctx, l.accountID, time.Time{})
 	}
 	if reason == ReleaseAuthFailed {
 		_, err := p.db.ExecContext(ctx,
@@ -664,6 +720,18 @@ func (p *SQLiteProvider) ReleaseLease(ctx context.Context, leaseID string, reaso
 		return err
 	}
 	return nil
+}
+
+// CoolDown never shortens a cooldown.
+func (p *SQLiteProvider) CoolDown(ctx context.Context, accountID string, until time.Time) error {
+	now := time.Now()
+	if least := now.Add(p.cooldownDur); until.Before(least) {
+		until = least
+	}
+	_, err := p.db.ExecContext(ctx,
+		`UPDATE accounts SET cooldown_until = MAX(cooldown_until, ?), last_error = ?, updated_at = ? WHERE id = ?`,
+		until.Unix(), string(ReleaseRateLimited), now.Unix(), accountID)
+	return err
 }
 
 // SetLeaseTTL changes how long a lease lives without a heartbeat. Sessions
